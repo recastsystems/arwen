@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import tomllib
 from types import SimpleNamespace
 
@@ -180,7 +181,7 @@ def stages(monkeypatch):
     monkeypatch.setattr(canary, "HeadCanaries", _Canaries)
 
     record = SimpleNamespace(prepared=[], admitted=[], forecast=[], fail={}, canaries=[],
-                             forecast_result=0, session=None, sim=[])
+                             forecast_result=0, before_result=lambda: None, session=None, sim=[])
 
     def chain(plan, *, config_path, exp, observer, run_dir, prepare_only):
         from gpuwm.mapped_composition import _SHARED_COMPOSITION
@@ -199,6 +200,7 @@ def stages(monkeypatch):
 
     def runner(argv, observer=None):
         record.forecast.append(list(argv))
+        record.before_result()
         if isinstance(record.forecast_result, BaseException):
             raise record.forecast_result
         return record.forecast_result
@@ -1382,6 +1384,13 @@ def test_forecast_failure_reuses_prepared_members_on_relaunch(tmp_path, door, st
     config = _case(tmp_path)
     out = tmp_path / "out"
     stages.forecast_result = outcome
+
+    def every_member_is_prepared():
+        # The forecast starts beside the last preparation; a loaded computer let it end first ("preparing").
+        until = time.monotonic() + 60
+        while _receipt(out)[1]["preparation_status"] != "ready" and time.monotonic() < until:
+            time.sleep(0.01)
+    stages.before_result = every_member_is_prepared
     if isinstance(outcome, SystemExit):
         with pytest.raises(SystemExit):
             door("go", config, *RECIPE_FLAGS, "--outdir", out, "--products", "none")
@@ -1391,7 +1400,7 @@ def test_forecast_failure_reuses_prepared_members_on_relaunch(tmp_path, door, st
     run, receipt = _receipt(out)
     assert receipt["preparation_status"] == "ready"
     assert receipt["failure"]["stage"] == "forecast"
-    stages.forecast_result = 0
+    stages.forecast_result, stages.before_result = 0, lambda: None
     second = door("go", config, *RECIPE_FLAGS, "--outdir", out, "--products", "none")
     assert second.code == 0, second.text
     assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1]
@@ -2385,7 +2394,27 @@ def test_only_members_that_compose_a_companion_run_share_the_hosts_turns():
         assert not recipe_door._composes_companion(source), source
 
 
-@pytest.mark.skipif(os.name != "posix", reason="the turns are POSIX file locks")
+def test_a_turn_is_taken_and_given_back_without_flock(tmp_path, monkeypatch):
+    """Breakage it prevents: on Windows an ensemble with a member that composes a companion run (REFS) stopped with
+    "No module named 'fcntl'", up to 3.1.4."""
+    import sys
+    from types import SimpleNamespace
+    from gpuwm.ingest import preparation_workers as P
+    held, asked = set(), []
+
+    def locking(descriptor, mode, count):
+        asked.append((mode, count, os.lseek(descriptor, 0, os.SEEK_CUR)))
+        if (inode := os.fstat(descriptor).st_ino) in held:
+            raise OSError(13, "Permission denied")
+        held.add(inode)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=locking, LK_NBLCK=2))
+    monkeypatch.setenv(P.COMPANION_TURNS_ENV, f"2:{tmp_path}")
+    with P.companion_turn(True) as first, P.companion_turn(True) as second:
+        assert (first, second) == (0, 1)
+    assert asked == [(2, 1, 0)] * 3, "the first byte, and the second member went on to the next turn"
+
+
 def test_side_by_side_members_never_compose_more_companion_times_than_the_host_holds(tmp_path, monkeypatch):
     """Breakage it prevents: five REFS members were admitted three at a time, each composed the whole CONUS RRFS
     beside its member, sized to the whole host, and the kernel killed their engines (exit -9; a 24-core, 123 GB host,

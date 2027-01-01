@@ -9,7 +9,8 @@ formed or a prebuilt image is looked up, so an image of the binary64 text is nev
 A unit is rewritten only when :mod:`gpuwm.fp32_named` names every kernel it holds; any other unit, a new one included,
 is compiled as it is written.  ``GPUWM_BINARY32=all`` rewrites every unit: for measuring one that is not named yet.
 
-``GPUWM_BINARY32=0`` keeps the binary64 words, and so does ``GPUWM_FAST_DEFAULTS=0``.  These always keep them,
+``GPUWM_BINARY32=0`` keeps the binary64 words, and so does ``GPUWM_FAST_DEFAULTS=0``.  ``GPUWM_BINARY64=uwshcu,cammgmp``
+keeps those of the schemes it names (:data:`gpuwm.fp32_named.SCHEMES`) and leaves the rest as it is.  These always keep them,
 without a word: strict numerics, ``GPUWM_WRF_EXACT=1``, an attached adjoint (its derivative kernels were derived
 from and checked against the binary64 text), the HIP backend, and a program that never entered one of ArWen's
 doors (:func:`gpuwm.core.regional_speed.arwen_door_scope`).
@@ -22,6 +23,9 @@ import re
 import threading
 
 ENV = "GPUWM_BINARY32"
+
+#: The schemes a run keeps in binary64, by name, with commas between them.
+KEEP_ENV = "GPUWM_BINARY64"
 
 #: The word of :data:`ENV` that rewrites every unit, named or not.
 EVERY_UNIT = "all"
@@ -95,6 +99,11 @@ _LOCK = threading.Lock()
 _CACHE: dict[str, str] = {}
 _GIVEN: dict[str, tuple[str, str]] = {}      # the binary32 text's digest -> the text it was made from, and its key
 _REPORT: dict[str, dict] = {}
+#: What :func:`source_for` gave for a text, its options and the state of the process (:func:`_state`); None: the text
+#: itself.
+_FORMED: dict[tuple, str | None] = {}
+#: ``noted`` is set by a pass that left a text as it was written and said so: the line belongs to every run.
+_PASS = threading.local()
 _HELD: list[str] = []
 
 
@@ -132,8 +141,8 @@ def chooses_widths(source: str) -> bool:
             or bool(_HOLDS_A_WRONG_ONE.search(source)))
 
 
-#: A kernel's name, whatever stands between ``__global__`` and it.
-_ENTRY = re.compile(r"__global__\b[^;{]*?\bvoid\s+(\w+)\s*\(")
+#: A kernel's name, whatever stands between ``__global__`` and it: launch bounds may stand before or behind ``void``.
+_ENTRY = re.compile(r"__global__\b[^;{]*?\bvoid\s+(?:__launch_bounds__\s*\((?:[^()]|\([^()]*\))*\)\s*)?(\w+)\s*\(")
 
 
 #: Names another program gave this process (:func:`also_named`).
@@ -151,18 +160,77 @@ def also_named(kernels) -> None:
     _ALSO.update(kernels)
 
 
+#: The schemes the run that this process carries on began in binary64 (:func:`carry_on`).
+_BEGUN: tuple[str, ...] = ()
+
+
+def carry_on(names=()) -> None:
+    """Keep the schemes ``names`` in binary64 in this process: the run it carries on began so
+    (:func:`gpuwm.io.restart_continuation.keep_widths`). A new run gives none, and ``GPUWM_BINARY32=1`` goes over them."""
+    global _BEGUN
+    _BEGUN = tuple(names)
+
+
+def begun() -> tuple[str, ...]:
+    """The schemes that stay in binary64 because the run began so and nobody has asked for another width."""
+    from gpuwm.core import regional_speed
+    asked = os.environ.get(ENV, "").strip().lower()
+    if not _BEGUN or asked in regional_speed._TRUTHY or asked in regional_speed._FALSY or not active():
+        return ()
+    named_too = os.environ.get(KEEP_ENV, "").lower().replace(",", " ").split()
+    return tuple(name for name in _BEGUN if name not in named_too)
+
+
+def kept(environ=None) -> tuple[str, ...]:
+    """The schemes that stay in binary64, by their names in :data:`gpuwm.fp32_named.SCHEMES`: those the user names
+    (:data:`KEEP_ENV`) and, in this process's own environment, those its run began so (:func:`carry_on`).
+
+    A word that names none is refused: the run would go on in binary32 while its user reads it as a binary64 one."""
+    from gpuwm.core import regional_speed
+    from gpuwm.fp32_named import SCHEMES
+    env = os.environ if environ is None else environ
+    words = tuple(dict.fromkeys(env.get(KEEP_ENV, "").lower().replace(",", " ").split()))
+    strange = [word for word in words if word not in SCHEMES]
+    if strange:
+        raise ValueError(f"{KEEP_ENV}={env[KEEP_ENV].strip()}: no scheme is called {', '.join(strange)}. It takes "
+                         f"{', '.join(sorted(SCHEMES))}, with commas between them; {ENV}=0 keeps every kernel in 64 bits")
+    if environ is None and env.get(ENV, "").strip().lower() not in regional_speed._TRUTHY:
+        words = tuple(dict.fromkeys((*words, *_BEGUN)))
+    return words
+
+
+def _kept_kernels() -> frozenset:
+    from gpuwm.fp32_named import SCHEMES
+    return frozenset().union(*(SCHEMES[word].kernels for word in kept()))
+
+
+def scheme_in_binary32(name: str) -> bool:
+    """Whether this process computes the scheme ``name`` of :data:`gpuwm.fp32_named.SCHEMES` in binary32."""
+    from gpuwm.fp32_named import SCHEMES
+    return name in SCHEMES and active() and name not in kept()
+
+
+def schemes_in_binary32(settings) -> list[str]:
+    """Which of those schemes a run with these ``settings`` computes in binary32 in this process."""
+    from gpuwm.fp32_named import SCHEMES
+    return sorted(name for name, scheme in SCHEMES.items()
+                  if settings.get(scheme.setting) == scheme.value and scheme_in_binary32(name))
+
+
 def named(source: str) -> bool:
     """Whether every kernel of a unit is one that was measured in both widths (:mod:`gpuwm.fp32_named`), or that this
-    process's program names (:func:`also_named`)."""
+    process's program names (:func:`also_named`), and none is of a scheme the user keeps in binary64 (:func:`kept`)."""
     from gpuwm.fp32_named import BESIDE, MEASURED, NOT_LAUNCHED
     held = set(_ENTRY.findall(source))
-    return bool(held & (MEASURED | _ALSO)) and held <= MEASURED | BESIDE | NOT_LAUNCHED | _ALSO
+    return (bool(held & (MEASURED | _ALSO)) and held <= MEASURED | BESIDE | NOT_LAUNCHED | _ALSO
+            and not held & _kept_kernels())
 
 
 def takes(kernel: str) -> bool:
     """Whether this process runs ``kernel`` in binary32: for a launcher that holds a text of its own for each width."""
     from gpuwm.fp32_named import BESIDE, MEASURED
-    return active() and (kernel in MEASURED | BESIDE | _ALSO or os.environ.get(ENV, "").strip().lower() == EVERY_UNIT)
+    return active() and (kernel in (MEASURED | BESIDE | _ALSO) - _kept_kernels()
+                         or os.environ.get(ENV, "").strip().lower() == EVERY_UNIT)
 
 
 def _plain() -> bool:
@@ -172,12 +240,57 @@ def _plain() -> bool:
                 or _HELD or regional_speed._adjoint_attached())
 
 
+def _state() -> tuple:
+    """What the form of a text depends on besides the text, its options and the code of the passes."""
+    from gpuwm.cold_saturation import ENV as COLD
+    return (active(), _plain(), os.environ.get(ENV, "").strip().lower(), os.environ.get(COLD, "").strip(),
+            tuple(sorted(_ALSO)))
+
+
 def source_for(source, options=()):
     """``source`` as this process compiles it: its binary32 form when :func:`active`, in every plain run the saturation
     fits its binary32 words hold (:mod:`gpuwm.cold_saturation`), and in every run its searches with one way out
-    (:mod:`gpuwm.loop_exits`)."""
+    (:mod:`gpuwm.loop_exits`).
+
+    THE COST THIS REMOVES.  Counted in a start of 200 x 160 x 49 with mp 30, the programs on disk: 324 calls, 15 MB of
+    text, 2.3 s of processor time on a fast desktop, 1.0 s of it on the thread that steps; 0.1 s in all now.  A text is
+    formed once in a process, and once on a machine (:func:`gpuwm.fp32_source_cache.formed`) for as long as the passes
+    are the same.  A text that stays as it is written is given back itself, not an equal one: callers ask ``is``."""
     if not isinstance(source, str):
         return source
+    asked = (source, tuple(map(str, options or ())), _state())
+    text = _FORMED.get(asked, asked)
+    if text is asked:
+        text = _form(source, asked[1], asked[2])
+        text = _FORMED[asked] = None if text == source else text
+    return source if text is None else text
+
+
+def _form(source: str, options: tuple, state: tuple) -> str:
+    from gpuwm import fp32_source_cache as kept
+    key = _key(source, options)
+    with _LOCK:
+        here = key in _CACHE        # formed in this process, or refused by the compiler: what stands there holds
+    known = None if here else kept.formed(source, options, state)
+    if known is not None:
+        text, report, given = known
+        with _LOCK:
+            if report is not None:
+                _REPORT[key] = report
+            if given:
+                _GIVEN[hashlib.sha256(text.encode("utf-8")).hexdigest()] = (source, key)
+        return text
+    _PASS.noted = False
+    text = _passed(source, options)
+    with _LOCK:
+        report = _REPORT.get(key)
+        given = _GIVEN.get(hashlib.sha256(text.encode("utf-8")).hexdigest()) == (source, key)
+    if not here and not _PASS.noted:
+        kept.keep_formed(source, options, state, text, report, given)
+    return text
+
+
+def _passed(source: str, options=()) -> str:
     text = _binary32_for(source, options)
     if any(option in KEEP_OPTIONS for option in (options or ())) or _BUILDS_A_TABLE in text:
         return text
@@ -201,6 +314,7 @@ def one_test(text: str) -> str:
             text = one_test_exits(text)
         except ValueError as error:
             from gpuwm.core.regional_speed import note_slow_path
+            _PASS.noted = True
             note_slow_path("loop exits", f"a melting-level search stays as it is written ({str(error)[:160]})")
     return one_way_out(text)
 
@@ -214,8 +328,14 @@ def cold_fits(text: str) -> str:
         return cold_saturation(text)
     except ValueError as error:
         from gpuwm.core.regional_speed import note_slow_path
+        _PASS.noted = True
         note_slow_path("cold saturation", f"a saturation fit stays as WRF writes it ({str(error)[:160]})")
         return text
+
+
+def _key(source: str, options=()) -> str:
+    folders = [str(o) for o in (options or ()) if str(o).startswith(("-I", "--include-path"))]
+    return hashlib.sha256("\0".join((source, *folders)).encode("utf-8")).hexdigest()
 
 
 def _binary32_for(source: str, options=()) -> str:
@@ -228,8 +348,7 @@ def _binary32_for(source: str, options=()) -> str:
         return source
     if os.environ.get(ENV, "").strip().lower() != EVERY_UNIT and not named(source):
         return source
-    folders = [o for o in (options or ()) if str(o).startswith(("-I", "--include-path"))]
-    key = hashlib.sha256("\0".join((source, *folders)).encode("utf-8")).hexdigest()
+    key = _key(source, options)
     with _LOCK:
         found = _CACHE.get(key)
     if found is not None:
@@ -241,6 +360,7 @@ def _binary32_for(source: str, options=()) -> str:
         # a text this pass cannot turn into binary32 with the same meaning is compiled as it is written
         names = re.findall(r"__global__\s+void\s+(\w+)", source)
         from gpuwm.core.regional_speed import note_slow_path
+        _PASS.noted = True
         note_slow_path(ENV, f"{', '.join(names[:3]) or 'a kernel'} stays in binary64 ({str(error)[:160]})")
         text, report = source, {"tricks_left": names[:1] or ["unnamed"]}
     with _LOCK:
@@ -273,6 +393,7 @@ def as_written(text, error) -> str | None:
     with _LOCK:
         _CACHE[key] = source
         _REPORT[key] = {"tricks_left": names[:1] or ["unnamed"]}
+        _FORMED.clear()
     return source
 
 
@@ -294,7 +415,8 @@ def record() -> dict:
     """What the run's report says: whether kernels were compiled in binary32, and how many units that changed."""
     with _LOCK:
         rows = list(_REPORT.values())
-    return {"binary32_kernels": active(), "units_rewritten": sum(not row.get("tricks_left") for row in rows),
+    return {"binary32_kernels": active(), **({"kept_in_binary64": list(kept())} if kept() else {}),
+            "units_rewritten": sum(not row.get("tricks_left") for row in rows),
             "libm_replaced": sorted({name for row in rows for name in row.get("shims", ())}),
             "units_left_in_binary64": sorted({name for row in rows for name in row.get("tricks_left", ())})}
 

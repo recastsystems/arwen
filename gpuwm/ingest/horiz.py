@@ -1625,6 +1625,22 @@ from gpuwm.ingest.analyzed_numbers import METGRID_NUMBER_FIELDS
 _FOUR_PT_HYDROMETEORS = frozenset({"QC", "QR", "QI", "QS", "QG"})
 
 
+def number_chain(name: str) -> tuple[str, ...]:
+    """The operators a number field takes: a hydrometeor's, its mass's own; an aerosol's, METGRID.TBL's.
+
+    Breakage it prevents: METGRID.TBL maps QC/QR/QI/QS/QG with ``four_pt`` and QN* with ``nearest_neighbor``, so
+    between a rainy source cell and a dry one the mass is shared and the number is not.  A 3 km start from 60 km cells
+    held 73,306 rain cells whose number was too small for their mass and was thrown away by the start
+    (:func:`gpuwm.ingest.handover_numbers.drop_lost_numbers`), and drew echoes of 38 dBZ along the source's cells where
+    the source gives 25.  Strict numerics keeps WPS's rows.  A hail number has no mass in this pass to follow.
+    """
+    from gpuwm.ingest.open_water import beyond_wps
+
+    if name.replace("QN", "Q", 1) in _FOUR_PT_HYDROMETEORS and beyond_wps():
+        return ("four_pt", *_WPS_NUMBER_CHAIN)
+    return _WPS_NUMBER_CHAIN
+
+
 def regular_horizontal_method(name: str, ndim: int) -> str:
     """Which regular-grid operator an unmasked scalar ``name`` takes.
 
@@ -1634,7 +1650,7 @@ def regular_horizontal_method(name: str, ndim: int) -> str:
     and an unclassified 2-D field is bilinear.
     """
     if name in METGRID_NUMBER_FIELDS:
-        # Operational METGRID.TBL QN* rows begin with nearest_neighbor.
+        # Operational METGRID.TBL QN* rows begin with nearest_neighbor.  The pass itself takes number_chain's operators.
         return "nearest"
     if name in _FOUR_PT_HYDROMETEORS:
         return "bilinear"
@@ -1760,7 +1776,7 @@ def _coastal_surface_match(field, original, source_land, target_land,
     retried = None
     try:
         values, counts = run(closed_edges)
-    except OpenSourceWindowEdge as error:
+    except OpenSourceWindowEdge:
         if closed_edges == 15:
             raise
         # The matching-surface search reached an edge of the decoded window
@@ -1772,9 +1788,6 @@ def _coastal_surface_match(field, original, source_land, target_land,
         # the HRRR soil-donor cases at a window edge (tests/test_hrrr_target.py)
         # and an all-water boundary strip refused the whole preparation with a
         # remedy ("expand the decoded source window") nobody can apply.
-        import sys
-        print(f"note: coastal surface matching: {error}; matched inside the decoded "
-              "window instead (open_window_edge_retried in the receipt)", file=sys.stderr)
         retried = 1
         values, counts = run(15)
     tally = {key: int(np.sum(counts[:, slot]))
@@ -2919,13 +2932,14 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 target_y = target_y - snapshot.window.rows[0]
                 target_x = target_x - snapshot.window.columns[0]
             native, chain_workers = masked_chain
+            chain = number_chain(name)
             values, counts = native.wps_masked_chain(
                 layers, np.ones(layers.shape[-2:], dtype=bool), None,
                 target_y, target_x, np.ones(mass_lat.shape, dtype=bool),
-                _WPS_NUMBER_CHAIN, mode="plain", fill_value=0.0,
+                chain, mode="plain", fill_value=0.0,
                 workers=chain_workers)
             out[name] = engine.float32(values.reshape((layers.shape[0], *mass_lat.shape)))
-            operators[name] = "+".join(_WPS_NUMBER_CHAIN)
+            operators[name] = "+".join(chain)
             fills = int(np.sum(counts[:, _COUNT_SLOT["fill"]]))
             if fills:
                 masked_repairs[name] = {"fill": fills}

@@ -42,7 +42,7 @@ def main() -> int:
     from earth2studio.models import dx
     from earth2studio.utils.coords import map_coords
 
-    table = json.loads(Path(a.table).read_text())
+    table = json.loads(Path(a.table).read_text(encoding="utf-8"))
     rows = table["consumers"]
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -100,7 +100,7 @@ def main() -> int:
             paths = model.path_buffer.detach().float().cpu().numpy()
             names = [str(v) for v in oc_last["variable"]]
             fn = out / f"{key}-tracks.csv"
-            with fn.open("w", newline="") as f:
+            with fn.open("w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["path", "step", "valid_time"] + names)
                 if paths.size:
@@ -128,7 +128,7 @@ def main() -> int:
         print(json.dumps({key: info}), flush=True)
         del model
         torch.cuda.empty_cache()
-    (out / "earth2-diagnose.json").write_text(json.dumps(receipt, indent=1))
+    (out / "earth2-diagnose.json").write_text(json.dumps(receipt, indent=1), encoding="utf-8")
     return 0
 
 

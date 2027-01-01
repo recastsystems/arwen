@@ -340,7 +340,6 @@ class StreamedFilter:
         from gpuwm.core.dfi_initialization import _require_finite_pass
         from gpuwm.core.dfi_model import ModelDfiState
         from gpuwm.core.streaming import prime_lazy_carriers
-        from gpuwm.ocean.seaice import refuse_ice_from_the_filter
         from tilestream import physics_inventory
         agreed, kept = {}, {}
         self._shared = {}
@@ -383,8 +382,6 @@ class StreamedFilter:
                 state._dfi_filtered = True
             del state._dfi_diagnostics
             if state.physics is not None:
-                refuse_ice_from_the_filter(state.physics.fields, self.bundle.store,
-                                           1 if self.node is None else self.node.cfg.grid_id)
                 prime_lazy_carriers(state, cfg)
             self._fill.take(state, index, j0, rows, **({"south": south, "height": height} if height != rows else {}))
             if begins is None and self.frame is not None:

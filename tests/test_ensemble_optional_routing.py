@@ -8,6 +8,8 @@ import pytest
 
 @pytest.fixture
 def excluded(monkeypatch):
+    # The forecast module itself imports the routing's scope: it is there before the packages are taken away.
+    import gpuwm.prepared_single_domain_forecast  # noqa: F401
     original = builtins.__import__
     attempts = []
     def guarded(name, *args, **kwargs):

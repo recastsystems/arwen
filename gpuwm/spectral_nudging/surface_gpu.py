@@ -46,12 +46,12 @@ def _strict(requested):
 
 def _module(strict):
     import cupy as cp
-    source = Path(__file__).with_name("surface.cu").read_text()
+    source = Path(__file__).with_name("surface.cu").read_text(encoding="utf-8")
     if strict:
         header = Path(__file__).parents[1] / "core/kernels/glibc_flt32.cuh"
-        source = "#define SURFACE_FDDA_STRICT\n" + header.read_text() + source
-    options = (("--std=c++17","--fmad=false","--ftz=false",
-                "--prec-div=true","--prec-sqrt=true") if strict else
+        source = "#define SURFACE_FDDA_STRICT\n" + header.read_text(encoding="utf-8") + source
+    # No --ftz here: RawModule puts -ftz=true behind these, the last one counts, and NVRTC 12.8 takes only one of them.
+    options = (("--std=c++17","--fmad=false","--prec-div=true","--prec-sqrt=true") if strict else
                ("--std=c++17",))
     module = cp.RawModule(code=source, options=options)
     from gpuwm.certify.kernel_manifest import record_module

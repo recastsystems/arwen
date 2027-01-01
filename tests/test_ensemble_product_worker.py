@@ -150,13 +150,23 @@ class ProductWorkerTest(unittest.TestCase):
             self.assertEqual(result["valid_time"], request["valid_time"])
 
     def test_coordinate_replacement_during_rust_read_fails_before_finish(self):
+        self._check_coordinate_rewrite(restore_time=False)
+
+    def test_same_size_coordinate_rewrite_with_unchanged_clock_fails(self):
+        self._check_coordinate_rewrite(restore_time=True)
+
+    def _check_coordinate_rewrite(self, *, restore_time):
         with tempfile.TemporaryDirectory(dir=WORKSPACE) as temporary:
             root = Path(temporary).resolve()
             request = self.fixture(root)
             coordinate = Path(request["coordinate_file"]["path"])
             class ChangedCoordinates:
                 def __enter__(self):
+                    before = coordinate.stat()
                     coordinate.write_bytes(b"changed coordinate payload")
+                    if restore_time:
+                        os.utime(coordinate, ns=(before.st_atime_ns, before.st_mtime_ns))
+                        assert worker._signature(coordinate.stat()) == worker._signature(before)
                     return SimpleNamespace(variables={"XLAT": np.ones((2, 2), np.float32),
                                                        "XLONG": np.ones((2, 2), np.float32)})
                 def __exit__(self, *unused):
@@ -296,3 +306,25 @@ def test_symlinked_output_folder_keeps_every_outside_the_folder_refusal(tmp_path
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("body", [b"", b"sample", bytes(range(256)) * 8193], ids=["empty", "short", "multiple-blocks"])
+def test_worker_hashes_the_open_artifact_and_detects_a_changed_descriptor(tmp_path, monkeypatch, body):
+    from gpuwm.io.npfiles import Sha256
+    from gpuwm.ensemble.physical_fields import sha256_of_file
+
+    path = tmp_path / "artifact"
+    path.write_bytes(body)
+    expected = {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+    assert worker._identity(path, expected=expected)[0] == expected
+    assert sha256_of_file(path) == expected["sha256"]
+    native = Sha256.update_file
+
+    def during_read(self, stream, length):
+        with path.open("ab") as out:
+            out.write(b"!")
+        return native(self, stream, length)
+
+    monkeypatch.setattr(Sha256, "update_file", during_read)
+    with pytest.raises(ValueError, match="file changed"):
+        worker._identity(path)

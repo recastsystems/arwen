@@ -48,7 +48,7 @@ computer with 6 GB of its memory in use by other things:
 | 32 GB | Windows, WSL2 | 1088 x 872 | 1098 x 878 | 1098 x 878 | 1098 x 878 |
 | 32 GB | Linux | 1184 x 948 | 1192 x 952 | 1192 x 952 | 1192 x 952 |
 | 64 GB | Windows, WSL2 | 1504 x 1204 | 1568 x 1256 | 1576 x 1262 | 1576 x 1262 |
-| 64 GB | Linux | 1732 x 1386 | 1766 x 1412 | 1824 x 1460 | 1824 x 1460 |
+| 64 GB | Linux | 1732 x 1386 | 1822 x 1458 | 1824 x 1460 | 1824 x 1460 |
 | 128 GB | Windows, WSL2 | 2000 x 1600 | 2000 x 1600 | 2000 x 1600 | 2000 x 1600 |
 | 128 GB | Linux | 2000 x 1600 | 2000 x 1600 | 2000 x 1600 | 2000 x 1600 |
 
@@ -117,7 +117,7 @@ Three modes:
 Some settings need the whole domain on the card, and a domain that uses one
 does not run in tiles:
 
-- the chemistry sets with sulfur (`gocart_lite`, `gocart_simple`), and dust on a periodic domain;
+- dust on a periodic domain;
 - `obs_scl_neg_qv_innov = 1` with `obs_nudge_mois = 1` in the nudging toward reports;
 - the Tiedtke cumulus scheme (`cu_physics = 6`) in strict numerics, except in tiles of whole rows;
 - `[spectral_numerics]` with a `mode` other than `"off"`;
@@ -125,10 +125,12 @@ does not run in tiles:
 - a `gpuwm downscale` child with `mp_physics = 40` and aerosol (`aercu_opt`) under Kain-Fritsch.
 
 With `mode = "on"` the configuration is refused before the run, by the name of the setting; `auto` runs the domain whole, or
-says before the download that it does not fit.  The `[radar_heating]` table heats one domain without nests, whole or in tiles.
+says before the download that it does not fit.  The `[radar_heating]` table supports one grid or a
+prepared tree of fixed grids with separate `windows = "heating/{domain}"` series.
 
-Chemistry (`chem_sets = "smoke"`, `"dust"`, `"gocart_primary"`, `"cams_aq"`) runs in tiles:
-a run whose smoke does not fit the card whole goes into tiles, and says so.
+Chemistry (`chem_sets = "smoke"`, `"dust"`, `"gocart_primary"`, `"cams_aq"`
+and the two GOCART sulfur sets with `cams-oxidants`) runs in tiles.
+A run whose smoke does not fit the card whole goes into tiles, and says so.
 A cumulus scheme may run with them, and lifts the smoke or the dust.
 Every tracer has the words of the whole run. The checkpoint's mass bookkeeping (`chemdiag_ledger_*`),
 which no step reads, is added up tile by tile and differs from the whole run's in its last digits:

@@ -252,62 +252,31 @@ def test_another_series_of_the_same_files_is_read_as_they_are(tmp_path):
     assert NZ == 24
 
 
-# --- a change of 25 m at most under a child that follows: it always ran ---
+# --- a change of 25 m at most under a child that follows ---
 
-def _cut_under(value, frames, folder, monkeypatch, capsys):
-    """What the child reads under ``value`` of the constant, and the line about the ground."""
-    monkeypatch.setattr(nest_ground, "SMALL_CHANGE_UNDER_A_FOLLOWING_CHILD", value)
-    capsys.readouterr()
-    segment, _ = _follow(frames, folder / value)
-    return segment, [folder / value / frame.path.name for frame in frames], capsys.readouterr().out
-
-
-def test_a_small_change_under_a_following_child_is_taken_as_it_was_until_the_constant_says_otherwise(
-        tmp_path, monkeypatch, capsys):
-    assert nest_ground.SMALL_CHANGE_UNDER_A_FOLLOWING_CHILD == "as-it-is"
+def test_a_small_change_under_a_following_child_is_put_on_one_ground(tmp_path, capsys):
+    """Up to 3.1.4 the later frames' air was taken as the file has it, up to 3 hPa beside the height of the first frame."""
     frames = _parent(tmp_path / "parent", hill=lambda i, j: 20.0 + 0.0 * i)
-    segment, kept, line = _cut_under("as-it-is", frames, tmp_path, monkeypatch, capsys)
-    assert "is taken as it is (the change is 20 m at most)" in line
-    _, moved, line = _cut_under("one-ground", frames, tmp_path, monkeypatch, capsys)
-    assert "is put on that ground" in line
+    capsys.readouterr()
+    segment, _ = _follow(frames, tmp_path / "windows")
+    assert "is put on that ground" in capsys.readouterr().out
     here = (slice(segment.window_j, segment.window_j + segment.window_ny),
             slice(segment.window_i, segment.window_i + segment.window_nx))
     first = _raw(frames[0].path)
     truth = _columns(first["HGT"])
     mass = (truth["MU"] + truth["MUB"])[here]
-    for frame, as_it_is, on_one in zip(frames[1:], kept[1:], moved[1:]):
-        was, as_it_is, on_one = _raw(frame.path), _raw(as_it_is), _raw(on_one)
+    for frame in frames[1:]:
+        was, cut = _raw(frame.path), _raw(tmp_path / "windows" / frame.path.name)
         assert ((was["HGT"] != first["HGT"])[here]).sum() > 40
-        for name in NAMES[1:-2]:        # the height of the first frame, everything else as the file has it
-            assert np.array_equal(as_it_is[name], was[name][(..., *here)]), name
-        assert np.array_equal(as_it_is["HGT"], first["HGT"][here]) and np.array_equal(on_one["HGT"], first["HGT"][here])
-        assert np.abs(on_one["MU"] + on_one["MUB"] - mass).max() < 5.0
-        assert np.abs(as_it_is["MU"] + as_it_is["MUB"] - mass).max() > 150.0
+        assert np.array_equal(cut["HGT"], first["HGT"][here])
+        assert np.abs((was["MU"] + was["MUB"])[here] - mass).max() > 150.0
+        assert np.abs(cut["MU"] + cut["MUB"] - mass).max() < 5.0
 
 
-def test_a_parent_that_was_refused_is_put_on_one_ground_under_either_value(tmp_path, monkeypatch, capsys):
-    frames = _parent(tmp_path / "parent")
-    _, one, line = _cut_under("as-it-is", frames, tmp_path, monkeypatch, capsys)
-    assert "is put on that ground" in line and _still(frames).nest_ground is not None
-    _, other, again = _cut_under("one-ground", frames, tmp_path, monkeypatch, capsys)
-    assert again == line and [a.read_bytes() for a in one] == [b.read_bytes() for b in other]
-
-
-@pytest.mark.parametrize("west, height, value, old", [
-    (6, 24.0, "as-it-is", True),             # beside the edge: the rows were counted on over the nest's place
-    (6, 24.0, "one-ground", False),
-    (30, 400.0, "as-it-is", False),          # refused before
-])
-def test_a_moving_parent_that_ran_keeps_the_rows_it_was_read_with(tmp_path, monkeypatch, west, height, value, old):
-    from gpuwm import moving_downscale as moving
-
-    monkeypatch.setattr(nest_ground, "SMALL_CHANGE_UNDER_A_FOLLOWING_CHILD", value)
+@pytest.mark.parametrize("west, height", [(6, 24.0), (30, 400.0)])
+def test_the_edge_rows_of_a_moving_parent_are_counted_beside_its_nests(tmp_path, west, height):
     frames = _parent(tmp_path, ((west, 30), (west, 35), (west, 35)), origins=MOVES, hill=lambda i, j: height + 0.0 * i)
-    before = blended_rows(frames, ROWS, beside_nests=False)
-    assert before != ROWS
-    rows = moving._rows_without_own_ground(
-        lambda rows: _plan(frames, AT, blend=moving.Blend(rows) if rows else None), frames, ROWS)
-    assert rows == (before if old else ROWS)
+    assert blended_rows(frames, ROWS) == ROWS
 
 
 def test_a_parents_files_may_have_any_name(tmp_path):

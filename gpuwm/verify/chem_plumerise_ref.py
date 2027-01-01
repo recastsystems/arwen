@@ -81,7 +81,7 @@ def reference_column(case, arm, *, namespace=None):
     incoming=np.asarray(case['ebu_in'],dtype=np.float32)
     from pathlib import Path
     import json
-    groups=json.loads((Path(__file__).resolve().parent.parent/'data/chem/plumerise/fire_groups.v1.json').read_text())['groups']
+    groups=json.loads((Path(__file__).resolve().parent.parent/'data/chem/plumerise/fire_groups.v1.json').read_text(encoding="utf-8"))['groups']
     heat=np.zeros((5,202),dtype=np.float32)
     for g,entry in enumerate(groups,1): heat[g,1:3]=entry['heat_min'],entry['heat_max']
     out=np.zeros((nz,len(incoming)),dtype=np.float32)

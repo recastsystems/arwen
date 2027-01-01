@@ -20,7 +20,14 @@ pub(super) const PRODUCTS: &[(&str, CanonicalField)] = &[
     ("lightning_threat_2", CanonicalField::LightningThreat2),
     ("lightning_threat_3", CanonicalField::LightningThreat3),
     ("pr92_flash_rate", CanonicalField::Pr92FlashRate),
+    (ROTATION, CanonicalField::LowestLevelVorticity),
+    (LOWEST_WIND, CanonicalField::LowestLevelWind),
+    (SEA_PRESSURE, CanonicalField::LowestLevelSeaPressure),
 ];
+/// The planes of the lowest model level: the maps of a storm in a fine nest.
+const ROTATION: &str = "lowest_level_vorticity";
+const LOWEST_WIND: &str = "lowest_level_wind";
+const SEA_PRESSURE: &str = "nest_sea_level_pressure";
 pub(super) const SURFACE: &[&str] = &[
     "heat_index_2m",
     "wind_chill_2m",
@@ -137,16 +144,17 @@ pub(super) fn compute(
         volumes: Vec::new(),
         notes: Vec::new(),
     };
-    let mut parts: [WrfHourFields; 4] = std::array::from_fn(|_| part());
+    let mut parts: [WrfHourFields; 5] = std::array::from_fn(|_| part());
     let mut band_columns = None;
-    let columns = PRODUCTS[1..].iter().any(|r| selected(o, r.0));
+    let columns = PRODUCTS[1..].iter().filter(|r| ![ROTATION, LOWEST_WIND, SEA_PRESSURE].contains(&r.0)).any(|r| selected(o, r.0));
     {
-        let [surface, wbgt, column, pr92] = &mut parts;
+        let [surface, wbgt, column, pr92, lowest] = &mut parts;
         let proj = &proj;
         let band_columns = &mut band_columns;
         rayon::scope(|scope| {
             scope.spawn(move |_| surface_group(surface, f, ti, g, proj.clone(), o));
             scope.spawn(move |_| wbgt_group(wbgt, f, ti, g, proj.clone(), o));
+            scope.spawn(move |_| lowest_group(lowest, f, ti, g, proj.clone(), o));
             if columns {
                 scope.spawn(move |_| column_group(column, f, ti, g, proj.clone(), o));
                 scope.spawn(move |_| *band_columns = pr92_group(pr92, f, ti, g, proj.clone(), o));
@@ -353,6 +361,84 @@ fn wbgt_group(
     }
 }
 
+/// The vorticity of a wind along a grid whose sides have these angles, without the planet's own, in hundredths of 1/s and
+/// positive where it turns as a cyclone of its hemisphere does.
+fn cyclonic(
+    (u, v): (&[f64], &[f64]),
+    (sin, cos): (&[f64], &[f64]),
+    (lat, lon): (&[f64], &[f64]),
+    ny: usize,
+    nx: usize,
+) -> Result<Vec<f64>, String> {
+    let (east, north): (Vec<f32>, Vec<f32>) = (0..nx * ny)
+        .into_par_iter()
+        .map(|i| ((u[i] * cos[i] - v[i] * sin[i]) as f32, (v[i] * cos[i] + u[i] * sin[i]) as f32))
+        .unzip();
+    let turning = crate::isobaric_vorticity::absolute_vorticity(lat, lon, &east, &north, ny, nx)?;
+    Ok(turning
+        .into_par_iter()
+        .zip(lat)
+        .map(|(z, lat)| {
+            let own = f64::from(z) - 2.0 * 7.2921159e-5 * lat.to_radians().sin();
+            if *lat < 0.0 { -100.0 * own } else { 100.0 * own }
+        })
+        .collect())
+}
+
+/// Wind and vorticity on the lowest model level. The vorticity is that of the wind turned to true east and north
+/// ([`crate::isobaric_vorticity`]), without the planet's own, in hundredths of 1/s and positive where it turns as a
+/// cyclone of its hemisphere does.
+fn lowest_group(
+    out: &mut WrfHourFields,
+    f: &WrfFile,
+    ti: usize,
+    g: &LatLonGrid,
+    proj: Option<GridProjection>,
+    o: &WrfProcessOptions,
+) {
+    if selected(o, SEA_PRESSURE) {
+        match sea_pressure(f, ti) {
+            Ok(values) => push(out, g, proj.clone(), o, SEA_PRESSURE, "hPa", values),
+            Err(e) => out.notes.push(format!("{SEA_PRESSURE} unavailable: {e}")),
+        }
+    }
+    if !selected(o, ROTATION) && !selected(o, LOWEST_WIND) {
+        return;
+    }
+    let _timed = rustwx_core::timings::span("calc", "lowest_level");
+    let cells = f.nx * f.ny;
+    let volume = [f.nz, f.ny, f.nx];
+    let result = (|| -> Result<(Vec<f64>, Vec<f64>), String> {
+        let (u, v) = rayon::join(|| read(f, ti, "ua", &volume), || read(f, ti, "va", &volume));
+        let (u, v) = (u?, v?);
+        let speed: Vec<f64> = u[..cells].par_iter().zip(&v[..cells]).map(|(u, v)| u.hypot(*v)).collect();
+        if !selected(o, ROTATION) {
+            return Ok((speed, Vec::new()));
+        }
+        let (sin, cos) = (f.sinalpha(ti).map_err(|e| e.to_string())?, f.cosalpha(ti).map_err(|e| e.to_string())?);
+        if sin.len() != cells || cos.len() != cells {
+            return Err("the angles of the grid do not fit it".into());
+        }
+        let lat: Vec<f64> = g.lat_deg.iter().map(|v| f64::from(*v)).collect();
+        let lon: Vec<f64> = g.lon_deg.iter().map(|v| f64::from(*v)).collect();
+        Ok((speed, cyclonic((&u[..cells], &v[..cells]), (&sin[..], &cos[..]), (&lat, &lon), f.ny, f.nx)?))
+    })();
+    match result {
+        Ok((speed, turning)) => {
+            push(out, g, proj.clone(), o, LOWEST_WIND, "m/s", speed);
+            if !turning.is_empty() {
+                push(out, g, proj, o, ROTATION, "10^-2 s^-1", turning);
+            }
+        }
+        Err(e) => out.notes.push(format!("{ROTATION} and {LOWEST_WIND} unavailable: {e}")),
+    }
+}
+
+/// The sea-level pressure of the ordinary map before it is smoothed, hPa: on a nest from the lowest level's pressure.
+fn sea_pressure(f: &WrfFile, ti: usize) -> Result<Vec<f64>, String> {
+    Ok(crate::wrf_process::shuell_mslp(f, ti, f.nx * f.ny)?.into_iter().map(|p| f64::from(p) / 100.0).collect())
+}
+
 /// Haines, hot-dry-windy and the McCaul lightning threats, from one set of columns.
 fn column_group(
     out: &mut WrfHourFields,
@@ -542,6 +628,34 @@ mod tests {
         // Surface indices retain their recipe-slot names, not primitive aliases.
         assert!(names.iter().any(|n| n == "heat_index_2m"));
         assert!(names.iter().any(|n| n == "apparent_temperature_2m"));
+    }
+}
+
+#[cfg(test)]
+mod cyclonic_tests {
+    /// Air that turns like a wheel, 0.05 1/s of vorticity, on a grid of 100 m turned by an angle: the same number at every
+    /// angle, positive for a cyclone on either side of the equator.
+    #[test]
+    fn a_cyclone_is_positive_in_both_hemispheres_and_on_a_turned_grid() {
+        let (nx, ny) = (31usize, 25usize);
+        for (lat0, spin, angle) in [(35.0f64, 1.0f64, 0.0f64), (35.0, 1.0, 0.4), (-35.0, -1.0, 0.0), (-35.0, -1.0, -0.7), (35.0, -1.0, 0.4)] {
+            let (s, c) = angle.sin_cos();
+            let (mut u, mut v, mut lat, mut lon) = (vec![], vec![], vec![], vec![]);
+            for j in 0..ny {
+                for i in 0..nx {
+                    // Metres along the grid's own sides, and the wind along them.
+                    let (x, y) = ((i as f64 - 15.0) * 100.0, (j as f64 - 12.0) * 100.0);
+                    u.push(-0.025 * spin * y);
+                    v.push(0.025 * spin * x);
+                    let (east, north) = (x * c - y * s, y * c + x * s);
+                    lat.push(lat0 + (north / 6_370_000.0).to_degrees());
+                    lon.push(-97.0 + (east / (6_370_000.0 * lat0.to_radians().cos())).to_degrees());
+                }
+            }
+            let got = super::cyclonic((&u, &v), (&vec![s; nx * ny], &vec![c; nx * ny]), (&lat, &lon), ny, nx).unwrap();
+            let want = if (lat0 > 0.0) == (spin > 0.0) { 5.0 } else { -5.0 };
+            assert!((got[12 * nx + 15] - want).abs() < 0.05, "{lat0} {spin} {angle}: {}", got[12 * nx + 15]);
+        }
     }
 }
 

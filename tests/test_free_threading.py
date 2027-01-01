@@ -129,7 +129,7 @@ def _interpreter(monkeypatch, *, free_threaded, locked):
 
 
 @pytest.mark.parametrize("free_threaded, locked", [(False, True), (True, True)])
-def test_multi_card_split_runs_with_one_line_while_the_lock_is_on(real_lock_gate, monkeypatch,
+def test_multi_card_split_offers_two_commands_while_the_lock_is_on(real_lock_gate, monkeypatch,
                                                                   capsys, free_threaded, locked):
     # Speed only (byte-identical histories): the
     # split runs and says why it is slower than it could be, once.
@@ -138,7 +138,7 @@ def test_multi_card_split_runs_with_one_line_while_the_lock_is_on(real_lock_gate
     ft.refuse_multi_card_under_gil(8, "gpuwm go")
     err = capsys.readouterr().err
     assert ft.MULTI_CARD_GIL_REFUSAL in err
-    assert "8-card" in err and len(err.splitlines()) == 1
+    assert "8 cards take turns" in err and len(err.splitlines()) == 2
     ft.refuse_multi_card_under_gil(8, "gpuwm go")
     assert capsys.readouterr().err == ""
 
@@ -168,7 +168,7 @@ def test_go_door_plans_devices_two_on_a_gil_build(real_lock_gate, monkeypatch, t
     ft._WARNED.clear()
     plan = _go_plan(tmp_path, 2)
     assert plan["devices_count_override"] == 2
-    assert "serialised by the GIL" in capsys.readouterr().err
+    assert "2 cards take turns" in capsys.readouterr().err
 
 
 def test_go_door_passes_devices_one_on_a_gil_build(real_lock_gate, monkeypatch, tmp_path):
@@ -183,34 +183,31 @@ def test_go_door_passes_devices_two_free_threaded(real_lock_gate, monkeypatch, t
     assert plan["devices_count_override"] == 2
 
 
-@pytest.mark.parametrize("windows, rebuild", [
-    (False, "rm -rf .venv && bash install.sh"),
-    (True, "Remove-Item -Recurse -Force .venv; .\\install.ps1"),
+@pytest.mark.parametrize("windows, activate", [
+    (False, ". .venv-t/bin/activate"),
+    (True, r".\.venv-t\Scripts\Activate.ps1"),
 ])
 def test_doctor_names_a_locked_interpreter_without_blocking(real_lock_gate, monkeypatch,
-                                                            windows, rebuild):
-    # The installers make .venv on 3.14t by default since 2.8.8, so the remedy
-    # is to let them make it again -- not to export GPUWM_PYTHON by hand.  It
-    # is printed as comments only: doctor's closing line says every remedy line
-    # runs "as printed, in the order printed", and a pasted report must not
-    # delete the environment it runs in part-way through the other gaps'
-    # commands (tests/test_doctor.py holds every remedy to that claim).  The
-    # spelling follows the shell the report is forced to, not the host.
+                                                            windows, activate):
+    # These optional commands stay commented so that pasting the report never
+    # changes the environment used by the remaining repair commands.
     from gpuwm import bridges, doctor
     _interpreter(monkeypatch, free_threaded=False, locked=True)
     monkeypatch.setattr(bridges, "WINDOWS_SHELL", windows)
     check = doctor._host_threads_check()
     assert check.status == "info" and check.blocking is False
-    assert sys.executable in check.detail and "GIL build" in check.detail
-    assert "--devices N>1" in check.detail and "slower" in check.detail
+    assert sys.executable in check.detail and "standard Python" in check.detail
+    assert "--devices 2" in check.detail and "slower" in check.detail
     # No 0.78x: that figure was taken on 2.8.7, while every step also copied
     # the state to the host and back, and the changelog gives it to that copy.
     assert "0.78" not in check.detail and "0.78" not in ft.MULTI_CARD_GIL_REFUSAL
     assert "take turns" in check.detail
     lines = [line.strip() for line in check.remedy.splitlines() if line.strip()]
     assert all(line.startswith("#") for line in lines), lines
-    assert any(line.lstrip("# ") == rebuild for line in lines), lines
-    assert any(line.lstrip("# ") == ft.MULTI_CARD_GIL_REFUSAL for line in lines), lines
+    assert len(lines) == 2
+    assert lines[0] == "# uv venv --python 3.14t .venv-t"
+    assert lines[1].startswith("# uv pip install --python .venv-t ") and activate in lines[1]
+    assert "rm -rf" not in check.remedy and "Remove-Item" not in check.remedy
     assert "GPUWM_PYTHON" not in check.remedy
 
 
@@ -220,16 +217,17 @@ def test_doctor_names_a_free_threaded_build_with_the_lock_forced_on(real_lock_ga
     monkeypatch.setenv("PYTHON_GIL", "1")
     check = doctor._host_threads_check()
     assert check.status == "info" and check.blocking is False
-    assert "PYTHON_GIL=1" in check.detail and "--devices N>1" in check.detail
-    assert ft.MULTI_CARD_GIL_REFUSAL in check.remedy
+    assert "PYTHON_GIL=1" in check.detail and "--devices 2" in check.detail
+    assert "PYTHON_GIL" in check.remedy and "gpuwm doctor" in check.remedy
+    assert "uv venv" not in check.remedy and "PYTHON_GIL=0" not in check.remedy
 
 
 def test_doctor_verifies_a_free_threaded_interpreter(real_lock_gate, monkeypatch):
     from gpuwm import doctor
     _interpreter(monkeypatch, free_threaded=True, locked=False)
     check = doctor._host_threads_check()
-    assert check.status == "verified" and "GIL off" in check.brief
-    assert "free-threaded build" in check.detail
+    assert check.status == "verified" and "cards can work at once" in check.brief
+    assert "free-threaded Python" in check.detail
 
 
 class _Reexecuted(Exception):
@@ -307,4 +305,4 @@ def test_go_dry_run_passes_devices_one_on_a_gil_build(real_lock_gate, monkeypatc
     rc = _front_door_go(tmp_path, source, 1)
     captured = capsys.readouterr()
     assert rc == 0, captured.out + captured.err
-    assert "serialised by the GIL" not in captured.err
+    assert "cards take turns" not in captured.err

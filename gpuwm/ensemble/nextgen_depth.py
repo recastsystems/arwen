@@ -58,6 +58,11 @@ class ChannelDepthArchive:
     def root(self):
         return Path(self._root() if callable(self._root) else self._root)
 
+    def take_back(self, member_id, kept):
+        """The member goes back to a checkpoint: an hour already filed keeps its file, as the reaches keep its count."""
+        with self.lock:
+            self.restored |= {key for key in self.samples if key[1] == member_id and key[0] not in kept}
+
     def accept(self, *, member_id, valid_time, feature_id, channel_depth_m, stream):
         from gpuwm.io.classic_product import ClassicProduct
         from gpuwm.ensemble.restart_roster import digest_file, relative_file

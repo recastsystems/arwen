@@ -457,3 +457,256 @@ def test_a_split_domain_gives_the_same_words(step):
     for slot in severe.PERSISTENT:
         joined = np.concatenate([part[slot] for part in parts], axis=1)
         assert joined.tobytes() == whole._scratch[slot].tobytes(), slot
+
+
+def sea_level_pressure(p, height, tv):
+    """The maps' reduction in binary64, from full pressure, height and virtual temperature of the mass levels."""
+    p, height, tv = (np.asarray(value, "f8") for value in (p, height, tv))
+    far = p[0] - p >= 1e4
+    above = np.where(far.any(0), far.argmax(0), len(p) - 1)[None]
+    upper, lower = (lambda value: np.take_along_axis(value, above, 0)[0]), (lambda value: np.take_along_axis(value, above - 1, 0)[0])
+    aim = p[0] - 1e4
+    share = np.log(aim / lower(p)) / np.log(upper(p) / lower(p))
+    warm = lower(tv) + share * (upper(tv) - lower(tv))
+    ground = warm * (p[0] / aim) ** (0.0065 * 287.0 / 9.81)
+    sea = warm + 0.0065 * (lower(height) + share * (upper(height) - lower(height)))
+    sea = np.where((ground <= 290.66) & (sea >= 290.66), 290.66, 290.66 - 0.005 * (ground - 290.66) ** 2)
+    return p[0] * np.exp(2.0 * 9.81 * height[0] / (287.0 * (sea + ground)))
+
+
+def columns(rng, shape=SHAPE, moist=True):
+    """Hydrostatic columns from below the sea to 5.5 km, polar to tropical, over levels from thin to thick."""
+    nz, ny, nx = shape
+    state = host.state(shape, qv=0.0)
+    ground, warm = rng.uniform(-100, 5500, (ny, nx)), rng.uniform(210, 315, (ny, nx))
+    steps = rng.uniform(40, 900, (ny, nx)) * rng.uniform(0.7, 1.3, (nz, ny, nx))
+    faces = np.concatenate([np.zeros((1, ny, nx)), np.cumsum(steps, 0)])
+    height = ground + 0.5 * (faces[1:] + faces[:-1])
+    temperature = np.maximum(warm - 6e-3 * (height - ground) + rng.normal(0, 2, (nz, ny, nx)), 185.0)
+    p = np.clip(1.013e5 * np.exp(-ground / 8000), 5e4, 1.08e5) * np.exp(-9.81 * (height - height[0]) / (287 * 250.0))
+    state.qv[:] = rng.random((nz, ny, nx)) * 0.03 * np.exp(-(height - ground) / 2500) - 1e-5
+    state.p[:] = p
+    theta = temperature * (1e5 / p) ** (2 / 7)
+    state.use_theta_m = int(moist)
+    state.thp[:] = theta * (1 + 1.60836237 * state.qv.astype("f8") * moist) - state.thb[:, None, None]
+    state.php[:] = 9.80665 * (ground + faces) - state.phb[:, None, None]
+    # What the kernel is given is what binary32 holds of all this.
+    theta = (state.thp.astype("f8") + state.thb[:, None, None]) / (1 + 1.60836237 * state.qv.astype("f8") * moist)
+    face = (state.php.astype("f8") + state.phb[:, None, None]) / 9.80665
+    p = state.p.astype("f8")
+    return state, sea_level_pressure(p, 0.5 * (face[1:] + face[:-1]),
+                                     theta * (p / 1e5) ** (2 / 7) * (1 + 0.608 * np.maximum(state.qv, 0)))
+
+
+@pytest.mark.parametrize("moist", [True, False])
+def test_sea_level_pressure_is_the_maps_reduction(step, moist):
+    """Binary32 against binary64 on 1,260 columns: polar and tropical, below the sea and on high ground, thin and thick levels."""
+    rng = np.random.default_rng(21)
+    worst, sea = 0.0, []
+    for _ in range(20):
+        state, exact = columns(rng, moist=moist)
+        assert (state.p[0] - state.p[-1] > 1e4).all()
+        out = step(state)
+        assert np.array_equal(out["MSLP_MIN"], out["MSLP_MAX"])
+        worst = max(worst, np.abs(out["MSLP_MIN"] - exact).max())
+        severe.reset(state)
+        sea.append(exact)
+    assert np.min(sea) < 9.6e4 and np.max(sea) > 1.1e5
+    assert worst < 0.03, worst                          # Pa; a word at 1000 hPa is 0.008 wide
+
+
+def test_a_column_without_a_level_100_hpa_up_goes_on_from_its_two_highest(step):
+    """As the maps do. No real column is so low."""
+    state = host.state(SHAPE, top=600.0, qv=0.01)
+    assert (state.p[0] - state.p[-1] < 1e4).all()
+    face = state.phb.astype("f8") / 9.80665
+    p = state.p.astype("f8")
+    exact = sea_level_pressure(p, np.broadcast_to(0.5 * (face[1:] + face[:-1])[:, None, None], SHAPE),
+                               state.thb.astype("f8")[:, None, None] * (p / 1e5) ** (2 / 7) * (1 + 0.608 * state.qv.astype("f8")))
+    assert np.abs(step(state)["MSLP_MIN"] - exact).max() < 0.05
+
+
+def test_the_pressure_extremes_hold_every_step_and_no_zero(step):
+    """Each cell's lowest and highest step, exactly; a cell without a counted step holds 0 and mixes it with nothing."""
+    rng = np.random.default_rng(22)
+    state, _ = columns(rng)
+    alone, _ = columns(np.random.default_rng(22))      # the same columns, whose extremes start again at every step
+    calm = state.p.copy()
+    seen = []
+    for number in range(6):
+        state.p[:] = calm * (1 + 0.004 * np.sin(number + 10 * rng.random(SHAPE[1:])))
+        alone.p[:] = state.p
+        severe.reset(alone)
+        seen.append(step(alone)["MSLP_MIN"].copy())
+        assert (seen[-1] > 8e4).all()
+        out = step(state)
+        assert np.array_equal(out["MSLP_MIN"], np.min(seen, 0)) and np.array_equal(out["MSLP_MAX"], np.max(seen, 0))
+    assert (np.max(seen, 0) - np.min(seen, 0) > 300).any()
+    # A history write starts both again: the next step alone fills them.
+    severe.reset(state)
+    assert not out["MSLP_MIN"].any() and not out["MSLP_MAX"].any()
+    state.p[:] = calm
+    out = step(state)
+    assert (out["MSLP_MIN"] == out["MSLP_MAX"]).all() and (out["MSLP_MIN"] > 8e4).all()
+    # New ground of a moved nest is 0 too, beside cells that go on.
+    kept = {name: out[name].copy() for name in ("MSLP_MIN", "MSLP_MAX")}
+    for name in kept:
+        out[name][:, 5:] = 0.0
+    state.p[:] = calm * 1.001
+    out = step(state)
+    assert np.array_equal(out["MSLP_MIN"][:, :5], kept["MSLP_MIN"][:, :5]) and (out["MSLP_MAX"][:, :5] > kept["MSLP_MAX"][:, :5]).all()
+    assert (out["MSLP_MIN"][:, 5:] == out["MSLP_MAX"][:, 5:]).all() and (out["MSLP_MIN"][:, 5:] > 8e4).all()
+
+
+def test_the_pressure_extremes_wait_for_the_start_and_ignore_what_is_no_number(step):
+    state, _ = columns(np.random.default_rng(23))
+    state.elapsed_seconds = 60.0
+    out = step(state, steps=3, severe_diagnostics_start_minutes=10.0)
+    assert not out["MSLP_MIN"].any() and not out["MSLP_MAX"].any()
+    state.elapsed_seconds = 600.0
+    state.p[0, 2, 3] = np.nan
+    out = step(state, severe_diagnostics_start_minutes=10.0)
+    empty = np.zeros(SHAPE[1:], bool)
+    empty[2, 3] = True
+    for name in ("MSLP_MIN", "MSLP_MAX"):
+        assert np.array_equal(out[name] == 0, empty) and np.isfinite(out[name]).all()
+
+
+def test_a_nest_s_feedback_is_folded_only_where_a_step_has_counted(kernel, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: a parent's file is written behind the feedback, and the pressure made from it lay outside
+    the file's own extremes."""
+    host.use(monkeypatch, kernel)
+    state, _ = columns(np.random.default_rng(24))
+    severe.after_feedback(state)                        # before the set has planes
+    assert not state._scratch
+    severe.update(state, host.config(SHAPE))
+    low, high = (state._scratch[slot] for slot in severe.PRESSURE_SLOTS)
+    before = low.copy(), high.copy()
+    severe.after_feedback(state)                        # a state nobody has written into
+    assert np.array_equal(low, before[0]) and np.array_equal(high, before[1])
+    low[:, :2] = high[:, :2] = 0.0
+    state.p[:, :, :6] *= np.float32(0.998)
+    severe.after_feedback(state)
+    assert not low[:, :2].any() and not high[:, :2].any()
+    assert (low[:, 2:6] < before[0][:, 2:6]).all() and np.array_equal(high[:, 2:], before[1][:, 2:])
+    assert np.array_equal(low[:, 6:], before[0][:, 6:])
+
+
+def through_the_mass(state, mass):
+    """What the force of a nest leaves of its parent's words (nest_round_trip.couple_round_trip): each times the mass, and back."""
+    for name in ("thp", "qv", "php"):
+        words = getattr(state, name)
+        words *= mass
+        words *= np.float32(1) / mass
+
+
+@pytest.mark.parametrize("moist", [True, False])
+@pytest.mark.parametrize("exact, start", [(False, False), (True, False), (True, True)])
+def test_a_parent_s_file_lies_between_its_extremes_behind_a_feedback(kernel, monkeypatch, exact, start, moist):
+    """The coupler's own road for a parent held whole and one in tiles, which fold the same words, and the pressure a map makes
+    from the file each writes then. THE BREAKAGE THIS PREVENTS: strict numerics keeps the pressure of the parent's step and
+    writes the T of that step's end (WRF's th_phy_m_t0) beside vapour and heights from behind the feedback. The fold took the
+    temperature from behind the feedback as well, a mixture no file holds, and the file's pressure lay up to 8 Pa outside.
+    ``start``: a nest that begins while its parent runs."""
+    import sys
+    from types import SimpleNamespace
+    from gpuwm.core import diagnostics, nest_round_trip
+    from gpuwm.core.nest import NestCoupler
+    from gpuwm.core.state import adopt_wrf_theta_carrier
+    from gpuwm.io import wrfout
+    from test_nest_bounded_operands import _host_facade, _numpy_device
+    from test_nest_coupler import _nodes
+    host.use(monkeypatch, kernel)
+    _numpy_device(monkeypatch)
+    sys.modules["cupy"].empty_like = np.empty_like
+    monkeypatch.setattr("gpuwm.wrf_exact.ENABLED", exact)
+    monkeypatch.setattr(wrfout, "_WRF_EXACT", exact)
+    shape = (60, 16, 16)
+
+    def dry(state):
+        theta = state.thp + state.thb[:, None, None]
+        return theta / (1 + np.float32(1.60836237) * state.qv) if moist else theta
+
+    def diagnose(state, option, *, window=None):       # any column-local pressure of the fed-back fields will do
+        made = (state.p0 if hasattr(state, "p0") else state.mup[None] * state.c1h[:, None, None]) * (1 - state.thp / 5e4)
+        j, i, nj, ni = window
+        state.p[:, j:j+nj, i:i+ni] = made[:, j:j+nj, i:i+ni]
+
+    monkeypatch.setattr(diagnostics, "update_diagnostics", diagnose)
+    seen = []
+    for tiles in (False, True):
+        parent, child = _nodes()
+        state, _ = columns(np.random.default_rng(27), shape, moist)
+        state.mup = state.p[0].copy()                  # the pressure as a product, so that a window can make it from its own rows
+        state.c1h = np.exp(-np.arange(60) / 20.0).astype("f4")
+        state.p[:] = state.mup[None] * state.c1h[:, None, None]
+        for name in ("al", "dphb_resid", "alb", "pb", "rdnw", "c2h", "c3h", "c4h", "c3f", "c4f", "dc3f", "dc4f", "mub2d", "p_top"):
+            setattr(state, name, np.zeros(1, "f4"))
+        state.al = np.zeros(shape, "f4")
+        state.total_theta = lambda state=state: dry(state)
+        adopt_wrf_theta_carrier(state)                 # strict numerics holds theta above 300 K
+        cfg = host.config(shape, spec_zone=1, hypsometric_opt=2, mean_diag=False)
+        severe.update(state, cfg)
+        before = {slot: state._scratch[slot].copy() for slot in severe.PRESSURE_SLOTS}
+        coupler = NestCoupler(child, feedback=1, smooth_option=0)
+        parent.cfg.run, parent.state, parent.children = cfg, state, [child]
+        nest_round_trip.th_phy_m_t0_after_step(parent)
+        held = getattr(state, "_wrf_th_phy_m_t0", None)
+        assert (held is not None) is exact
+        if exact:
+            state.scratch(shape[1:], "wrf_exact_muts")  # it has stepped
+            through_the_mass(state, state.mup[None])
+        j0, j1, i0, i1 = coupler._feedback_ground(child)
+        ground = np.zeros(shape[1:], bool)
+        ground[j0:j1+1, i0:i1+1] = True
+        state.thp[:, ground] += np.float32(1.0)
+        state.qv[:, ground] = np.maximum(state.qv[:, ground] - np.float32(1e-3), 0)
+        state.php[:, ground] += np.float32(5.0)
+        if tiles:
+            facade = _host_facade(state)
+            owner = facade._streamed_domain
+            owner.steps = 7
+            owner.store.update({"scratch/" + slot: state._scratch[slot] for slot in severe.PRESSURE_SLOTS})
+            if exact:                                  # the tiles' own copy (streaming.refl_handoff_hook)
+                owner.store["scratch/wrf_history_t"] = held.copy()
+            parent.state = facade
+        coupler._prepared_feedback = {}
+        coupler.feedback_finalize(child, start=start)
+        seen.append({slot: state._scratch[slot].copy() for slot in severe.PRESSURE_SLOTS})
+        # The file: T, P + PB, QVAPOR and PH + PHB, as its writers take them.
+        if tiles:
+            t, p = owner.store.get("scratch/wrf_history_t"), owner.store["state/p"]
+        else:
+            t, p = wrfout._wrf_start_history_t(state), state.p
+        theta = (dry(state) if t is None else t + np.float32(300)).astype("f8")
+        face = (state.php.astype("f8") + state.phb[:, None, None]) / 9.80665
+        p = p.astype("f8")
+        slp = sea_level_pressure(p, 0.5 * (face[1:] + face[:-1]),
+                                 theta * (p / 1e5) ** (2 / 7) * (1 + 0.608 * np.maximum(state.qv, 0)))
+        low, high = (seen[-1][slot] for slot in severe.PRESSURE_SLOTS)
+        old_low, old_high = (before[slot] for slot in severe.PRESSURE_SLOTS)
+        outside = np.maximum(low - slp, slp - high)
+        assert outside.max() < 0.03, (tiles, outside.max(), (outside[ground] > 0.03).sum(), ground.sum())
+        # Each extreme is the step's or the file's own, and no third value.
+        assert np.abs(low - np.minimum(old_low, slp)).max() < 0.03 and np.abs(high - np.maximum(old_high, slp)).max() < 0.03
+        moved = (low < old_low - 0.03) | (high > old_high + 0.03)
+        assert moved[ground].mean() > 0.9 and not moved[~ground].any() and ground.sum() < ground.size
+    for slot in severe.PRESSURE_SLOTS:
+        assert np.array_equal(seen[0][slot], seen[1][slot]), slot
+
+
+def test_the_step_without_the_pressure_launch_is_the_step_before(step, kernel, monkeypatch):
+    """The two planes have a launch of their own, and it comes only with a step that counts."""
+    calls = []
+    host.use(monkeypatch, {name: (lambda *a, run=run, name=name: (calls.append(name), run(*a))) for name, run in kernel.items()})
+    state, _ = columns(np.random.default_rng(25))
+    state.elapsed_seconds = 0.0
+    severe.update(state, host.config(SHAPE))
+    assert calls == ["severe_helicity_columns", "severe_diagnostics_step"]
+    calls.clear()
+    state.elapsed_seconds = 3600.0
+    severe.update(state, host.config(SHAPE))
+    assert calls == ["severe_helicity_columns", "severe_diagnostics_step", "severe_sea_level_pressure"]
+    calls.clear()
+    severe.update(state, host.config(SHAPE, enable_severe_diagnostics=False))
+    assert not calls

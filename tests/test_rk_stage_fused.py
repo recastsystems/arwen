@@ -89,9 +89,16 @@ def test_a_word_for_on_keeps_the_joined_stage(monkeypatch, word, joined):
     assert bool(reached) is joined
 
 
+def _any_compiler(monkeypatch):
+    """The words of a request, whatever compiler function another test of this process left behind in CuPy."""
+    from gpuwm import early_physics
+    monkeypatch.setattr(early_physics, "cupy_options", tuple)
+
+
 def test_the_early_compile_reads_the_word_as_the_run_does(monkeypatch):
     """GPUWM_RK_STAGE_FUSED=1 ran the joined kernels and the early compile left them out."""
     from gpuwm import early_dynamics
+    _any_compiler(monkeypatch)
 
     monkeypatch.setattr(stage, "_allowed", lambda: True)
     labels = {}
@@ -120,6 +127,7 @@ def test_order_5_changes_three_numbers_and_order_3_none():
 
 def test_the_early_compile_asks_for_the_order_of_the_run(monkeypatch):
     from gpuwm import early_dynamics
+    _any_compiler(monkeypatch)
 
     monkeypatch.setattr(stage, "_allowed", lambda: True)
     monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", "1")

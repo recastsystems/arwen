@@ -984,6 +984,17 @@ def _covered_diffusivity(thdif, cap, vegfrac, land, classes):
     return thdif[0] * ((one - cover) + cover * plants / (plants + soil))
 
 
+def _part_vapour(columns):
+    """``ruc_part_vapour`` of kernels/ruc.cu for the open part of a cell with patchy snow (ruc_tier.snow_parts)."""
+    from gpuwm.core.ruc_tier import ground_vapour
+    one, pressure = np.float32(1.0), np.float32(1000.0) * columns["patm"]
+    entry = ruc_qsn_cuda(columns["soilt"])
+    if ground_vapour():
+        entry = entry / cp.maximum(np.float32(0.1), one - entry / (np.float32(0.62198) * pressure))
+    saturated, wet = entry / pressure, columns["mavail"]
+    return cp.minimum(saturated, columns["qvatm"] * (one - wet) + wet * saturated)
+
+
 def ruc_soil_step_cuda(
     values: dict[str, object],
     iland,
@@ -1126,7 +1137,7 @@ def ruc_soil_step_cuda(
             "soilres": canopy["soilres"],
             "alfa": cp.ones(horizontal_shape, dtype=DTYPE),
             "soilt": columns["soilt"],
-            "qvg": columns["qvg"],
+            "qvg": (_part_vapour(columns) if values.get("_own_vapour") else columns["qvg"]),
             "qsg": columns["qsg"],
             "qcg": columns["qcg"],
         },
@@ -2448,7 +2459,8 @@ def ruc_snow_soil_step_cuda(
         ),
     )
     tso = updated_tso
-    if books:
+    from gpuwm.core.ruc_tier import snow_melt_share
+    if books and not snow_melt_share():
         # The pack is per grid cell. The following soil solve on a
         # mosaic sees melt per covered area, as in ruc_sfctmp_stage1.
         cover, mosaic = books

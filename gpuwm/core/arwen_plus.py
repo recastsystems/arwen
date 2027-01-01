@@ -229,6 +229,20 @@ def in_nest(cfg):
         _NEST.reset(token)
 
 
+@contextmanager
+def beside_others():
+    """What is settled in here is this thread's own: for the preparations of an ensemble, which run side by side.
+
+    THE BREAKAGE THIS PREVENTS (31 Dec 2026): each of 16 members decided about its own configuration in the environment of
+    the process that prepared them all.  One of them ended with ``KeyError: 'ARWEN_PLUS'`` because another had just taken
+    the word out, and the ensemble with it."""
+    token = _NEST.set(_NEST.get() or _Suite(os.environ.get(ENV), _RUN_OFF, _CHILD_PARTS))
+    try:
+        yield
+    finally:
+        _NEST.reset(token)
+
+
 def of_its_nest(step):
     """``step(state, cfg, ...)`` inside :func:`in_nest`."""
     @wraps(step)
@@ -627,15 +641,23 @@ def les_inner(cfg) -> bool:
         return False
     if _word(ENV) is False or _word("ARWEN_PLUS_SCALARS") is False or not _les_fast():
         return False
-    return _les_suite(cfg)
+    return _les_suite(cfg, inner=True)
 
 
-def _les_suite(cfg) -> bool:
+def _les_suite(cfg, *, inner=False) -> bool:
     """The settings :func:`les_child` takes, without the scope and the switches of the run."""
     from gpuwm.config import RunConfig
     from gpuwm.core import les_fast
-    return (isinstance(cfg, RunConfig) and cfg.diff_opt == 2 and cfg.mix_isotropic == 1
-            and cfg.time_step_sound == 4 and not cfg.bl_pbl_physics
+    if not isinstance(cfg, RunConfig):
+        return False
+    # Each adaptive step of a running nest passes its own dt to the ordered stage and its live clock
+    # to the boundary table. The number of acoustic substeps does not enter either calculation.
+    if cfg.use_adaptive_time_step:
+        if not inner or cfg.km_opt != 2:
+            return False
+    elif cfg.time_step_sound != 4:
+        return False
+    return (cfg.diff_opt == 2 and cfg.mix_isotropic == 1 and not cfg.bl_pbl_physics
             and les_fast.forced_edges(cfg)
             and (cfg.use_theta_m == 1 or cfg.use_theta_m == 0 and les_fast._storm_nest(cfg))
             and cfg.moist and cfg.moist_cq
@@ -646,7 +668,7 @@ def _les_suite(cfg) -> bool:
             and cfg.rk_ord == 3 and cfg.h_sca_adv_order == cfg.h_mom_adv_order == 5
             and cfg.moist_adv_opt == cfg.scalar_adv_opt == cfg.momentum_adv_opt == cfg.tke_adv_opt == 1
             and les_fast.vertical_transport(cfg) and cfg.zadvect_implicit_variant == "wrf_471"
-            and not (cfg.use_adaptive_time_step or cfg.dfi_opt or cfg.obs_nudge_opt or cfg.tke_budget)
+            and not (cfg.dfi_opt or cfg.obs_nudge_opt or cfg.tke_budget)
             # The stage takes the number of edge rows as an argument. The next line bounds it by the nest's own size.
             and cfg.spec_zone == 1 and cfg.relax_zone >= 1
             and min(cfg.nx, cfg.ny) > max(6, 2 * cfg.relax_zone)
@@ -1259,45 +1281,45 @@ def _scalars(run) -> int:
             + 3 * bool(getattr(run, "dyn_lightning_option", 0)))
 
 
-def _joined_stage(run) -> bool:
-    """Whether the settings let the joined Runge-Kutta stage take the steps of a domain with moist theta.
+def mapped_moist_orders(run, vsca, vmom) -> bool:
+    """Vertical orders the mapped advection can take even outside the joined Runge-Kutta stage.
 
-    It advects in the third and in the fifth vertical order, where the launch of the advection alone has the third
-    only.  gpuwm.core.rk_stage_fused.prepare decides, and reads the arrays of the stage as well; these are the settings
-    it reads, and tests/test_arwen_plus_line_gpu.py holds the two together.
+    Third-order transport keeps its existing first stages on a WENO step. The fifth-order specialization
+    has been compared only for non-WENO transport. The last stage of WENO always uses its own fluxes.
     """
-    from gpuwm.config import radiation_scheme_ids
-    from gpuwm.core import rk_stage_fused
-    from gpuwm.core.storm_scale_fast import ieva_override_enabled
-    number = lambda name, default: int(getattr(run, name, default) or 0)
-    mode = rk_stage_fused.stage_mode()
-    return bool(mode in ("safe", "wide") and rk_stage_fused._allowed() and number("rk_ord", 3) == 3
-                and (getattr(run, "specified", False) or getattr(run, "nested", False)) and number("mp_physics", 0)
-                and getattr(run, "moist_cq", True)
-                and (number("h_sca_adv_order", 5), number("h_mom_adv_order", 5)) == (5, 5)
-                and rk_stage_fused.holds_orders(mode == "wide", (number("v_sca_adv_order", 3) or 3,
-                                                                 number("v_mom_adv_order", 3) or 3))
-                and number("momentum_adv_opt", 1) != 3
-                and not {3, 4} & {number("moist_adv_opt", 1), number("scalar_adv_opt", 1)}      # theta goes by WENO too
-                and not number("zadvect_implicit", 0) and not ieva_override_enabled()
-                and radiation_scheme_ids(run)[0] != 31
-                and all(on(part, run) for part in ("ARWEN_PLUS_RK3_SLOW", "ARWEN_PLUS_ACOUSTIC")))
+    return ((vsca, vmom) == (3, 3)
+            or (vsca in (3, 5) and vmom in (3, 5)
+                and getattr(run, "momentum_adv_opt", 1) == 1
+                and getattr(run, "moist_adv_opt", 1) not in (3, 4)
+                and getattr(run, "scalar_adv_opt", 1) not in (3, 4)))
 
 
 def _steps_back(part, run) -> list[str]:
     """Why a part the settings hold (:func:`holds`) leaves every launch to the ordinary kernels, one phrase each.
 
-    THE BREAKAGE (30 Dec 2026): the line of an HRRR suite with moist theta named advection, and every step advected
-    with the ordinary kernels, because the joined moist form has the third vertical order only.  Since then the joined
-    Runge-Kutta stage takes the fifth as well (:func:`_joined_stage`).  A launch decides by
-    its stage's arrays (gpuwm.core.arwen_plus_advection.launch_moist, gpuwm.core.moist, gpuwm.core.scalar_pack.holds);
-    these are the settings it decides by, and tests/test_arwen_plus_line_gpu.py holds the two together.
+    The line once named a moist advection launch which every step skipped. The mapped launches now take
+    fifth order even when the joined stage cannot run. tests/test_arwen_plus_line_gpu.py checks the line
+    against the launches themselves.
     """
     moist = bool(getattr(run, "use_theta_m", 0))
     vsca, vmom = (int(getattr(run, name, 3) or 3) for name in ("v_sca_adv_order", "v_mom_adv_order"))
     if part == "ARWEN_PLUS_ADVECTION":
-        return ([f"v_sca_adv_order = {vsca} and v_mom_adv_order = {vmom} with moist theta (it takes 3)"]
-                if moist and (vsca, vmom) != (3, 3) and not _joined_stage(run) else [])
+        return ([f"v_sca_adv_order = {vsca} and v_mom_adv_order = {vmom} with moist theta "
+                 "(it takes 3, and 5 without WENO)"]
+                if moist and not mapped_moist_orders(run, vsca, vmom) else [])
+    if part == "ARWEN_PLUS_MIXING" and getattr(run, "diff_opt", 2) == 1:
+        # Along coordinate surfaces only the sixth-order filter can be
+        # fused. Keep the log in step with dycore._filter_mass, including
+        # its slope limit. In real space the mixing itself can still fuse.
+        reasons = []
+        if getattr(run, "diff_6th_opt", 2) != 2:
+            reasons.append(f"diff_6th_opt = {run.diff_6th_opt} with diff_opt = 1 (it takes 2)")
+        if getattr(run, "diff_6th_form", None) == "noaa_wrf39":
+            reasons.append("diff_6th_form = noaa_wrf39 with diff_opt = 1")
+        for key in ("diff_6th_slopeopt", "obs_nudge_opt"):
+            if value := getattr(run, key, 0):
+                reasons.append(f"{key} = {value} with diff_opt = 1")
+        return reasons
     if part != "ARWEN_PLUS_SCALARS":
         return []
     implicit = int(getattr(run, "zadvect_implicit", 0) or 0)

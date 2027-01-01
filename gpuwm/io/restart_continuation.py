@@ -64,6 +64,9 @@ FEWER_INTERVALS_KEY = "_fewer_intervals"
 #: Header entry: {setting: the writer's default}, where it is not the one of 3.1.2.
 DEFAULTS_KEY = "defaults_since_3_1_2"
 
+#: Header entry: the schemes of :data:`gpuwm.fp32_named.SCHEMES` the run computed in 32 bits.  Without it: none.
+WIDTHS_KEY = "schemes_in_32_bits"
+
 #: The defaults of 3.1.2, the first release whose checkpoints are read this way.
 DEFAULTS_ON_RECORD = Path(__file__).parents[1] / "data" / "run_defaults_3_1_2.json"
 ON_RECORD_FROM = (3, 1, 2)
@@ -178,6 +181,81 @@ def header_defaults(cfg, echo) -> dict:
         if field.name in echo or _plain(getattr(cfg, field.name)) != default:
             named[field.name] = default
     return {DEFAULTS_KEY: named} if named else {}
+
+
+def header_widths(cfg) -> dict:
+    """The header entry that names the schemes this run computes in 32 bits, or nothing."""
+
+    from gpuwm import fp32
+
+    found = fp32.schemes_in_binary32(vars(cfg))
+    return {WIDTHS_KEY: found} if found else {}
+
+
+def _widths(headers) -> tuple[list[str], list[str]]:
+    """The schemes of :data:`gpuwm.fp32_named.SCHEMES` the run of these checkpoints computed in 64 and in 32 bits."""
+
+    from gpuwm.fp32_named import SCHEMES
+
+    wide, narrow = {}, {}
+    for header in headers:
+        settings = header.get("config") if isinstance(header, Mapping) else None
+        if not isinstance(settings, Mapping) or header.get("domain_lifecycle") == "NOT_STARTED":
+            continue
+        for name, scheme in SCHEMES.items():
+            if settings.get(scheme.setting) == scheme.value:
+                (narrow if name in (header.get(WIDTHS_KEY) or ()) else wide)[name] = None
+    return sorted(wide), sorted(narrow)
+
+
+def keep_widths(restart) -> None:
+    """A run that goes on from the checkpoint ``restart`` computes each scheme in the width it began with; ``None`` is
+    a new run, which computes them as this release does.
+
+    THE BREAKAGE: Goddard, WSM7 and others were 64-bit up to 3.1.4, and a forecast begun there would have gone on in
+    32 bits: two halves of one forecast in two widths, which nobody had chosen.  ``GPUWM_BINARY32=1`` chooses it.
+    """
+
+    from gpuwm import fp32
+    from gpuwm.io import restart as files
+
+    unread, headers = (OSError, ValueError, KeyError, RuntimeError), []
+    if restart is not None:
+        try:
+            members = list(files.tree_restart_members(Path(restart)).values())
+        except unread:
+            members = [Path(restart)]       # a nest computed by itself names no tree
+        try:
+            headers = [files.read_restart_header(member) for member in members]
+        except unread:
+            pass                # the restore reads the same files and names what is wrong
+    fp32.carry_on(_widths(headers)[0])
+
+
+def other_widths(headers: Mapping) -> list[str]:
+    """One line for the schemes that go on in 64 bits because their run began so, one for those that go on in 32 bits
+    after 64, and one for those that go back."""
+
+    from gpuwm import fp32
+    from gpuwm.fp32_named import SCHEMES
+
+    wide, narrow = _widths(headers.values())
+    now = {name for name in (*wide, *narrow) if fp32.scheme_in_binary32(name)}
+
+    def titles(names):
+        return ", ".join(SCHEMES[name].title for name in names)
+
+    begun = [name for name in wide if name in fp32.begun()]
+    lines = []
+    if begun:
+        lines.append(f"Goes on in 64 bits, as the run began: {titles(begun)}.  A new run computes it in 32 bits, "
+                     f"in a fraction of the time; {fp32.ENV}=1 goes on in 32 bits here too.")
+    if narrower := [name for name in wide if name in now]:
+        lines.append(f"Computed in 32 bits from here on and in 64 bits up to here: {titles(narrower)}.  "
+                     f"{fp32.KEEP_ENV}={','.join(narrower)} keeps 64 bits.")
+    if wider := [name for name in narrow if name not in now]:
+        lines.append(f"Computed in 64 bits from here on and in 32 bits up to here: {titles(wider)}.")
+    return lines
 
 
 @functools.lru_cache(maxsize=1)
@@ -367,6 +445,7 @@ def keep_settings(experiment, restart, named: Mapping | None):
     on with them from its checkpoint: two halves of one forecast, computed by two rules nobody had chosen.
     """
 
+    keep_widths(restart)
     if restart is None or not named:
         return experiment
     from gpuwm.io.restart import read_restart_header
@@ -403,6 +482,8 @@ def nest_settings(checkpoint, cfg, config, *, leave=()) -> dict:
     """
 
     from gpuwm.io import restart
+
+    keep_widths(checkpoint)
 
     try:
         header = restart.read_restart_header(Path(checkpoint))
@@ -794,6 +875,7 @@ def said(headers: Mapping, model) -> list[str]:
         words for member in headers.values() for words in member.get(NOTES_KEY, ())))
     if changed:
         lines.append("Computed differently from here on: " + "; ".join(changed) + ".")
+    lines += other_widths(headers)
     run = _root_run(model)
     if longer(header, run):
         lines.append(f"The forecast ran to {_hours(stored_run_seconds(header))} and goes on to "

@@ -80,9 +80,10 @@ def merge_boundary(old_run, later_run, destination):
                         w[len(tx):] = y[name][1:]
                     else:
                         w[:] = v[:]
+        from gpuwm.filesystem_paths import second_name
         for source in old_run.iterdir():
             if source.is_file() and source.name != "wrfbdy_d01":
-                (destination / source.name).symlink_to(source.resolve())
+                second_name(source, destination / source.name)
         return dict(old_records=len(tx), new_records=len(tx)+len(ty)-1,
                     overlap=tx[-1], last_record=ty[-1], immutable_base_fields=list(base))
     except BaseException:

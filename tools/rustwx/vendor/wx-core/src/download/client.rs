@@ -1282,6 +1282,9 @@ impl DownloadClient {
             pace_request(url)?;
             match attempt_fn(attempt > 0) {
                 Ok(val) => return Ok(val),
+                Err(ureq::Error::StatusCode(416)) => {
+                    return Err(crate::RustmetError::HttpStatus { code: 416, url: url.to_owned() });
+                }
                 Err(e) => {
                     let probable_nomads_rate_limit = is_probable_nomads_rate_limit(url, &e);
                     if probable_nomads_rate_limit {
@@ -1472,6 +1475,12 @@ impl DownloadClient {
         self.probe_range_total_length(url, true)
     }
 
+    /// A length suitable for parallel reads. A whole HTTP 200 reply to
+    /// the probe gives an object length but no evidence of range support.
+    pub fn range_length(&self, url: &str) -> crate::error::Result<Option<u64>> {
+        self.probe_range_total_length(url, false)
+    }
+
     fn probe_range_total_length(&self, url: &str, allow_full: bool) -> crate::error::Result<Option<u64>> {
         let response = self.get_response_following_redirects(url, Some("bytes=0-0"))?;
         if allow_full && response.status().as_u16() == 200 {
@@ -1561,11 +1570,15 @@ impl DownloadClient {
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok()) == end.checked_add(1));
             if status != 206 && !whole_answer {
-                return Err(crate::RustmetError::Http(format!(
-                    "range request for {} ({}) returned HTTP {}, not 206; the \
-                     origin did not serve the requested span",
+                let message = format!(
+                    "range request for {} ({}) returned HTTP {}, not 206; the origin did not serve the requested span",
                     url, range_header, status
-                )));
+                );
+                return Err(if status == 200 {
+                    crate::RustmetError::RangeIgnored(message)
+                } else {
+                    crate::RustmetError::Http(message)
+                });
             }
             let content_range = response
                 .headers()

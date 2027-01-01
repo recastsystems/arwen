@@ -111,7 +111,7 @@ def augment_sfire_smoke_cache(source, target, domain_config):
         from gpuwm import __version__
         from gpuwm.ingest.prepared_cache import CACHE_WRITER_KEY
         header[CACHE_WRITER_KEY] = {"gpuwm_version": __version__}
-        (temporary / "header.json").write_text(json.dumps(header, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        (temporary / "header.json").write_text(json.dumps(header, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         verified = PreparedCacheReader(temporary, expected_identity=identity)
         verified.verify_all()
         for key, spec in reader.arrays.items():

@@ -27,7 +27,7 @@ def courant(monkeypatch):
     """The step's Courant numbers, as (vertical, horizontal), without a card."""
     dycore = pytest.importorskip("gpuwm.core.dycore")
     now = [0.4, 0.4]
-    monkeypatch.setattr(dycore, "take_wrf_cfl", lambda grid_id: tuple(now))
+    monkeypatch.setattr(dycore, "take_adaptive_cfl", lambda grid_id: tuple(now))
     monkeypatch.setattr(dycore, "enable_wrf_cfl_recording", lambda: None)
     monkeypatch.setattr(dycore, "reset_wrf_cfl_recording", lambda: None)
     return now
@@ -162,7 +162,7 @@ def test_a_lost_stop_ends_a_variable_child_before_its_next_step(monkeypatch, whe
             lost()
         return 0.4, 0.4
 
-    monkeypatch.setattr(dycore, "take_wrf_cfl", courant_numbers)
+    monkeypatch.setattr(dycore, "take_adaptive_cfl", courant_numbers)
     monkeypatch.setattr(dycore, "enable_wrf_cfl_recording", lambda: None)
     monkeypatch.setattr(dycore, "reset_wrf_cfl_recording", lambda: None)
     before = signal.signal(signal.SIGINT, signal.default_int_handler)

@@ -29,11 +29,8 @@ def canonical_json(value):
 
 def sha256_of_file(path: Path) -> str:
     """Content sha256 of ``path`` (streamed)."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import files_ahead
+    return files_ahead.begin([path], threads=1)[0].sha256
 
 
 def canonical_grid_sha256(grid):

@@ -539,7 +539,8 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert names.pop() == "ghg_input"
     assert RunConfig.__dataclass_fields__["ghg_input"].default == 0
     assert RunConfig.__dataclass_fields__["ghg_input"].kw_only
-    for name, default in (("nest_accumulation_archive", False),
+    for name, default in (("nest_storm_start", False),
+                          ("nest_accumulation_archive", False),
                           ("wind_int", 5), ("diag_int", 15),
                           ("output_diagnostics", 0),
                           ("smoke_off_reason", ""),
@@ -1081,6 +1082,8 @@ def _check_frozen_defaults(actual):
                          # tc/nest's archive (read only on a nested domain).
                          ("output_diagnostics", 0), ("diag_int", 15),
                          ("wind_int", 5), ("nest_accumulation_archive", False),
+                         # The start of a nest from live convection, off.
+                         ("nest_storm_start", False),
                          # 2.9.10: WRF's ghg_input at the engine's fixed
                          # gases (fix/wrf461-2dom-exact).
                          ("ghg_input", 0), ("umove", 0.0), ("vmove", 0.0),
@@ -1324,7 +1327,7 @@ def test_golden_inventory_matches_known_frozen_surface():
 def test_parameter_set_is_appended_to_the_experiment_config():
     from gpuwm.experiment import ExperimentConfig
     names = list(ExperimentConfig.__dataclass_fields__)
-    assert names[-2:] == ["smooth_cg_topo", "physics_params"]
+    assert names[-3:] == ["smooth_cg_topo", "physics_params", "column_chunk_by"]
     assert ExperimentConfig.__dataclass_fields__["physics_params"].default is None
     assert "physics_params" not in RunConfig.__dataclass_fields__
 

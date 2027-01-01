@@ -627,3 +627,50 @@ def test_a_trial_that_stops_leaves_no_reflectivity_for_the_next_one(monkeypatch,
         probe._run(())
     assert not refl.refl_10cm_is_stashed(state)
     assert probe._run(()) == {} and stops == []
+
+
+def test_worker_masks_are_shared_but_guards_and_prefetch_state_are_private(monkeypatch):
+    take, run = _ready()
+    a, b = take.worker_inventory(), take.worker_inventory()
+    assert a.watch is not b.watch and a._spans is not b._spans
+    a.early = True
+    assert not b.early and not take.early
+    calls = []
+    for i, view in enumerate((a, b)):
+        monkeypatch.setattr(view.watch, "settle", lambda wait, i=i: calls.append((i, wait)))
+    clock = {"elapsed_seconds": 40.0, "domain_start_offset": 0.0,
+             "call_counts": {"radiation": 1, "cumulus": 0}}
+    with take.sweep(run, _cfg(), None, clock):
+        assert a.inputs == b.inputs == take.inputs and "state/p" in a.inputs
+        assert a.kind == b.kind == "ordinary"
+        assert a.outputs == b.outputs == take.outputs
+    assert a.kind is None and not b.inputs
+    take.settle(wait=True)
+    assert calls == [(0, False), (1, False), (0, True), (1, True)]
+
+
+def test_pinned_windows_record_before_allocating_the_store(monkeypatch):
+    monkeypatch.setattr(sr, "known", lambda cfg: (None, None))
+    monkeypatch.setattr("gpuwm.core.streaming.host_duplex_enabled", lambda *args: True)
+    monkeypatch.setattr("gpuwm.core.streaming.pinned_host_claim_bytes", lambda *args: 17 * 2**30)
+    cfg = _cfg(dt=15., run_seconds=3600.)
+    d = dataclasses.replace(_tiled(), detail={}, tile_nx=48, tile_ny=40, halo=17)
+    assert sr.missing([SimpleNamespace(grid_id=1, run=cfg)], {1: d}) == [cfg]
+
+
+def test_a_list_must_serve_each_cards_own_kernels(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from gpuwm.core import preflight
+
+    cfg = _cfg()
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(cuda=SimpleNamespace(Device=lambda i: nullcontext())))
+    monkeypatch.setattr(preflight, "local_memory_profile_from_device",
+                        lambda cp, device_id: SimpleNamespace(backend="cuda",
+                                                              compile_platform=(str(device_id), "test")))
+    monkeypatch.setattr(sr, "role", lambda cfg: "domain")
+    row = {"forms": ["domain, cuda 0/test"]}
+    assert sr.serves_cards(row, cfg, (0, 0))
+    assert not sr.serves_cards(row, cfg, (0, 1))
+    row["forms"].append("domain, cuda 1/test")
+    assert sr.serves_cards(row, cfg, (0, 1))

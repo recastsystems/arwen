@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build the WRF v4.6.1 NSSL variant column oracle from the unchanged official
+# Build the stock WRF NSSL variant column oracle from the unchanged official
 # module_mp_nssl_2mom.F. This standalone strict build uses the recorded
 # GNU Fortran flags below. It is not a whole native WRF forecast build.
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-  echo "usage: $0 /path/to/WRF-v4.6.1 /new/build-directory" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "usage: $0 /path/to/WRF /new/build-directory [4.6.1|4.7.1]" >&2
   exit 2
 fi
 
@@ -13,8 +13,13 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 wrf_root=$(realpath "$1")
 build_dir=$(realpath -m "$2")
 official_source="$wrf_root/phys/module_mp_nssl_2mom.F"
-# Canonical-LF SHA-256 of WRF v4.6.1 d66e442 phys/module_mp_nssl_2mom.F (CR stripped).
-expected_lf_sha=1eb1b138b75ff3b0cfe33c23779f4ec9b72e57a5455a53ef11c9e55ae0f42722
+# Each version pins the canonical LF bytes of the unmodified WRF source.
+version=${3-4.6.1}
+expected_lf_sha=$(awk -v v="$version" '$1 == v {print $2}' "$script_dir/stock-sources.txt")
+if [ -z "$expected_lf_sha" ]; then
+  echo "unsupported WRF version: $version" >&2
+  exit 2
+fi
 expected_licence_sha=b30611d35ad1922bc741e86d21e1a897234c1a9c9e2af28076e021f565dfbec6
 
 if [ ! -f "$wrf_root/LICENSE.txt" ]; then
@@ -57,4 +62,6 @@ printf '%s  %s\n' "$actual_source_sha" module_mp_nssl_2mom.F > SOURCE_SHA256
 printf '%s  %s\n' "$actual_licence_sha" LICENSE.txt > LICENCE_SHA256
 gfortran --version | head -n 1 > TOOLCHAIN.txt
 printf '%s\n' "$flags" > FLAGS.txt
+binary_sha=$(sha256sum nssl2_variant_column | awk '{print $1}')
+printf '%s %s %s\n' "$version" "$actual_source_sha" "$binary_sha" > nssl2_variant_column.stock
 echo "NSSL2_VARIANT_ORACLE_BUILT $build_dir/nssl2_variant_column"

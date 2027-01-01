@@ -155,7 +155,7 @@ def reduce_set(root, receipt):
     track_path.write_text(json.dumps({'schema': 'gpuwm-ensemble-echo-plume.v1',
         'signal': '35 dBZ echo weighted centroid; not cyclone centre',
         'tracker': 'gpuwm.core.storm_tracking.locate_signal', 'members': order, 'fixes': tracks},
-        indent=2, default=lambda value: value.item() if hasattr(value, 'item') else str(value))+'\n')
+        indent=2, default=lambda value: value.item() if hasattr(value, 'item') else str(value))+'\n', encoding="utf-8")
     plume_maps = []
     parted = {(row['grid_id'], row['episode']) for row in apart}
     for (grid, episode), (lat, lon, valid) in grids.items():

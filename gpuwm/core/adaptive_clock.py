@@ -154,6 +154,26 @@ STORM_SCALE_ADVECTION = {"zadvect_implicit": 1, "w_crit_cfl": 2.2}
 STORM_SCALE_CLOCK = {"target_cfl": 2.5, "target_hcfl": 1.10}
 
 
+JET_COURANT = 1.25
+
+
+def jet_cfl_weight(run) -> float:
+    """Express the launch jet limit on the horizontal controller's scale.
+
+    The terrain and boundary checks can shorten the long step to a fraction.
+    Keep watching the wind while the ceiling exceeds the ordinary WRF cap.
+    """
+    if (not getattr(run, "use_adaptive_time_step", False)
+            or getattr(run, "zadvect_implicit", 0) != 1
+            or storm_scale_max_step(run.dx) is None):
+        return 0.0
+    from gpuwm.core.storm_scale_fast import max_dt_override, target_hcfl_override
+    cap = max_dt_override(_interval(run.max_time_step, run.max_time_step_den))
+    if cap is None or cap <= wrf_default_clamps(run.dx, run.dy)[1]:
+        return 0.0
+    return target_hcfl_override(run.target_hcfl) / JET_COURANT
+
+
 def storm_scale_max_step(dx_m: float) -> int | None:
     """The ``max_time_step`` (s) written for a grid of ``dx_m``, or None where WRF's fill-in stays."""
     if float(dx_m) > STORM_SCALE_DX_M * (1.0 + 1e-9):
@@ -164,9 +184,13 @@ def storm_scale_max_step(dx_m: float) -> int | None:
 def carries_storm_scale_step(run) -> bool:
     """Whether ``run`` holds the longer step as :func:`with_storm_scale_step` writes it."""
     longest = storm_scale_max_step(run.dx)
+    # A child inherits 36 s over a 12:1 step ratio as (3, 1), whereas
+    # stating 3 s on the same grid writes (3, 0). Both need the terrain
+    # and jet limits on the long step.
     return (longest is not None and bool(getattr(run, "use_adaptive_time_step", False))
             and int(getattr(run, "zadvect_implicit", 0) or 0) == 1
-            and int(getattr(run, "max_time_step", -1)) == longest and int(getattr(run, "max_time_step_den", 0) or 0) == 0)
+            and _interval(int(getattr(run, "max_time_step", -1)),
+                          int(getattr(run, "max_time_step_den", 0) or 0)) == longest)
 
 
 def with_storm_scale_step(shared: dict, domains: list[dict], *, root_dx_m: float, ratios=()) -> str | None:
@@ -440,6 +464,22 @@ def _live_policy(run) -> tuple:
     return tuple(getattr(run, name) for name in _LIVE_POLICY)
 
 
+def publish_completed_cfl(clocks, cfl_source) -> None:
+    """Save the completed solve's measurement before leaving the current executor.
+
+    The controller's last_max_* fields are its memory from *before* this
+    solve. A checkpoint or a new storm-nest leg carries that memory, but
+    the device rows do not survive the executor. Keep all measurements at
+    the applied interval here, for the ordinary rescale on the next call.
+    """
+    for gid, clock in clocks.items():
+        state = clock.adaptive_state
+        if state and state["started"] and "completed_cfl" not in state:
+            # Keep the separate jet limit through an alarm landing. Older
+            # producers supply only the vertical and horizontal measurements.
+            clock.adaptive_state = dict(state, completed_cfl=list(map(float, cfl_source(gid))))
+
+
 class AdaptiveClockDriver:
     """``on_period_steps(period, clocks)`` for :func:`execute_schedule`.
 
@@ -679,6 +719,43 @@ class AdaptiveClockDriver:
 
     # -- the executor's hook ------------------------------------------
 
+    def _controller_cfl(self, gid, clock):
+        """Read once, referring each measurement to its controller interval."""
+        # Publishing the next controller state consumes this sample once.
+        state = getattr(clock, "adaptive_state", None)
+        sample = (state["completed_cfl"] if state and "completed_cfl" in state
+                  else self.cfl_source(gid))
+        vert, horiz = sample[:2]
+        jet = sample[2] if len(sample) == 3 else 0.0
+        ctl = self.controllers[gid]
+        # THE CONTROLLER SEES ITS OWN PROPOSAL, NEVER THE QUANTISED
+        # STEP.  The CFL just measured was measured on the step the
+        # model TOOK -- the proposal floored to the root lattice, or
+        # the parent's step divided by a ceiling -- while `last_dt` is
+        # what the controller PROPOSED.  CFL is linear in dt, so the
+        # measurement is rescaled to the proposal and the pair
+        # (last_dt, cfl) the controller reasons from is consistent.
+        #
+        # Feeding it the applied step instead made the floor a
+        # permanent debit: below 0.8 * lattice seconds the 5 % growth
+        # the controller asked for was smaller than one lattice unit,
+        # the floor erased it, and `accept` stored the floored value
+        # as the new baseline -- so one CFL spike parked dt at
+        # min_time_step for the rest of the run, with every field
+        # healthy (ENG-017).  Skipped after a step shortened to land
+        # on a time: next_dt reaches back to the previous memory there
+        # and the vertical clobber keeps upstream's asymmetry as
+        # transcribed.
+        applied = self._last_applied.get(gid)
+        if ctl.started and applied is not None and applied > 0 and applied != ctl.last_dt:
+            scale = float(ctl.last_dt / applied)
+            if not ctl.stepping_to_time:
+                vert, horiz = vert * scale, horiz * scale
+            # The local wind limit describes the freshly advanced state,
+            # including a jet that appeared during a shortened step.
+            jet *= scale
+        return vert, max(horiz, jet), jet
+
     def __call__(self, period: int, clocks) -> None:
         self._follow_policy()
         # Whether the ROOT shortened this period to land on a time.  A
@@ -714,16 +791,10 @@ class AdaptiveClockDriver:
                 if int(clock.ticks) < int(clock.spec.start_ticks):
                     continue
                 ctl = self.controllers[gid]
-                vert, horiz = self.cfl_source(gid)
-                lattice_cfls[gid] = (vert, horiz)
-                applied = self._last_applied.get(gid)
-                if (ctl.started and not ctl.stepping_to_time
-                        and applied is not None and applied > 0
-                        and applied != ctl.last_dt):
-                    scale = float(ctl.last_dt / applied)
-                    vert, horiz = vert * scale, horiz * scale
+                vert, horiz, jet = self._controller_cfl(gid, clock)
+                lattice_cfls[gid] = (vert, horiz, jet)
                 lattice_proposals[gid] = (
-                    ctl.next_dt(max_vert_cfl=vert, max_horiz_cfl=horiz)
+                    ctl.next_dt(max_vert_cfl=vert, max_horiz_cfl=horiz, jet_cfl=jet)
                     if ctl.started else ctl.last_dt)
                 self._refuse_sub_tick(self.model.node(gid),
                                       lattice_proposals[gid])
@@ -750,32 +821,8 @@ class AdaptiveClockDriver:
             if int(clock.ticks) < int(clock.spec.start_ticks):
                 continue
             ctl = self.controllers[gid]
-            vert, horiz = (lattice_cfls[gid] if lattice_cfls
-                           else self.cfl_source(gid))
-            # THE CONTROLLER SEES ITS OWN PROPOSAL, NEVER THE QUANTISED
-            # STEP.  The CFL just measured was measured on the step the
-            # model TOOK -- the proposal floored to the root lattice, or
-            # the parent's step divided by a ceiling -- while `last_dt` is
-            # what the controller PROPOSED.  CFL is linear in dt, so the
-            # measurement is rescaled to the proposal and the pair
-            # (last_dt, cfl) the controller reasons from is consistent.
-            #
-            # Feeding it the applied step instead made the floor a
-            # permanent debit: below 0.8 * lattice seconds the 5 % growth
-            # the controller asked for was smaller than one lattice unit,
-            # the floor erased it, and `accept` stored the floored value
-            # as the new baseline -- so one CFL spike parked dt at
-            # min_time_step for the rest of the run, with every field
-            # healthy (ENG-017).  Skipped after a step shortened to land
-            # on a time: next_dt reaches back to the previous memory there
-            # and the vertical clobber keeps upstream's asymmetry as
-            # transcribed.
-            applied_before = self._last_applied.get(gid)
-            if (ctl.started and not ctl.stepping_to_time
-                    and applied_before is not None and applied_before > 0
-                    and applied_before != ctl.last_dt):
-                scale = float(ctl.last_dt / applied_before)
-                vert, horiz = vert * scale, horiz * scale
+            vert, horiz, jet = (lattice_cfls[gid] if lattice_cfls
+                                else self._controller_cfl(gid, clock))
 
             # NOT `period == 0 and ...`: a nest whose first period is
             # not zero -- any domain with start_ticks > 0 -- would never
@@ -790,7 +837,7 @@ class AdaptiveClockDriver:
                 stepping = False
             else:
                 dt = (lattice_proposals[gid] if lattice_proposals else
-                      ctl.next_dt(max_vert_cfl=vert, max_horiz_cfl=horiz))
+                      ctl.next_dt(max_vert_cfl=vert, max_horiz_cfl=horiz, jet_cfl=jet))
                 stepping = False
             if node.parent is None:
                 # Retain the normal applied interval, including the same
@@ -952,6 +999,69 @@ class AdaptiveClockDriver:
             # The cumulus twin, for the same reason; see __init__.
             "cumulus_fired": self._cumulus_fired.get(gid),
         }
+
+    def refine_steps(self, ops, clocks):
+        """React to a leaf's Courant limit before the next parent solve.
+
+        The parent has already supplied its boundary tendency for the
+        whole interval. Only a leaf can subdivide the remaining STEP
+        operations without rescheduling a FORCE or moving a feedback.
+        """
+        from gpuwm.core.clock import STEP
+        from itertools import groupby
+
+        previous = set()
+        for op, group in groupby(ops):
+            if op.kind != STEP or op.grid_id == self.order[0]:
+                yield from group
+                continue
+            gid = op.grid_id
+            node = self.model.node(gid)
+            if node.children or not getattr(node.cfg.run, "use_adaptive_time_step", False):
+                yield from group
+                continue
+            remaining = sum(1 for _ in group)
+            clock = clocks[gid]
+            ctl = self.controllers[gid]
+            budget = MAX_NEST_SUBSTEP_FACTOR * max(1, int(node.cfg.parent_time_step_ratio))
+            minimum = max(1, math.ceil(ctl.min_dt * self.tick_den))
+            # A grandchild gets several FORCE blocks in one root period.
+            # Even after a refinement, each must end at its own parent.
+            end = clocks[int(node.parent.cfg.grid_id)].ticks
+            left = end - clock.ticks
+            if gid in previous:
+                count = (left + clock.step_ticks - 1) // clock.step_ticks
+                remaining = max(remaining, min(count, budget, left // minimum))
+            while remaining:
+                capacity = min(budget, left // minimum)
+                if gid in previous and capacity > remaining:
+                    sample = self.cfl_source(gid)
+                    vert, horiz = sample[:2]
+                    jet = sample[2] if len(sample) == 3 else 0.0
+                    if vert > ctl.target_cfl or max(horiz, jet) > ctl.target_hcfl:
+                        # The flow can accelerate across several solves
+                        # before the next parent decision. Halve like the
+                        # stability retry, bounded by the configured floor.
+                        remaining = min(2 * remaining, capacity)
+                        dt = Fraction(left // remaining, self.tick_den)
+                        ctl.accept(dt, max_vert_cfl=vert, max_horiz_cfl=horiz,
+                                   stepping_to_time=False)
+                        if _TRACE:
+                            print(f"ADT d{gid:02d} subcycle at {clock.ticks} "
+                                  f"cfl_v={vert:.4f} cfl_h={horiz:.4f} "
+                                  f"jet={jet:.4f} remaining={remaining} dt={float(dt):.4f}", flush=True)
+                # Distribute any indivisible ticks over the last solves.
+                ticks = left // remaining
+                if ticks != clock.step_ticks:
+                    dt = Fraction(ticks, self.tick_den)
+                    self._apply(node, clock, dt, baseline=ctl.last_dt)
+                    self._last_applied[gid] = dt
+                    clock.adaptive_state = self._published_state(gid, ctl)
+                yield op
+                previous.add(gid)
+                remaining -= 1
+                budget -= 1
+                left = end - clock.ticks
 
     def before_step(self, grid_id: int) -> None:
         """Re-assert the physics cadence immediately before a solve.

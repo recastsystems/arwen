@@ -28,10 +28,22 @@ _ORACLE_ENTRIES=re.compile(r'^extern "C" __global__ void (?:fsbm_\w+_f64|fsbm_ti
 _COLUMN_ENTRY=re.compile(r'^extern "C" __global__ void (?:fsbm_columns_f32|fsbm_prepare_columns_f32)\(.*?^\}\n',re.S|re.M)
 
 
+#: Where the 32-bit forms stand in the parts' own text. Without them the text is the one before them, and so is its image.
+_SHORT_PLACES=re.compile(r"^#ifdef WOOF_FAST_SBM_COND_SHORT_CUH[^\n]*\n(?:(?!#)[^\n]*\n)*(?:#else\n((?:(?!#)[^\n]*\n)*))?#endif\n",re.M)
+
+
 def by_cells():
     """Whether this process runs the scheme in parts (kernels/fast_sbm_cells.cuh): always, but in strict numerics."""
     from gpuwm.numerics import is_strict
     return not is_strict()
+
+
+def in_32_bits():
+    """Whether the collisions, the condensation and the activation run in 32 bit (kernels/fast_sbm_*_short.cuh): in a default run,
+    unless GPUWM_BINARY64=fast_sbm keeps their 64 bits (:mod:`gpuwm.fp32`). Temperature, vapour and every test that decides on a
+    branch stay in 64 bit, and a cell the 32-bit form does not settle goes to the 64-bit routine."""
+    from gpuwm import fp32
+    return by_cells() and fp32.scheme_in_binary32("fast_sbm")
 
 
 def module_source(oracle=False):
@@ -49,9 +61,13 @@ def module_source(oracle=False):
     source=(KERNEL_DIR/"fast_sbm.cu").read_text(encoding="utf-8")
     cells=by_cells() and not oracle
     if cells:
-        flags=corrected_flags()
+        from gpuwm.core.fast_sbm_room import built
+        flags,short=corrected_flags(),in_32_bits()
         source=(_COLUMN_ENTRY.sub("",source)+"#define FSBM_FIXED_FLAGS "+",".join(str(flags[name]) for name in FLAG_FIELDS)
-                +'\n#include "fast_sbm_cells.cuh"\n#include "fast_sbm_condense_fast.cuh"\n#include "fast_sbm_nucl_fast.cuh"\n#include "fast_sbm_condense.cuh"\n')
+                +'\n#include "fast_sbm_cells.cuh"\n#include "fast_sbm_condense_fast.cuh"\n#include "fast_sbm_nucl_fast.cuh"\n'
+                +('#include "fast_sbm_cond_short.cuh"\n#include "fast_sbm_nucl_short.cuh"\n' if short else "")
+                +built()[0]+'#include "fast_sbm_condense.cuh"\n'
+                +('#include "fast_sbm_coll_short.cuh"\n' if short else ""))
     column='#include "fast_sbm_column.cuh"\n'
     text=(KERNEL_DIR/"fast_sbm_column.cuh").read_text(encoding="utf-8")
     if bounded(text)!=text:
@@ -59,6 +75,7 @@ def module_source(oracle=False):
     source=expand_includes(fast_fix_text("fast_sbm")+source,(f"-I{KERNEL_DIR}",))
     for host_only in _HOST_INCLUDES:
         source=source.replace(host_only,"")
+    if cells and not short: source=_SHORT_PLACES.sub(lambda place:place[1] or "",source)
     return source if oracle else _ORACLE_ENTRIES.sub("",source)
 
 
@@ -94,6 +111,10 @@ def tables(device,precision="float32"):
         flags=cp.asarray([corrected_flags()[name] for name in FLAG_FIELDS],dtype=np.int32)
         return tuple(arrays),pointers,np.int32(data["ikr_spon_break"][0]),flags
 
+
+#: The bits of a colliding cell's word (fsbm_collide_key_f32) that order the 32 bit collisions: which spectra it has, then its place.
+#: They wait for the memory more than for each other, and neighbours lie side by side there; the first and last bins between are left out.
+BY_PLACE = np.uint64(0x7C00000007FFFFFF)
 
 #: Threads per block for the column-local kernels (one column per thread).
 #: One thread per block idled 31 of every warp's 32 lanes; a nested 3 km/1 km
@@ -160,6 +181,19 @@ def fixed_numbers(device):
         return out,sure
 
 
+@cuda_cache(maxsize=None, ready=True)
+def short_numbers(device):
+    """What the 32 bit collisions need of a bin or a pair of bins (FsbmShort), worked out once on the card."""
+    import cupy as cp
+    with cp.cuda.Device(device):
+        _arrays,tp,ikr,flags=tables(device)
+        out=cp.zeros((32768,),dtype=np.float32)
+        none,zero=cp.zeros((32,),dtype=np.uint64),np.uint64(0)
+        module(device).get_function("fsbm_short_fill_f32")((1,),(1,),(np.int32(0),np.float32(0),np.float32(0),np.float32(0),cp.ones((18,),dtype=np.int32),
+            tp,ikr,flags,none,none,zero,zero,zero,fixed_numbers(device)[0],zero,zero,zero,zero,np.int32(0),out))
+        return out
+
+
 @cuda_cache(maxsize=None)
 def beside_stream():
     """The stream for the cells whose collisions are known to need 64 bits."""
@@ -192,9 +226,11 @@ def _cells(unit,args,n,nc,nz,work,scratch,masses,halo_columns,room):
     unit.get_function("fsbm_fields_f32")(*column_launch(halo_columns),everywhere)
     unit.get_function("fsbm_entry_f32")(*column_launch(cells),everywhere)
     unit.get_function("fsbm_forcing_f32")(*column_launch(nc),everywhere)
-    grow(unit,args[:13],cells,hold,stage,kept,scratch,room=room*nz)
+    grow(unit,args[:13],cells,hold,stage,kept,scratch,work[7*n:],room=room*nz)
     unit.get_function("fsbm_collide_key_f32")(*column_launch(cells),everywhere+(listed,doubt))
     count,known=(int(v) for v in cp.asnumpy(listed))
+    short=in_32_bits() and not masses
+    if count and short: words[:count]&=BY_PLACE      # leaves out the bit of the known cells too: this form settles nearly every cell
     if count: words[:count].sort()
     left=0; ended=None
     def in_64_bits(first,k): unit.get_function("fsbm_collide_f32")(*column_launch(k),args[:-1]+(words[first:],np.int32(k),doubt))
@@ -203,6 +239,10 @@ def _cells(unit,args,n,nc,nz,work,scratch,masses,halo_columns,room):
         with beside: in_64_bits(first,k)
         return beside.record()
     if count and masses: in_64_bits(0,count)      # the rime of a cell needs the 64-bit sums
+    elif count and short:      # the 64 bit routine takes the cells the 32 bit one leaves
+        own=args+(np.int32(count),)
+        unit.get_function("fsbm_collide_short_f32")(*column_launch(count),own+(short_numbers(cp.cuda.runtime.getDevice()),))
+        unit.get_function("fsbm_collide_left_f32")(*column_launch(count),own)
     elif count:      # most cells are settled in 32 bits, word for word
         rest=count-known      # the known ones stand at the end of the list
         if known: ended=in_64_bits_beside(rest,known)

@@ -17,6 +17,7 @@ keeps them in a plain run; the adjoint's reference forecast sets it.
 """
 from __future__ import annotations
 
+import bisect
 import functools
 import re
 from fractions import Fraction
@@ -60,14 +61,32 @@ def about_the_centre() -> dict[Fraction, float]:
     return out
 
 
-def holds_the_fit_about_0c(text: str) -> bool:
-    """Whether a binary32 fit about 0 C is left in ``text``."""
-    return bool(_MARK.search(text)) and any(Fraction(m.group(2)) in _constants() for m in _FLOAT.finditer(text))
+def _digits(literal: str) -> str:
+    """The digits of a number as it is written, without its point, its exponent and the zeros outside them.  Two literals
+    of one value have the same digits, so a unit's thousands of other literals are told apart without a Fraction."""
+    return re.split("[eE]", literal, maxsplit=1)[0].replace(".", "").strip("0")
 
 
 @functools.lru_cache(maxsize=1)
-def _constants() -> frozenset:
-    return frozenset(Fraction(fit[0]) for fit in FITS.values())
+def _constants() -> tuple[frozenset, frozenset]:
+    """The constant terms of the fits, as numbers and as their digits."""
+    terms = [fit[0] for fit in FITS.values()]
+    return frozenset(map(Fraction, terms)), frozenset(map(_digits, terms))
+
+
+@functools.lru_cache(maxsize=1)
+def _table_digits() -> frozenset:
+    return frozenset(_digits(c.lstrip("-")) for fit in FITS.values() for c in fit)
+
+
+def _is_a_constant(literal: str) -> bool:
+    values, digits = _constants()
+    return _digits(literal) in digits and Fraction(literal) in values
+
+
+def holds_the_fit_about_0c(text: str) -> bool:
+    """Whether a binary32 fit about 0 C is left in ``text``."""
+    return bool(_MARK.search(text)) and any(_is_a_constant(m.group(2)) for m in _FLOAT.finditer(text))
 
 
 def _closing(text: str, at: int) -> int:
@@ -103,24 +122,32 @@ def _taken_from_the_centre(head: str, body: str) -> str:
     return new
 
 
-def _function(text: str, at: int) -> tuple[int, int, int]:
-    """Where the head, the body and the end of the function that holds position ``at`` are."""
-    depth, start = 0, None
-    for i in range(at, -1, -1):
+def _function(text: str, at: int, braces: list[int]) -> tuple[int, int, int]:
+    """Where the head, the body and the end of the function that holds position ``at`` are.  ``braces``: where every ``{``
+    and ``}`` of ``text`` stands.  One character after another, the 127 searches of a start were 0.85 s of processor
+    time on a fast desktop."""
+    depth, start, inside = 0, None, bisect.bisect_right(braces, at)
+    for n in range(inside - 1, -1, -1):
+        i = braces[n]
         if text[i] == "}":
             depth += 1
-        elif text[i] == "{":
-            if depth:
-                depth -= 1
-            elif text[:i].rstrip().endswith(")"):
-                start = i                                   # the outermost block that follows a parameter list
+        elif depth:
+            depth -= 1
+        else:
+            before = i - 1
+            while before >= 0 and text[before].isspace():
+                before -= 1
+            if before >= 0 and text[before] == ")":
+                start = n                                   # the outermost block that follows a parameter list
     if start is None:
         raise ValueError("cold_saturation: a saturation fit stands outside a function")
-    depth = 0
-    for end in range(start, len(text)):
-        depth += (text[end] == "{") - (text[end] == "}")
+    depth, end = 0, len(text) - 1
+    for i in braces[start:]:
+        depth += 1 if text[i] == "{" else -1
         if not depth:
+            end = i
             break
+    start = braces[start]
     return max(text.rfind(c, 0, start) for c in ";}") + 1, start, end + 1
 
 
@@ -130,10 +157,12 @@ def cold_saturation(text: str) -> str:
     A fit whose temperature this does not find is a ``ValueError``: the coefficients never move without it."""
     if not _MARK.search(text) or not holds_the_fit_about_0c(text):
         return text
-    table = about_the_centre()
+    table, table_digits = about_the_centre(), _table_digits()
 
     def coefficient(match):
         minus, digits = match.groups()
+        if _digits(digits) not in table_digits:
+            return match.group(0)
         value = Fraction(digits)
         if -value in table:                                 # a negative coefficient: its sign belongs to it
             if not minus:
@@ -143,10 +172,11 @@ def cold_saturation(text: str) -> str:
         return match.group(0) if new is None else f"{minus or ''}{new:.9e}f"
 
     out, last = [], 0
+    braces = [match.start() for match in re.finditer("[{}]", text)]
     for match in _FLOAT.finditer(text):
-        if match.start() < last or Fraction(match.group(2)) not in _constants():
+        if match.start() < last or not _is_a_constant(match.group(2)):
             continue
-        head, start, end = _function(text, match.start())
+        head, start, end = _function(text, match.start(), braces)
         out += [text[last:start], _FLOAT.sub(coefficient, _taken_from_the_centre(text[head:start], text[start:end]))]
         last = end
     return "".join(out) + text[last:]

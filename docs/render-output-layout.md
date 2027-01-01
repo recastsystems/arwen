@@ -717,6 +717,14 @@ lattice uses nearest-point sampling, with no extrapolation beyond its domain.
 `--compare-offline` forbids fetching. The native catalogue lists each
 reference's supported products.
 
+To zoom every panel to the same area, use west, east, south and north in
+degrees. For example, `gpuwm render RUN --compare hrrr --products t2m
+--bounds=-96,-93,40,42 --out SHEETS` frames the run, reference and difference
+together. The same option works with `--strip`. The zoom changes only the
+map view. Grid matching and difference statistics still cover the full run
+grid. The JSON beside each zoomed image records the requested `bounds`.
+Omit `--bounds` to keep the original view.
+
 `--products swdown` compares the history frame's `SWDOWN` with the
 reference's instantaneous surface `DSWRF` at the same forecast hour. The
 HRRR reference reads `wrfsfc`. Interval averages and top-of-atmosphere

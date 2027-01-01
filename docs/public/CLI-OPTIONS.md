@@ -353,6 +353,7 @@ Takes no options of its own.
 |---|---|
 | `--alloc` | construct every persistent allocation on the device, zero steps, report measured vs estimate (N0; GPU required) |
 | `--budget-gib GIB` | declared allocation budget (free VRAM minus allocation reserve); estimate only |
+| `--card CARD` | estimate memory as in gpuwm domain, e.g. --card 16gb or --card 'RTX 4070' |
 | `--column-chunk COLS` | Radiation column-cap override (the first over-budget lever) |
 | `--devices N` | price the run split into N resident slabs, one per card (or as [devices] ids places them): replaces [devices] count the way `gpuwm go --devices N` does, and reports the memory envelope of every card and of the pinned host store |
 | `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
@@ -585,7 +586,7 @@ Takes no options of its own.
 | `--nz N` | vertical mass levels (default: 49); resamples the default eta ladder while preserving its stretching |
 | `--out TOML` | emitted experiment TOML path |
 | `--physics-choices JSON` | schemes to run in place of the suite's own, family by family, as the physics composer picks them: '{"microphysics": "thompson-mp8", "pbl": "myj", "surface_layer": "eta-similarity"}'. Checked by the engine the way `gpuwm physics-catalog --check` checks them and written into the config the way `--into` writes them, on every size the fit tries, so the card is priced for the schemes that run. The suite (--physics-profile, or the default at the finest grid) is the base the choices change; no suite is asserted, so a mix no named suite matches runs as written |
-| `--physics-profile {morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1,nssl2-mp18-ysu-mm5-noah-kf-rte-rrtmgp-wrf-comparison-candidate-v1,nssl2-mp18-ysu-mm5-noah-kf-rrtmg-legacy-wrf-comparison-candidate-v1,thompson-mp8-ysu-mm5-noah-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noah-rrtmg-legacy-v1,thompson-mp8-shinhong-mm5-noah-rrtmg-legacy-v1,p3-mp50-ysu-mm5-noah-rrtmg-legacy-v1,wsm6-mynn-mynn-noah-rte-rrtmgp-v1,wsm6-mynn-mynn-ruc-rte-rrtmgp-v1,thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noah-dudhia-daytime-v1,wsm6-ysu-mm5-noah-no-radiation-v1,wsm6-mynn-mynn-noah-no-radiation-v1,wsm6-ysu-mm5-ruc-no-radiation-v1,wsm6-mynn-mynn-ruc-no-radiation-v1,thompson-mp8-mynn-mynn-ruc-dudhia-v1,kessler-mp1-ysu-mm5-noah-dudhia-v1,thompson-mp8-mynn-mynn-ruc-monthly-rrtmg-legacy-v1,thompson-mp8-mynn-mynn-ruc-monthly-solar-rrtmg-legacy-v1,thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1,wsm6-ysu-mm5-noahmp-no-radiation-v1,wsm6-mynn-mynn-noahmp-no-radiation-v1,wsm6-mynn-mynn-noahmp-rte-rrtmgp-v1,20crv3-wsm6-ysu-mm5-noah-kf-rte-rrtmgp-v1,morrison-mp10-ysu-mm5-slab-kf-rte-rrtmgp-v1,lin-mp2-ysu-mm5-noah-rrtmg-legacy-v1,ferrier-aligo-advect-mp15-ysu-mm5-noah-rrtmg-legacy-v1,goddard4ice-mp7-ysu-mm5-noah-rrtmg-legacy-v1,morrison-aero-mp40-ysu-mm5-noah-rrtmg-legacy-v1,thompson-mp8-ysu-mm5-noah-cam3-v1,thompson-graupel-hail-mp38-ysu-mm5-noah-kf-rrtmg-legacy-v1,wsm6-ysu-mm5-noah-osas-rrtmg-legacy-v1,wsm6-ysu-mm5-noah-nsas-rrtmg-legacy-v1,ccpp-tke-edmf-thompson-mm5-noah-gf-rte-v1,wsm6-eeps-mm5-noah-dudhia-sw-v1,thompson-mp8-ysu-mm5-noah-grell-devenyi-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noah-ucm-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noahmp-rte-rrtmgp-v1,thompson-mp8-mynn-mynn-noahmp-rte-rrtmgp-v1,wdm5-mp14-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1,wdm7-mp26-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1,milbrandt2mom-mp9-ysu-mm5-noah-ntiedtke-rrtmg-legacy-v1,wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1,thompson-aerosol-mp28-myj-eta-noah-rte-rrtmgp-v1,wsm6-sase-revised-mm5-noah-closure-supplied-v1,wsm6-pbl-off-mm5-noah-tke-1-5-order-v1,wsm6-pbl-off-mm5-noah-smagorinsky-3d-v1,wsm6-pbl-off-mm5-noah-constant-k-v1,wsm6-ysu-mm5-ssib-rrtm-dudhia-v1,tempo-mynn-mynn-ruc-rte-rrtmgp-v1,thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1}` | shipped physics suite to emit; taken verbatim from the registry the prepared-forecast runner validates against, so the emitted config passes its guard as written. Read the resolved radiation selectors: a suite with shortwave ON and longwave OFF is a daytime-only experiment; selecting it for a window that includes local night is REFUSED unless you declare it yourself with --ack. (--source era5, the default source for a past date, binds morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1; a run whose finest grid is under 1 km binds thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1 instead, on every source whose route admits it; a run whose finest grid is under 4 km binds thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1 instead, on every source whose route admits it; a run whose finest grid is 4 km or coarser binds thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1 instead, on every source whose route admits it; every source has its own computed default and its own admissible set -- `gpuwm run-plan --physics-profiles` prints the whole table) |
+| `--physics-profile {morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1,nssl2-mp18-ysu-mm5-noah-kf-rte-rrtmgp-wrf-comparison-candidate-v1,nssl2-mp18-ysu-mm5-noah-kf-rrtmg-legacy-wrf-comparison-candidate-v1,thompson-mp8-ysu-mm5-noah-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noah-rrtmg-legacy-v1,thompson-mp8-shinhong-mm5-noah-rrtmg-legacy-v1,p3-mp50-ysu-mm5-noah-rrtmg-legacy-v1,wsm6-mynn-mynn-noah-rte-rrtmgp-v1,wsm6-mynn-mynn-ruc-rte-rrtmgp-v1,thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noah-dudhia-daytime-v1,wsm6-ysu-mm5-noah-no-radiation-v1,wsm6-mynn-mynn-noah-no-radiation-v1,wsm6-ysu-mm5-ruc-no-radiation-v1,wsm6-mynn-mynn-ruc-no-radiation-v1,thompson-mp8-mynn-mynn-ruc-dudhia-v1,kessler-mp1-ysu-mm5-noah-dudhia-v1,thompson-mp8-mynn-mynn-ruc-monthly-rrtmg-legacy-v1,thompson-mp8-mynn-mynn-ruc-monthly-solar-rrtmg-legacy-v1,thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1,wsm6-ysu-mm5-noahmp-no-radiation-v1,wsm6-mynn-mynn-noahmp-no-radiation-v1,wsm6-mynn-mynn-noahmp-rte-rrtmgp-v1,20crv3-wsm6-ysu-mm5-noah-kf-rte-rrtmgp-v1,morrison-mp10-ysu-mm5-slab-kf-rte-rrtmgp-v1,lin-mp2-ysu-mm5-noah-rrtmg-legacy-v1,ferrier-aligo-advect-mp15-ysu-mm5-noah-rrtmg-legacy-v1,goddard4ice-mp7-ysu-mm5-noah-rrtmg-legacy-v1,morrison-aero-mp40-ysu-mm5-noah-rrtmg-legacy-v1,thompson-mp8-ysu-mm5-noah-cam3-v1,thompson-graupel-hail-mp38-ysu-mm5-noah-kf-rrtmg-legacy-v1,wsm6-ysu-mm5-noah-osas-rrtmg-legacy-v1,wsm6-ysu-mm5-noah-nsas-rrtmg-legacy-v1,ccpp-tke-edmf-thompson-mm5-noah-gf-rte-v1,wsm6-eeps-mm5-noah-dudhia-sw-v1,thompson-mp8-ysu-mm5-noah-grell-devenyi-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noah-ucm-rte-rrtmgp-v1,thompson-mp8-ysu-mm5-noahmp-rte-rrtmgp-v1,thompson-mp8-mynn-mynn-noahmp-rte-rrtmgp-v1,wdm5-mp14-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1,wdm7-mp26-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1,milbrandt2mom-mp9-ysu-mm5-noah-ntiedtke-rrtmg-legacy-v1,wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1,thompson-aerosol-mp28-myj-eta-noah-rte-rrtmgp-v1,wsm6-sase-revised-mm5-noah-closure-supplied-v1,wsm6-pbl-off-mm5-noah-tke-1-5-order-v1,wsm6-pbl-off-mm5-noah-smagorinsky-3d-v1,wsm6-pbl-off-mm5-noah-constant-k-v1,wsm6-ysu-mm5-ssib-rrtm-dudhia-v1,tempo-mynn-mynn-ruc-rte-rrtmgp-v1,nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1,thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1}` | shipped physics suite to emit; taken verbatim from the registry the prepared-forecast runner validates against, so the emitted config passes its guard as written. Read the resolved radiation selectors: a suite with shortwave ON and longwave OFF is a daytime-only experiment; selecting it for a window that includes local night is REFUSED unless you declare it yourself with --ack. (--source era5, the default source for a past date, binds morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1; a run whose finest grid is under 1 km binds thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1 instead, on every source whose route admits it; a run whose finest grid is under 4 km binds thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1 instead, on every source whose route admits it; a run whose finest grid is 4 km or coarser binds thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1 instead, on every source whose route admits it; every source has its own computed default and its own admissible set -- `gpuwm run-plan --physics-profiles` prints the whole table) |
 | `--point LAT,LON` | domain center in decimal degrees. \|lat\| 90 is refused. A point carries no extent, so the fit chooses one: the largest layout the budget affords, capped at --point-extent-km per axis, kept within the projection envelope, and kept to less than one trip around the globe in longitude. These caps SHRINK the domain rather than refuse it, and the plan summary states which one bound; the pole refusal is left for a center so close to one that even the smallest layout contains it. Draw a --polygon to ask for more ground than the cap. The projection is auto-selected from \|lat\| (<25 Mercator, 25-60 Lambert conformal, >60 polar stereographic) unless --projection is set. Negative (southern/western) values work in both forms: --point -33.87,151.21 and --point=-33.87,151.21 |
 | `--point-extent-km KM` | largest root extent a --point request is sized to, on the longer root axis (x); the root keeps the ladder's 5:4 shape, so y is 0.8 of it (default 6000). The projection pole, one trip around the globe, the source's coverage and the card still bound the fit; an extent below the smallest root the ladder hosts gets that root. The plan summary states the extent used |
 | `--polygon GEOJSON` | local GeoJSON Polygon, MultiPolygon, Feature, or FeatureCollection; the minimum antimeridian-aware bounds supply the center and every emitted level is fitted around the geometry |
@@ -636,6 +637,17 @@ Takes no options of its own.
 | `--vram-gib` | target total VRAM capacity in GiB; omit device flags to detect this machine's GPU |
 | `--write` | write the reviewed TOML, the fit receipt, and every file its input route reads beside it |
 
+## `gpuwm domain-sync`
+
+| argument | what it does |
+|---|---|
+| `CONFIG` | the edited .toml file |
+
+| option | what it does |
+|---|---|
+| `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
+| `--out` | new file name (default CONFIG-synced.toml) |
+
 ## `gpuwm domain-tiles`
 
 | argument | what it does |
@@ -682,6 +694,7 @@ Takes no options of its own.
 | `--follow-every SECONDS` | how often a following child is re-placed (default 3600, a whole number of the parent's frame interval) |
 | `--follow-field NAME` | --follow-target object: the frame field (default REFL_10CM, column maximum; UP_HELI_MAX for rotation) |
 | `--follow-path FILE` | --follow-target path: timed points, JSON {"rows":[{"time","lat","lon"}]} or CSV valid_time,lat,lon |
+| `--follow-path-again` | --follow-target path: read the file again before each move, so whoever watches the run can correct where the child goes next; what has begun stays where it is, and --carry-on goes on from there |
 | `--follow-segment LAT,LON,LAT,LON` | --follow-target boundary: the dryline or front as drawn at the start |
 | `--follow-target {low,cape-shear,boundary,object,path}` | with --follow target: what the child follows, fixed on the parent's own frames: a surface low, the dominant MLCAPE x 0-6 km shear area, a dryline/front (--follow-segment), a thresholded feature (--follow-field), or the user's own timed path (--follow-path; not a tracker) |
 | `--follow-threshold` | the target's threshold (cape-shear index 0.25, boundary 4 K/100 km, object 35 dBZ, low 1 hPa) |
@@ -701,7 +714,8 @@ Takes no options of its own.
 | `--max-boundary-interval-seconds` | explicit ceiling on acceptable parent cadence (the scientific cadence contract); mutually exclusive with --accept-parent-cadence |
 | `--moist-adv-opt {0,1,2,3,4}` | a --point child's transport of water vapour and hydrometeors: 0 ordinary, 1 positive definite, 2 monotonic, 3 WENO, 4 WENO positive definite (default: the parent's) |
 | `--no-memory-gate` | run a child whose priced peak envelope exceeds this card's free memory anyway, as `gpuwm go --no-memory-gate` does: the envelope is an upper bound and the card's own allocation then decides; a child state too big to build at all is still refused |
-| `--no-parent-pressure, --parent-pressure` | keep the parent's pressure on the child's own terrain at startup and after each move. By default both fixed and moving nests rebalance the column using dry air and vapour (WRF ndown). Useful for a small nest whose edge lies close to the storm. Tested on a nest at rest with more levels than its parent, and on a nest with the parent's levels through one move |
+| `--no-parent-pressure, --parent-pressure` | retain the parent's storm pressure on the child's own terrain. Default for fixed moist children at 1 km or finer in fast mode. --no-parent-pressure uses the weight of dry air and vapour (WRF ndown), the moving and strict-mode default. |
+| `--nssl-snow-number {wrf_461,edge,wrf_470}` | a --point child with the two-moment NSSL microphysics: where snow that arrives without a number takes WRF 4.7.0's, nowhere (wrf_461), in the boundary data (edge) or in the start and the boundary data (wrf_470) (default: the parent's) |
 | `--nwp-diagnostics {0,1}` | a --point child's hourly-maximum fields (updraft helicity, reflectivity, winds), off or on (default: the parent's) |
 | `--out` | create-only output directory for the child run (report.json, wrfout frames, restart); with --restart, the stopped child's own directory |
 | `--output-config TOML` | Read [output] formats and icechunk_store from TOML; CLI values override it |
@@ -1519,6 +1533,26 @@ Takes no options of its own.
 | option | what it does |
 |---|---|
 | `--request` | the native hubwind JSON request to run |
+
+## `gpuwm hunt`
+
+| argument | what it does |
+|---|---|
+| `FORECAST` | the folder of a finished forecast of gpuwm go or gpuwm run, or a CONFIG.toml to run first |
+
+| option | what it does |
+|---|---|
+| `--at LAT,LON@TIME` | hunt the storm at this place and time (UTC, e.g. 35.2,-97.4@2024-05-06T23:30; south of the equator --at=-33.9,151.2@TIME); repeat for more |
+| `--delete-files` | delete a nest's output files once its maps are drawn |
+| `--dx METRES` | spacing of the fine nest (default: about 100 m, coarser when the card asks for it) |
+| `--explain` | print the full reasoning, alternate routes and per-item evidence behind this command's output, instead of the default one-line-per-item summary |
+| `--keep-files` | keep the nests' output files even when the disk gets tight |
+| `--list` | show the storms found and what the ones it would run take; run nothing (needs no card) |
+| `--minutes N` | only the N minutes with the most rotation near the ground (default: as long as the storm lives) |
+| `--no-maps` | draw no maps |
+| `--outdir DIR` | where everything goes (default: hunt-NAME beside the forecast) |
+| `--storm S2` | hunt this one from the list; repeat for more |
+| `--storms N` | hunt the N best storms, one after another (default 1) |
 
 ## `gpuwm hydro`
 
@@ -2517,6 +2551,7 @@ Takes no options of its own.
 | `--preprocess-backend-reason` | _(accepted, but not listed by --help)_ |
 | `--preprocess-workers` | threads for CPU preprocessing (default: this machine's CPUs, at most 8, the count its host RAM estimate was measured at; a larger count peaks above that estimate); under --preprocess-backend cuda, the threads of the host steps (masked soil, snow, skin temperature and sea ice), default every CPU |
 | `--provenance ROLE=PATH` | composition provenance binding |
+| `--record-profile PROFILE` | read the window with the profile its files were fetched for (gpuwm fetch --record-profile): the source's own, or that of its start; a fetch for a nested run writes it into its handoff |
 | `--root-preparation` | sealed output of the native HRRR root-preparation command; enables parallel d01..dNN hierarchy export for max_dom 1..21; the two namelists remain the topology authority |
 | `--run-seconds` | forecast length in seconds the preparation covers (default: the --experiment-config run length) |
 | `--sealed-prepared-cache` | opt in to a prefix-sealed operational HRRR root preparation |
@@ -2982,7 +3017,7 @@ Takes no options of its own.
 | `--bounds W,E,S,N` | zoom: draw the map over this geographic extent in degrees, e.g. --bounds=-94.6,-92.8,45.45,46.55; the engine lays out the title and colour bar for the zoomed frame (wrfout, --diff and --cf renders). On a canvas sized from the domain, a box that is the whole domain written in degrees draws the domain's own frame |
 | `--cf FILE.nc` | render a native CF diagnostic grid with file source provenance |
 | `--cf-table FILE.json` | CF variable product table (default: packaged production rows) |
-| `--compare REFERENCE[,REFERENCE...]` | draw each frame beside ordered native references (for example hrrr,mrms or hrrr,rrfs,mrms), on one grid and colour scale. Forecast references share the valid time; observation panels label their actual observation time. The native --list-products catalogue lists references and supported products. WRFOUT may be frames or a run folder. The map rasters are filled on a CUDA card: the first one CUDA_VISIBLE_DEVICES exposes (CUDA's device 0 when it is unset; the run names the card it uses). RUSTWX_RASTER_DEVICE=cpu fills them on the CPU |
+| `--compare REFERENCE[,REFERENCE...]` | draw each frame beside ordered native references (for example hrrr,mrms or hrrr,rrfs,mrms), on one grid and colour scale. Forecast references share the valid time; observation panels label the observation time, estimated for MRMS composite reflectivity. The native --list-products catalogue lists references and supported products. WRFOUT may be frames or a run folder. The map rasters are filled on a CUDA card: the first one CUDA_VISIBLE_DEVICES exposes (CUDA's device 0 when it is unset; the run names the card it uses). RUSTWX_RASTER_DEVICE=cpu fills them on the CPU |
 | `--compare-cache DIR` | where fetched reference subsets are kept between renders (default ~/.gpuwm/cache/compare-reference) |
 | `--compare-cycle YYYYMMDDHH` | compare against THIS reference cycle instead of the run's own start time |
 | `--compare-difference {auto,on,off}` | run-minus-reference panels: 'auto' (default) draws continuous differences with one reference and only field panels with a reference list; 'on' adds a difference for each reference whose units have a difference ladder; 'off' never |
@@ -4346,6 +4381,7 @@ Takes no options of its own.
 | `--progress-output PATH` | where the machine stream is written; defaults to OUTDIR/progress.jsonl. Append-only JSONL at gpuwm.step-log/v3 (gpuwm.step-log/v4 when the run carries an adaptive time step, which adds `dt` to every step record), one record per printed line, with a dense `sequence` so a consumer can detect a lost line. `-` sends the records to stdout instead of to a file, which with --progress-format jsonl is a pure record pipe |
 | `--publish-cmd COMMAND` | optional delivery command; manifest JSON on stdin, no shell (default: off) |
 | `--publish-root DIR` | local static web root (default: run output/www) |
+| `--radar-heating-table JSON` | [radar_heating] as JSON: radar latent heating windows for the first active_minutes of the run, without editing a prepared configuration |
 | `--render-dir DIR` | picture directory (default OUTDIR/png); ignored without --render-products |
 | `--render-products SPEC` | plot selectors for every committed frame of every grid, each drawn as it lands, 'all', or 'none'; omitted means no rendering |
 | `--render-section lat,lon,lat,lon\|FILE.json` | the line every xsec: product is cut along, `gpuwm render --section`'s own value; ignored without --render-products |
@@ -4437,6 +4473,7 @@ Takes no options of its own.
 | `--preprocess-backend-reason` | _(accepted, but not listed by --help)_ |
 | `--preprocess-workers` | threads for CPU preprocessing (default: this machine's CPUs, at most 8, the count its host RAM estimate was measured at; a larger count peaks above that estimate); under --preprocess-backend cuda, the threads of the host steps (masked soil, snow, skin temperature and sea ice), default every CPU |
 | `--provenance ROLE=PATH` | composition provenance binding |
+| `--record-profile PROFILE` | read the window with the profile its files were fetched for (gpuwm fetch --record-profile): the source's own, or that of its start; a fetch for a nested run writes it into its handoff |
 | `--root-preparation` | sealed output of the native HRRR root-preparation command; enables parallel d01..dNN hierarchy export for max_dom 1..21; the two namelists remain the topology authority |
 | `--run-seconds` | forecast length in seconds the preparation covers (default: the --experiment-config run length) |
 | `--sealed-prepared-cache` | opt in to a prefix-sealed operational HRRR root preparation |

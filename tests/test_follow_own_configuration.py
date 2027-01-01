@@ -112,7 +112,7 @@ def _follow(tmp_path, monkeypatch, places, stop_in=None, times=(0, 180, 360, 540
     from gpuwm.io import restart
 
     start = datetime(2026, 5, 19, 21)
-    feet = [SimpleNamespace(valid_time=start + timedelta(seconds=t), path=Path("p"), to_json=dict) for t in times]
+    feet = [SimpleNamespace(valid_time=start + timedelta(seconds=t), path=Path("p"), to_json=dict, origin_i=0, origin_j=0) for t in times]
     asked, ground, strips = [], [], []
 
     def door(args):

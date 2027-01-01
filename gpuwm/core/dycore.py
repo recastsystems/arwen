@@ -2771,15 +2771,18 @@ def _coordinate_rows_set(state, cfg, km, kh, specs, mut, theta, initial, *, filt
         # Non-fork species share the scalar (RK1) time step, not the dry dt.
         from gpuwm.core import coordinate_filter
         first = filtered[0]
-        coordinate_filter.launch(state, cfg, scalars, kh, mut, _diff6_factor(cfg, first),
-                                 _diff6_dt(cfg, first), snapshot=snapshot)
+        factor, dt = _diff6_factor(cfg, first), _diff6_dt(cfg, first)
+        coordinate_filter.launch(state, cfg, scalars, kh, mut, factor, dt, snapshot=snapshot)
+        if cfg.mp_physics == 30:
+            _keep_group_mixing(state, lambda rows: coordinate_filter.launch(state, cfg, rows, kh, mut, factor, dt))
         return frozenset(filtered) | frozenset(dry_filtered)
     if snapshot:
         # If a row cannot join the filter, restore the usual sources
         # before the plain coordinate kernels read any of them.
         for live, saved in snapshot:
             saved[...] = live
-    if dry_filtered:
+
+    def plain(scalars):
         rows = _DIFF1_SCALAR_ROWS
         for start in range(0, len(scalars), rows):
             chunk = scalars[start:start + rows]
@@ -2789,16 +2792,21 @@ def _coordinate_rows_set(state, cfg, km, kh, specs, mut, theta, initial, *, filt
                 ((nx + 31) // 32, (ny + 7) // 8, nz), block,
                 (*pairs, np.int32(len(chunk)), kh, mut, state.c1h, state.c2h,
                  state.msft, state.msfu, state.msfv, rdx, rdy, *dims, bx, by))
+    plain(scalars)
+    if cfg.mp_physics == 30:
+        _keep_group_mixing(state, plain)
+    if dry_filtered:
         return frozenset(dry_filtered)
-    rows = _DIFF1_SCALAR_ROWS
-    for start in range(0, len(scalars), rows):
-        chunk = scalars[start:start + rows]
-        pairs = [a for row in chunk for a in row]
-        pairs += list(chunk[0]) * (rows - len(chunk))
-        wrf_later.get_kernel(unit, "wrf_diff_opt1_scalars_set")(
-            ((nx + 31) // 32, (ny + 7) // 8, nz), block,
-            (*pairs, np.int32(len(chunk)), kh, mut, state.c1h, state.c2h,
-             state.msft, state.msfu, state.msfv, rdx, rdy, *dims, bx, by))
+
+
+def _keep_group_mixing(state, launch):
+    """Leave the step's coordinate mixing to the spectral bins, whose rows it takes a group at a time."""
+    from gpuwm.core import fast_sbm_transport
+
+    def group(first, bins, spare, *_):
+        launch(list(zip(bins, spare)))
+        return False
+    fast_sbm_transport.keep_mixing(state, group)
 
 
 def coordinate_rows_overwrite(cfg) -> bool:
@@ -3446,9 +3454,8 @@ def prepare_fixed_tendencies(state: DomainState, cfg: RunConfig,
                        and _can_filter_and_couple(state, cfg, diff6_rows))
         batch = joined = None
         if not fold:
-            from gpuwm.core import les_fast
-            if les_fast.selected("DIFF6_PACK", cfg):
-                from gpuwm.core import les_diff6
+            from gpuwm.core import les_diff6, les_fast
+            if les_fast.selected("DIFF6_PACK", cfg) or les_diff6.beside_a_boundary_layer(state, cfg):
                 if les_diff6.measured_rows(state, diff6_rows, cfg):
                     batch = les_diff6.plan(state, cfg, diff6_rows, mu_t)
                     joined = None if dry_coupled else les_diff6.plan_rows(state, cfg, diff6_rows, mu_t)
@@ -5105,7 +5112,7 @@ _WRF_CFL_LAST: dict[int, float] = {}
 #: accumulating without bound in a uint32.
 from gpuwm.core.cfl_inventory import (
     WRF_CFL_SLOTS as _WRF_CFL_SLOTS, CFL_HIST_BINS as _CFL_HIST_BINS,
-    WRF_CFL_WORDS as _WRF_CFL_WORDS,
+    WRF_CFL_WORDS as _WRF_CFL_WORDS, JET_WORD as _JET_WORD,
 )
 
 #: Histogram bins in ``w_cfl_stat``.  MUST match CFL_HIST_BINS and
@@ -5115,7 +5122,7 @@ from gpuwm.core.cfl_inventory import (
 #: :func:`wrf_cfl_histogram_edges` is asserted against the kernel's own
 #: arithmetic in tests/test_wrf_cfl_histogram.py rather than trusted.
 _CFL_HIST_SCALE = 16.0
-#: 4 scalar words + the histogram.  32768 rows x 36 words x 4 B = 4.7 MB
+#: 5 scalar words + the histogram.  32768 rows x 37 words x 4 B = 4.85 MB
 #: per domain, ~14 MB for a three-domain tree.  Against standing rule 3
 #: (do not raise VRAM) that is under the 50 MiB bar a change has to earn,
 #: and it is diagnostic memory that buys the distribution behind out[0].
@@ -5364,6 +5371,25 @@ def finish_wrf_cfl_domain_step(grid_id, *, commit=True) -> None:
         if _WRF_CFL_PROBE_SYNC:
             _wrf_cfl_bank("_WRF_CFL_LAST")[key] = take_wrf_cfl(key)[0]
 
+def record_jet_cfl(state, cfg, row, window=None, *, dt_buf=None):
+    """Fold the extra storm-scale limit into the same readback as WRF."""
+    from gpuwm.core.adaptive_clock import jet_cfl_weight
+    weight = jet_cfl_weight(cfg)
+    if not weight:
+        return
+    nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
+    i0, i1, j0, j1 = (0, nx, 0, ny) if window is None else window
+    cells = nz * (i1 - i0) * (j1 - j0)
+    blocks = (cells + _BC_THREADS - 1) // _BC_THREADS
+    get_kernel("jet_cfl", "jet_cfl")(
+        (blocks,), (_BC_THREADS,),
+        (state.u, state.v, state.msfu, state.msfv, row[_JET_WORD:],
+         np.uint64(0) if dt_buf is None else dt_buf, DTYPE(cfg.dt),
+         DTYPE(1.0 / cfg.dx), DTYPE(1.0 / cfg.dy), DTYPE(weight),
+         np.int32(nz), np.int32(ny), np.int32(nx),
+         np.int32(i0), np.int32(i1 - i0), np.int32(j0), np.int32(j1 - j0)))
+
+
 def record_wrf_vertical_cfl(state: DomainState, cfg: RunConfig,
                             ww: cp.ndarray) -> None:
     """Fold this stage's WRF vertical CFL into this step's slot."""
@@ -5401,6 +5427,7 @@ def record_wrf_vertical_cfl(state: DomainState, cfg: RunConfig,
     if window is not None:
         args += tuple(np.int32(v) for v in window)
     kernel((blocks,), (_BC_THREADS,), args)
+    record_jet_cfl(state, cfg, buf[slot], window)
     if ctx is None and _WRF_CFL_PROBE_SYNC and (calls + 1) % 3 == 0:
         # End of a model step: read this step's CFL back the way a
         # controller would have to.  float() on a device scalar is a
@@ -5446,7 +5473,16 @@ def _queue_wrf_cfl_read(key: int, calls: int, slot: int) -> None:
 
 
 def take_wrf_cfl(grid_id: int) -> tuple[float, float]:
-    """This step's (vertical, horizontal) WRF CFL for one domain.
+    """Return vertical and effective horizontal CFL for a diagnostic reader."""
+    vert, horiz, jet = take_adaptive_cfl(grid_id)
+    return vert, max(horiz, jet)
+
+
+def take_adaptive_cfl(grid_id: int) -> tuple[float, float, float]:
+    """Read WRF's two CFLs and the extra jet limit on the horizontal scale.
+
+    A step taken to land on an alarm needs its own jet measurement even
+    when the controller uses the previous WRF numbers. Keep them separate.
 
     The row is cleared by the NEXT step's first fold rather than here, so
     that a reader is never racing the clear against a queued kernel.
@@ -5458,7 +5494,7 @@ def take_wrf_cfl(grid_id: int) -> tuple[float, float]:
     i.e. under the measurement host's noise floor
     (docs/ADAPTIVE-TIMESTEP.md section 10).
 
-    Returns ``(0.0, 0.0)`` when the domain has folded nothing yet, which
+    Returns ``(0.0, 0.0, 0.0)`` when the domain has folded nothing yet, which
     is the state before its first solve.  A controller reading that takes
     calc_dt's ``max_cfl < 0.001`` branch and grows by the full increase
     factor -- correct at t=0, where there is no CFL to respect, and
@@ -5467,10 +5503,10 @@ def take_wrf_cfl(grid_id: int) -> tuple[float, float]:
     key = int(grid_id)
     buf = _wrf_cfl_bank("_WRF_CFL_STAT").get(key)
     if buf is None:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     calls = _wrf_cfl_bank("_WRF_CFL_CALLS").get(key, 0)
     if calls == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     slot = ((calls - 1) // 3) % _WRF_CFL_SLOTS
     from gpuwm.core.cfl_inventory import fold_cfl_words
     pending = _wrf_cfl_bank("_WRF_CFL_PENDING").get(key)
@@ -5497,7 +5533,8 @@ def take_wrf_cfl(grid_id: int) -> tuple[float, float]:
     words = rows[0] if len(rows) == 1 else fold_cfl_words(rows)
     vert = float(np.uint32(words[0]).view(np.float32))
     horiz = float(np.uint32(words[3]).view(np.float32))
-    return vert, horiz
+    jet = float(np.uint32(words[_JET_WORD]).view(np.float32))
+    return vert, horiz, jet
 
 
 def enable_wrf_cfl_recording() -> None:
@@ -5522,7 +5559,7 @@ def reset_wrf_cfl_recording() -> None:
     first's: the enable above is a module global and the accumulators are
     module dicts keyed on grid_id, so without this a chained run that
     never asked for the probe kept launching w_cfl_stat every RK stage,
-    held 4.72 MB per domain for nothing, and -- because grid_ids repeat
+    held 4.85 MB per domain for nothing, and -- because grid_ids repeat
     across experiments -- read the PREVIOUS run's row until its own first
     three folds had landed.
     """
@@ -5608,7 +5645,7 @@ def wrf_vertical_cfl_report() -> list[dict]:
         # ratio max/p99.99 is the number that settles whether a quantile
         # controller is worth building -- near 1.0 and the max IS the
         # distribution, so the idea is dead and this says so.
-        hist = rows[:, 4:].astype(np.int64)
+        hist = rows[:, 4:_JET_WORD].astype(np.int64)
         cum = np.cumsum(hist, axis=1)
         total = cum[:, -1] if cum.shape[1] else np.zeros(len(rows), np.int64)
         p999 = _hist_quantile(cum, total, 0.999)
@@ -6014,7 +6051,16 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
     if cfg.use_theta_m:
         from gpuwm.core.theta_m_physics import previous_physics_theta
         physics_thermal_previous = previous_physics_theta(state)
-    if acoustic and _can_save_in_filter(state, cfg):
+    spectral = cfg.mp_physics == 30
+    if spectral:
+        from gpuwm.core import fast_sbm_groups, fast_sbm_transport
+        spectral = fast_sbm_groups.planned(cfg)
+    if spectral:
+        # The bins move behind the stages, from their live arrays.
+        with fast_sbm_groups.without_bins(state):
+            _save_time_t(state)
+        snapshot = None
+    elif acoustic and _can_save_in_filter(state, cfg):
         snapshot = _save_time_t(state, in_filter=True)
     else:
         _save_time_t(state)
@@ -6203,6 +6249,14 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
     from gpuwm.core import rk3_graph as _rk3_graph
     ru_m = rv_m = ww_m = None
     rolling = None
+    bins = None
+    if spectral:
+        bins = fast_sbm_transport.begin(
+            state, cfg, physics_tendencies,
+            plain=(acoustic and mass_flux_observer is None and mass_flux_accumulator is None
+                   and not _rk3_graph.enabled() and not _rk3_graph.is_capturing() and not _stream_capturing()))
+        if bins is None:
+            fast_sbm_transport.save(state)
 
     def _run_rk3_body(physics_tendencies):
         nonlocal ru_m, rv_m, ww_m, rolling
@@ -6574,6 +6628,8 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
                         # and the tendency is still pure advection.
                         export_advective_forcing=(istage == 0 or cfg.cu_physics == 16),
                         **scalar_implicit)
+                if bins is not None:
+                    bins.keep(ru_m, rv_m, ww_m, nsub * dtau, **scalar_implicit)
                 # WRF DFI_BCK sets km_opt = 1, so a backward step carries no
                 # TKE equation (dfi_bck_init; the TKE stays as it was).
                 if getattr(state, "tke", None) is not None and float(cfg.dt) > 0:
@@ -6609,8 +6665,15 @@ def step(state: DomainState, cfg: RunConfig, *, acoustic: bool = True,
             _run_rk3_body(physics_tendencies)
     else:
         try:
-            _run_rk3_body(physics_tendencies)
+            if bins is None:
+                _run_rk3_body(physics_tendencies)
+            else:
+                with fast_sbm_groups.without_bins(state, bins):
+                    _run_rk3_body(physics_tendencies)
+                bins.finish()
         finally:
+            if bins is not None:
+                bins.close()
             if rolling is not None:
                 rolling.restore(state)
     # km_opt=2 budget: one device reduction over the completed step, taken

@@ -16,6 +16,7 @@ from gpuwm import netcdf_bridge
 from gpuwm.bridges import BRIDGE_ABI_MARKERS
 from gpuwm.obs.radar_grid import read_radar_grid
 
+from _stand_in import program
 from test_obs_radar_grid_v2 import _grid, _merged, _params, _write
 
 
@@ -157,9 +158,8 @@ def test_a_slow_answer_does_not_make_a_good_reader_unusable(tmp_path):
     """THE BREAKAGE THIS PREVENTS (24 Dec 2026): on a computer busy with other work the reader took longer than the 5 s
     it had to name what it can do, and every file of that process was refused."""
     good = netcdf_bridge.find_netcdf_bin()
-    slow = tmp_path / "rw_netcdf"
     # The contract's marker is looked for in the file itself, so the slow one carries it as text.
     marker = BRIDGE_ABI_MARKERS[netcdf_bridge.NETCDF_NAME].decode("ascii")
-    slow.write_text(f'#!/bin/sh\n# {marker}\nsleep 6\nexec "{good}" "$@"\n', encoding="utf-8")
-    slow.chmod(0o755)
+    slow = program(tmp_path / "rw_netcdf", "import subprocess, sys, time\ntime.sleep(6)\n"
+                   f"raise SystemExit(subprocess.call([{str(good)!r}, *sys.argv[1:]]))\n", holds=marker)
     assert netcdf_bridge.reader_abi_problem(slow) is None

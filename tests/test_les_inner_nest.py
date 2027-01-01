@@ -71,13 +71,35 @@ def test_inner_nest_opens_only_the_ordered_scalars(automatic, monkeypatch, mp): 
 def test_adaptive_clock_and_spacing_of_an_inner_nest(automatic):  # noqa: F811
     cfg = _inner(use_adaptive_time_step=True)
     for delta in (dict(), dict(dt=.7), dict(time_step_sound=6), dict(dx=1000., dy=1000., dt=3.)):
-        assert all(les_fast.selected(part, replace(cfg, **delta)) for part in DIFFUSION), delta
-        assert not ap.les_inner(replace(cfg, **delta))
+        own = replace(cfg, **delta)
+        assert all(les_fast.selected(part, own) for part in DIFFUSION), delta
+        assert ap.les_inner(own) and ap.moist_part("ARWEN_PLUS_SCALARS", own)
+        assert not ap.les_child(own) and not ap.moist_part("ARWEN_PLUS_ADVECTION", own)
+    for delta in (dict(use_adaptive_time_step=False, time_step_sound=6), dict(km_opt=3),
+                  dict(use_theta_m=0), dict(tke_budget=1), dict(moist_adv_opt=4)):
+        assert not ap.les_inner(replace(cfg, **delta)), delta
     closure = DIFFUSION[:3]
     assert not any(les_fast.selected(part, _inner(dx=1001., dy=1001.)) for part in closure)
     with ap.offline_child_scope():
-        for delta in (dict(use_adaptive_time_step=True), dict(dx=401., dy=401.), dict(time_step_sound=6)):
+        for delta in (dict(use_adaptive_time_step=True), dict(dx=1001., dy=1001.), dict(time_step_sound=6)):
             assert not any(les_fast.selected(part, _storm(**delta)) for part in closure), delta
+
+
+@pytest.mark.parametrize("mp,ccn", [(18, -1), (18, 0), (8, -1)])
+def test_spacing_of_a_downscale_child(automatic, mp, ccn):  # noqa: F811
+    cfg = _storm(mp_physics=mp, nssl_ccn_on=ccn, dx=1000., dy=1000., dt=1.5)
+    assert not ap.les_child(cfg)
+    with ap.offline_child_scope():
+        for spacing in (401., 2000 / 3, 1000.):
+            child = replace(cfg, dx=spacing, dy=spacing)
+            assert ap.les_child(child)
+            assert all(les_fast.selected(part, child) for part in DIFFUSION)
+        for delta in (dict(dx=999.), dict(dx=1001., dy=1001.), dict(use_theta_m=0), dict(v_mom_adv_order=5),
+                      dict(v_sca_adv_order=5), dict(zadvect_implicit=1), dict(use_adaptive_time_step=True),
+                      dict(time_step_sound=6)):
+            child = replace(cfg, **delta)
+            assert not ap.les_child(child), delta
+            assert not any(les_fast.selected(part, child) for part in DIFFUSION[:3]), delta
 
 
 def test_each_nest_of_a_run_is_judged_by_its_own_size(automatic):  # noqa: F811

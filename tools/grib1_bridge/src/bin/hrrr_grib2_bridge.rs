@@ -9,13 +9,14 @@
 use gpuwm_preprocess_cpu::quantization::{
     decode_quantum, BoundKind, BoundVerdict, Bounds, ClampTally,
 };
+use grib_core::grib2::unpack::{try_unpack_dense_rect, StoredRect};
 use grib_core::grib2::{unpack_message, Grib2File, Grib2Message, GridDefinition};
 use std::env;
 use std::collections::BTreeMap;
 use gpuwm_preprocess_cpu::grib2_supplement::{is_pmsl_pa, select_pmsl};
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -757,6 +758,58 @@ fn published_parameter(messages: &[Grib2Message], spec: &HybridSpec) -> Paramete
         .unwrap_or(spec.parameter)
 }
 
+/// Read a single envelope at a time. The parser owns a copy of Section 7
+/// for each field. Reading the entire input first therefore used twice
+/// the compressed file size per live hour. Inventory needs the Section 5
+/// metadata and bitmaps but consumes no Section 7 payloads.
+fn read_hrrr_file(path: &str, keep_packed: bool) -> Result<Grib2File, Box<dyn Error>> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let result = read_envelopes(&mut file, length, keep_packed)?;
+    if file.metadata()?.len() != length {
+        return Err(format!("GRIB2 input length changed while reading {path}").into());
+    }
+    Ok(result)
+}
+
+fn read_envelopes(
+    mut input: impl Read,
+    length: u64,
+    keep_packed: bool,
+) -> Result<Grib2File, Box<dyn Error>> {
+    let mut messages = Vec::new();
+    let mut envelope = Vec::new();
+    let mut pos = 0;
+    while pos < length {
+        if length - pos < 20 {
+            return Err(format!("truncated GRIB2 envelope at byte {pos}").into());
+        }
+        let mut header = [0u8; 16];
+        input.read_exact(&mut header)?;
+        if &header[..4] != b"GRIB" {
+            return Err(format!("non-GRIB bytes at envelope boundary {pos}").into());
+        }
+        let bytes = u64::from_be_bytes(header[8..16].try_into()?);
+        if bytes < 20 || bytes > length - pos {
+            return Err(format!("invalid GRIB2 envelope length {bytes} at byte {pos} in {length} bytes").into());
+        }
+        envelope.resize(usize::try_from(bytes)?, 0);
+        envelope[..16].copy_from_slice(&header);
+        input.read_exact(&mut envelope[16..])?;
+        // The standard parser still validates the trailer, sections and
+        // field order, including repeated fields within this envelope.
+        let mut fields = Grib2File::from_bytes(&envelope)?.messages;
+        if !keep_packed {
+            for field in &mut fields {
+                field.raw_data = Vec::new();
+            }
+        }
+        messages.append(&mut fields);
+        pos += bytes;
+    }
+    Ok(Grib2File { messages })
+}
+
 fn inventory_atmosphere(
     path: &str,
     expected_cycle: &str,
@@ -765,7 +818,7 @@ fn inventory_atmosphere(
     surface_extras: &[SurfaceSpec],
     analyzed_aerosol: bool,
 ) -> Result<AtmosInventory, Box<dyn Error>> {
-    let file = Grib2File::open(path)?;
+    let file = read_hrrr_file(path, false)?;
     let mut inventory = inventory_atmosphere_with_extras(
         &file.messages, expected_cycle, forecast_hour, extras, analyzed_aerosol)?;
     select_surface_extras(&file.messages, expected_cycle, forecast_hour, surface_extras, &mut inventory)?;
@@ -984,7 +1037,7 @@ fn inventory_soil(
     expected_cycle: &str,
     forecast_hour: u32,
 ) -> Result<SoilInventory, Box<dyn Error>> {
-    let file = Grib2File::open(path)?;
+    let file = read_hrrr_file(path, false)?;
     let mut selected = Vec::with_capacity(18);
     let mut common_grid: Option<GridFingerprint> = None;
     for (name, parameter_number) in [("SOILT", 2u8), ("SOILW", 192u8)] {
@@ -1387,37 +1440,52 @@ fn decode_crop_into(
     validate_window(window, &GridFingerprint::from_grid(&message.grid))?;
     validate_crop_payload(message, message_index, variable, window)?;
     let context = payload_context(message, message_index, variable, window);
-    let mut values = unpack_message(message).map_err(|error| format!("{context}: {error}"))?;
-    let nx = message.grid.nx as usize;
-    let ny = message.grid.ny as usize;
-    if values.len() != nx * ny {
-        return Err(format!(
-            "{variable} decoded {} values, expected {}",
-            values.len(),
-            nx * ny
-        )
-        .into());
-    }
-    // Preserve the field-wide finite check and tolerance anchor. A crop-only
-    // scale could lower the packing tolerance in a dry window and refuse
-    // values the original decoder clamped. Only the bound verdict below is
-    // crop-local. The caller includes its remapping halo in this window;
-    // integer-lattice missing-value donors need no additional halo.
+    // The dense decoder checks the entire source, but retains only the
+    // crop. A unit fraction needs an exact count of cells above one and a
+    // masked field can use donors outside the crop. Keep both on the full
+    // path. All bound checks below use the same field-wide scale as before.
+    let rect = StoredRect {
+        rows: (window.j_start, window.j_end + 1),
+        columns: (window.i_start, window.i_end + 1),
+    };
+    let dense = if unit_fraction { None } else { try_unpack_dense_rect(message, rect) };
+    let mut window = window;
+    let mut nx = message.grid.nx as usize;
+    let mut ny = message.grid.ny as usize;
+    let mut values;
     let mut scale = 0.0f64;
     let mut any_positive_in_source = false;
     let mut present = 0usize;
     let mut above_one = 0usize;
-    for (cell, value) in values.iter().copied().enumerate() {
-        if !value.is_finite() {
-            if message.bitmap.as_ref().map(|mask| !mask[cell]).unwrap_or(false) {
-                continue;
-            }
-            return Err(format!("{context}: non-finite present value at source row {}, column {}; bitmap does not mark it missing", cell / nx, cell % nx).into());
+    if let Some(crop) = dense {
+        scale = crop.minimum.abs().max(crop.maximum.abs());
+        any_positive_in_source = crop.maximum > 0.0;
+        values = crop.values;
+        nx = window.nx();
+        ny = window.ny();
+        window = Window { i_start: 0, i_end: nx - 1, j_start: 0, j_end: ny - 1 };
+    } else {
+        values = unpack_message(message).map_err(|error| format!("{context}: {error}"))?;
+        if values.len() != nx * ny {
+            return Err(format!(
+                "{variable} decoded {} values, expected {}",
+                values.len(),
+                nx * ny
+            )
+            .into());
         }
-        scale = scale.max(value.abs());
-        any_positive_in_source |= value > 0.0;
-        present += 1;
-        above_one += usize::from(value > 1.0);
+        for (cell, value) in values.iter().copied().enumerate() {
+            if !value.is_finite() {
+                if message.bitmap.as_ref().map(|mask| !mask[cell]).unwrap_or(false) {
+                    continue;
+                }
+                return Err(format!("{context}: non-finite present value at source row {}, column {}; bitmap does not mark it missing", cell / nx, cell % nx).into());
+            }
+            scale = scale.max(value.abs());
+            any_positive_in_source |= value > 0.0;
+            present += 1;
+            above_one += usize::from(value > 1.0);
+        }
     }
     let bounds = value_bounds(nonnegative, unit_fraction, scale);
     let quantum = decode_quantum(
@@ -1566,6 +1634,40 @@ fn unit_fraction(variable: &str) -> bool {
     matches!(variable, "LANDSEA" | "XICE" | "SOILW")
 }
 
+/// Regional hydrometeor stacks often contain long runs of empty sky.
+/// Leave whole zero blocks as holes in this freshly created, seekable
+/// scratch file. Test the bytes, so negative zero and every nonzero bit
+/// are preserved. The last byte of each plane is always written, even
+/// for a completely empty top level, to establish the exact file length.
+fn write_hybrid_plane(writer: &mut BufWriter<File>, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    const BLOCK: usize = 32 * 1024;
+    static ZERO: [u8; BLOCK] = [0; BLOCK];
+    if !cfg!(target_os = "linux") || bytes.len() <= BLOCK {
+        return writer.write_all(bytes);
+    }
+    let mut start = 0;
+    let mut pending = 0;
+    for (i, block) in bytes[..bytes.len() - 1].chunks_exact(BLOCK).enumerate() {
+        let end = i * BLOCK;
+        if block == ZERO {
+            if start < end {
+                writer.write_all(&bytes[start..end])?;
+            }
+            start = end + BLOCK;
+            pending += BLOCK as i64;
+        } else if pending != 0 {
+            writer.seek(SeekFrom::Current(pending))?;
+            pending = 0;
+        }
+    }
+    if pending != 0 {
+        writer.seek(SeekFrom::Current(pending))?;
+    }
+    writer.write_all(&bytes[start..])
+}
+
 fn write_atmosphere(
     input: &str,
     inventory: &AtmosInventory,
@@ -1574,7 +1676,7 @@ fn write_atmosphere(
     window: Window,
     manifest: &mut BufWriter<File>,
 ) -> Result<(), Box<dyn Error>> {
-    let file = Grib2File::open(input)?;
+    let file = read_hrrr_file(input, true)?;
     fs::create_dir(output)?;
     // The analyzed aerosol number pair (written when the file publishes it)
     // and the --extras records a caller requested, each only when selected.
@@ -1629,7 +1731,7 @@ fn write_atmosphere(
         for (selected, result) in fields.into_iter().zip(decoded) {
             let (bytes, mask, stats) = result?;
             let message = &file.messages[selected.index];
-            writer.write_all(&bytes)?;
+            write_hybrid_plane(&mut writer, &bytes)?;
             drop(bytes);
             if let (Some(mask_writer), Some(mask)) = (&mut mask_writer, mask) {
                 mask_writer.write_all(&mask)?;
@@ -1758,7 +1860,7 @@ fn write_soil(
     window: Window,
     manifest: &mut BufWriter<File>,
 ) -> Result<(), Box<dyn Error>> {
-    let file = Grib2File::open(input)?;
+    let file = read_hrrr_file(input, true)?;
     fs::create_dir(output)?;
     for variable in ["SOILT", "SOILW"] {
         let path = output.join(format!("{variable}.f32le"));
@@ -2760,6 +2862,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn streaming_envelope_length_is_bounded_before_allocation() {
+        for n in [0, 15, 19, 21, u64::MAX] {
+            let mut bytes = *b"GRIB0000000000007777";
+            bytes[8..16].copy_from_slice(&n.to_be_bytes());
+            assert!(read_envelopes(&bytes[..], 20, false).is_err());
+        }
+        for bytes in [&b""[..], &b"GRIB"[..], &b"GRIB0000000000007777"[..]] {
+            assert!(read_envelopes(bytes, 20, true).is_err());
+        }
+    }
+
+    #[test]
     fn dry_crop_keeps_positive_source_guard_field_wide() {
         let mut record = bitmap_record(None);
         record.raw_data = vec![0, 0, 5, 0, 0, 0, 0, 0, 0];
@@ -3010,6 +3124,131 @@ mod tests {
         record
     }
 
+    fn dense_record() -> Grib2Message {
+        let mut record = bitmap_record(None);
+        record.data_rep = grib_core::grib2::DataRepresentation {
+            template: 3,
+            section5_num_data_points: 9,
+            spatial_diff_order: 2,
+            spatial_diff_bytes: 1,
+            num_groups: 3,
+            bits_per_value: 2,
+            group_width_bits: 2,
+            group_length_bits: 3,
+            group_length_inc: 1,
+            last_group_length: 4,
+            reference_value: -2.0,
+            binary_scale: -1,
+            decimal_scale: 1,
+            ..Default::default()
+        };
+        // Group lengths 1,4,4 split the two initial codes. Widths 1,3,2
+        // cross byte and row boundaries. Raw sequence 4,3,3,3,2,3,6,10,13.
+        record.raw_data = vec![
+            4, 3, 0x82, 0x94, 0x78, 0x30, 0, 0xf4, 0x47, 0xc0,
+        ];
+        record
+    }
+
+    #[test]
+    fn dense_crop_matches_full_values_and_field_wide_screening() {
+        let record = dense_record();
+        let full = unpack_message(&record).unwrap();
+        let rect = StoredRect { rows: (0, 2), columns: (1, 3) };
+        let crop = try_unpack_dense_rect(&record, rect).unwrap();
+        assert_eq!(crop.minimum.to_bits(), full[4].to_bits());
+        assert_eq!(crop.maximum.to_bits(), full[8].to_bits());
+        for (value, i) in crop.values.iter().zip([1, 2, 4, 5]) {
+            assert_eq!(value.to_bits(), full[i].to_bits());
+        }
+        let window = Window { i_start: 1, i_end: 2, j_start: 0, j_end: 1 };
+        let (bytes, stats) = decode_crop(&record, 0, window, "TT", false, false).unwrap();
+        assert!(stats.maximum < 0.0 && stats.source_has_positive());
+        let mut baseline = record.clone();
+        baseline.bitmap = Some(vec![true; 9]);
+        assert!(try_unpack_dense_rect(&baseline, rect).is_none());
+        let (whole, reference) = decode_crop(&baseline, 0, window, "TT", false, false).unwrap();
+        assert_eq!(bytes, whole);
+        assert_eq!(stats.minimum.to_bits(), reference.minimum.to_bits());
+        assert_eq!(stats.maximum.to_bits(), reference.maximum.to_bits());
+        assert_eq!(stats.count, reference.count);
+    }
+
+    #[test]
+    fn dense_crop_refuses_truncation_outside_window() {
+        let mut record = dense_record();
+        let window = Window { i_start: 0, i_end: 0, j_start: 0, j_end: 0 };
+        record.raw_data.pop();
+        let error = decode_crop(&record, 0, window, "TT", false, false).unwrap_err();
+        assert!(error.contains("truncated packed payload"), "{error}");
+    }
+
+    #[test]
+    fn dense_crop_preserves_field_scale_when_clamping_a_dry_cell() {
+        let mut record = dense_record();
+        // The first value is half a quantum below zero. The large second
+        // initial value, outside the crop, provides the tolerance scale.
+        record.raw_data[0..3].copy_from_slice(&[0, 80, 0]);
+        record.data_rep.reference_value = -1.0;
+        record.data_rep.binary_scale = 1;
+        record.data_rep.decimal_scale = 6;
+        let window = Window { i_start: 0, i_end: 0, j_start: 0, j_end: 0 };
+        let (bytes, stats) = decode_crop(&record, 0, window, "QG", true, false).unwrap();
+        assert_eq!(bytes, 0.0f32.to_le_bytes());
+        assert_eq!(stats.clamped.clamps, 1);
+        assert!(stats.source_has_positive());
+    }
+
+    #[test]
+    fn dense_crop_checks_group_tables_and_time_ranges() {
+        let mut record = dense_record();
+        let rect = StoredRect { rows: (0, 1), columns: (0, 1) };
+        for n in 0..record.raw_data.len() {
+            let mut partial = record.clone();
+            partial.raw_data.truncate(n);
+            assert!(try_unpack_dense_rect(&partial, rect).is_none(), "length {n}");
+            assert!(unpack_message(&partial).is_err());
+        }
+        for n in [3, 5] {
+            record.data_rep.last_group_length = n;
+            assert!(try_unpack_dense_rect(&record, rect).is_none());
+            assert!(unpack_message(&record).is_err());
+        }
+        record.data_rep.last_group_length = 4;
+        record.product.number_of_time_ranges = Some(0);
+        assert!(try_unpack_dense_rect(&record, rect).is_none());
+        assert!(unpack_message(&record).is_err());
+    }
+
+    #[test]
+    fn dense_crop_matches_full_for_all_short_widths_and_constant_fields() {
+        let mut record = dense_record();
+        let rect = StoredRect { rows: (1, 3), columns: (0, 2) };
+        let dr = &mut record.data_rep;
+        dr.bits_per_value = 0;
+        dr.num_groups = 1;
+        dr.group_width_bits = 0;
+        dr.group_length_bits = 0;
+        dr.last_group_length = 9;
+        for width in 0..=24 {
+            record.data_rep.group_width_ref = width;
+            record.raw_data = vec![9, 9, 0];
+            record.raw_data.extend((0..(9 * width as usize + 7) / 8).map(|i| (i * 71 + 55) as u8));
+            let full = unpack_message(&record).unwrap();
+            let crop = try_unpack_dense_rect(&record, rect).unwrap();
+            assert_eq!(crop.values.len(), 4);
+            for (value, i) in crop.values.iter().zip([3, 4, 6, 7]) {
+                assert_eq!(value.to_bits(), full[i].to_bits(), "width {width}");
+            }
+        }
+        record.data_rep.template = 0;
+        record.raw_data.clear();
+        let crop = try_unpack_dense_rect(&record, rect).unwrap();
+        assert_eq!(crop.values, vec![-2.0; 4]);
+        record.raw_data.push(0);
+        assert!(try_unpack_dense_rect(&record, rect).is_none());
+    }
+
     fn bitmap_crop(record: &Grib2Message, variable: &str, window: Window)
         -> Result<(Vec<u8>, Stats), String> {
         // The clock alone is not a unique name: the bitmap tests run on parallel threads of one
@@ -3090,6 +3329,27 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("{prefix}-{}-{unique}", std::process::id()))
+    }
+
+    #[test]
+    fn sparse_hybrid_levels_preserve_bits_and_trailing_empty_sky() {
+        let path = publication_root("gpuwm-hrrr-hybrid-plane");
+        let mut writer = BufWriter::new(File::create(&path).unwrap());
+        let mut expected = Vec::new();
+        for n in [4, 65536, 1_363_876, 1_363_876] {
+            let mut plane = vec![0; n];
+            if expected.len() == 65540 {
+                plane[0] = 1;
+                plane[400_000..400_004].copy_from_slice(&(-0.0f32).to_le_bytes());
+                plane[999_999] = 7;
+            }
+            write_hybrid_plane(&mut writer, &plane).unwrap();
+            expected.extend(plane);
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

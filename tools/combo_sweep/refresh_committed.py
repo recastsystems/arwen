@@ -192,10 +192,10 @@ def main():
     result['refresh_inputs'] = dict(current_sha256=hashlib.sha256(raw).hexdigest(),
                                   historical_sha256=hashlib.sha256(historic).hexdigest(),
                                   external_templates_read=False)
-    args.out.write_text(json.dumps(result, indent=1) + '\n')
+    args.out.write_text(json.dumps(result, indent=1) + '\n', newline='\n')
     receipt = dict(counts=result['counts'], coverage=result['coverage'], regeneration=result['regeneration'],
                    inputs=result['refresh_inputs'], output_sha256=hashlib.sha256(args.out.read_bytes()).hexdigest())
-    args.receipt.write_text(json.dumps(receipt, indent=2) + '\n')
+    args.receipt.write_text(json.dumps(receipt, indent=2) + '\n', newline='\n')
     print(json.dumps(result['counts']), flush=True)
 
 

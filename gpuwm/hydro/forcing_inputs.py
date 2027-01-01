@@ -41,7 +41,7 @@ def prepare_external(request_path, *, library=None):
     fn=lib.arwen_forcing_prepare
     fn.argtypes=[ctypes.c_char_p];fn.restype=ctypes.c_int
     request_path=Path(request_path).resolve()
-    request=json.loads(request_path.read_text())
+    request=json.loads(request_path.read_text(encoding="utf-8"))
     if "source" in request:
         from .forcing import source_profile
         if "source_profile" in request or "profile_row" in request:
@@ -54,7 +54,7 @@ def prepare_external(request_path, *, library=None):
         output=Path(request["output"]).resolve()
         output.mkdir(parents=True,exist_ok=True)
         request_path=output/"request.json"
-        request_path.write_text(json.dumps(request,indent=2)+"\n")
+        request_path.write_text(json.dumps(request,indent=2)+"\n", encoding="utf-8")
     if fn(bytes(request_path)):
         raise RuntimeError("Rust forcing preparation failed; see its input-specific diagnostic")
     return Path(request["output"])/"manifest.json"
@@ -67,7 +67,7 @@ def load_series(manifest_path, *, library=None, device_id=0, native_precision=Fa
     import numpy as np
     from .forcing import PreparedForcingSeries
     manifest_path=Path(manifest_path)
-    metadata=json.loads(manifest_path.read_text())
+    metadata=json.loads(manifest_path.read_text(encoding="utf-8"))
     if metadata.get("schema")!="arwen.nextgen-forcing.v1":
         raise ValueError("unsupported Rust forcing packet schema")
     shape=tuple(metadata["shape"])
@@ -109,7 +109,7 @@ def prepare_series(*, settings, options, state, physics, device_id, mode, compon
         from gpuwm.source_adapters import get_source_adapter
         table,row=source_profile(options["source"])
         source_id=get_source_adapter(options["source"]).source_id
-        packet=json.loads(Path(options["manifest"]).read_text())
+        packet=json.loads(Path(options["manifest"]).read_text(encoding="utf-8"))
         if packet.get("source_id")!=source_id or packet["profile_row"]!=row or packet["source_profile_sha256"]!=hashlib.sha256(table.read_bytes()).hexdigest():
             raise ValueError("forcing packet profile differs from the selected init-source table")
     component=load_series(options["manifest"], library=options.get("library"),

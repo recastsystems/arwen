@@ -1571,20 +1571,16 @@ def _canonical_field_names() -> tuple[str, ...]:
 
 
 def _packaged_vtable_hint() -> str:
-    """Where the shipped GFS Vtable actually is on THIS install.
-
-    The example lived in `configs/`, which is not a package, so the
-    wheel did not carry it and the documented flow named a path only a
-    checkout has.  It ships now; printing the resolved path means a pip
-    user does not have to know where a wheel puts package data.
-    """
+    """Give the verified example's location without exposing the installation path."""
 
     from gpuwm.source_authorities import packaged_gfs_vtable
 
     try:
-        return str(packaged_gfs_vtable())
-    except (OSError, RuntimeError) as error:
-        return f"(this install cannot resolve it: {error})"
+        relative = packaged_gfs_vtable().relative_to(Path(__file__).resolve().parent)
+    except (OSError, RuntimeError, ValueError):
+        # The resolver's exception can itself name the installation directory.
+        return "(the packaged example is unavailable or failed verification)"
+    return f"<gpuwm package>/{relative.as_posix()}"
 
 
 def _skeleton_owner(description: str, names) -> str | None:

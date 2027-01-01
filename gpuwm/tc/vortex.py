@@ -34,7 +34,7 @@ def frame_module():
     """``(module, source)`` as :func:`_module` compiles them (raw vortex_init.cu,
     ``--std=c++17``, no kernels/__init__ preamble), for the frame census
     (preflight.PRODUCTION_LOADED_KERNEL_UNITS)."""
-    return _module(), (Path(__file__).parents[1] / "core/kernels/vortex_init.cu").read_text()
+    return _module(), (Path(__file__).parents[1] / "core/kernels/vortex_init.cu").read_text(encoding="utf-8")
 
 
 @lru_cache(maxsize=1)
@@ -42,7 +42,7 @@ def _module():
     import cupy as cp
     from gpuwm.certify.kernel_manifest import record_module
     path = Path(__file__).parents[1] / "core/kernels/vortex_init.cu"
-    source = path.read_text()
+    source = path.read_text(encoding="utf-8")
     options = ("--std=c++17",)
     module = cp.RawModule(code=source, options=options)
     record_module("tc_vortex_init", source=source, options=options, module=module)

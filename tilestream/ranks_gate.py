@@ -40,6 +40,11 @@ def fixture(cfg, *, wind=0.0, prepare=None, start_time=None):
     import cupy as cp
     from gpuwm.ingest.lateral_bc import build_state_lateral_boundaries, attach_lateral_boundaries
     geo = harness.make_geography(cfg, terrain=True, periodic_faces=False)
+    if getattr(prepare, "balance_sea_layers", False):
+        # Sea-salt emissions require water at sea level. Taper the hill
+        # towards the synthetic shore before building either atmosphere.
+        shore = cfg.ny // 2
+        geo.terrain[...] *= np.clip((shore - np.arange(cfg.ny)) / 8., 0., 1.)[:, None]
     state, _ = harness.make_physics_state(cfg, 4242, geography=geo, start_time=start_time)
     other, _ = harness.make_physics_state(cfg, 4243, geography=geo, start_time=start_time)
     if prepare is not None and hasattr(prepare, "boundary"):
@@ -260,7 +265,9 @@ def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
         bad = sum(int(np.count_nonzero(~np.isfinite(v))) for v in ref.values()
                   if v.dtype.kind == "f")
         if bad:
-            raise AssertionError(f"resident reference contains {bad} nonfinite values")
+            locations = {name: np.argwhere(~np.isfinite(v))[:3].tolist() for name, v in ref.items()
+                         if v.dtype.kind == "f" and not np.isfinite(v).all()}
+            raise AssertionError(f"resident reference contains {bad} nonfinite values in {locations}")
         if control is None and change_live and nsteps >= 12 and scalars["call_counts"]["radiation"] < 2:
             raise AssertionError("radiation did not fire twice on the resident reference")
         health_equal = None

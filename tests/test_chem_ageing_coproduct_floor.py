@@ -47,7 +47,7 @@ def test_the_kernel_alone_takes_oc2_below_zero_and_the_step_does_not():
     # WRF's own arithmetic: the case the run stopped on.
     assert float(bare[oc2][:-1].min()) < 0.0
 
-    state = SimpleNamespace(chem=SimpleNamespace())
+    state = SimpleNamespace(chem=SimpleNamespace(), elapsed_seconds=0.0)
     for r in ordered:
         setattr(state, r.state_attr, cp.asarray(cells[r.name]))
     ctx = SimpleNamespace(cfg=SimpleNamespace(chemdt=0.0, dt=60.0), state=state,

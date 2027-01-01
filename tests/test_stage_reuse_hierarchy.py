@@ -366,3 +366,21 @@ def test_a_chained_tree_head_is_bound_but_not_counted_as_domains(
     (root / HIERARCHY_HEAD_DIRNAME / "domains" / "d02" / "native-static.npz"
      ).write_bytes(b"changed")
     assert _decide(root)["decision"] == stage_reuse.REBUILD
+
+
+def test_published_files_rereads_non_cache_bytes_in_path_order(tmp_path):
+    cache = tmp_path / "prepared-cache"
+    cache.mkdir()
+    (cache / "field").write_bytes(b"ignored")
+    assert stage_reuse._published_files(tmp_path, [cache]) == {}
+    field = tmp_path / "segments"
+    field.mkdir()
+    (tmp_path / "z.bin").write_bytes(b"")
+    for content in (b"first", b"other"):
+        (field / "a.bin").write_bytes(content)
+        rows = stage_reuse._published_files(tmp_path, [cache])
+        assert list(rows) == ["segments/a.bin", "z.bin"]
+        assert rows == {
+            "segments/a.bin": {"bytes": 5, "sha256": hashlib.sha256(content).hexdigest()},
+            "z.bin": {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+        }

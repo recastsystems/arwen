@@ -348,7 +348,7 @@ def test_the_results_page_reads_its_list_from_disk(tmp_path):
 
 
 def test_a_run_in_an_ordinary_windows_folder_gets_its_page(tmp_path):
-    """THE BREAKAGE: 3.1.2, `gpuwm go` in C:\\Users\\Administrator\\Documents\\iowa: 109 maps drawn, the
+    """THE BREAKAGE: 3.1.2, `gpuwm go` in a folder of a user's Documents: 109 maps drawn, the
     page's folder empty. The longest path inside the run folder was 242 characters, and Windows opens none past 259."""
     chain = tmp_path / "forecast-go" / "run-20261230-184948Z_i202405211800Z" / "chain"
     source, root, name = tmp_path / "png", chain / "www", "500mb_absolute_vorticity_height_winds"

@@ -185,7 +185,7 @@ def float_to_real_except(src: str, keep: tuple[str, ...]) -> str:
 
 def run_cuda_ad_gen(src_path: Path, kernel: str, spec: dict, stem: str) -> tuple[Path, Path, Path]:
     spec_path = WORK_DIR / f"{stem}_spec.json"
-    spec_path.write_text(json.dumps({"kernels": spec}, indent=2))
+    spec_path.write_text(json.dumps({"kernels": spec}, indent=2), encoding="utf-8", newline="\n")
     files = SOURCES[stem]
     cmd = [
         str(RUST_AD_GEN),
@@ -211,14 +211,14 @@ def run_cuda_ad_gen(src_path: Path, kernel: str, spec: dict, stem: str) -> tuple
 
 
 def ensure_real_alias(p: Path) -> None:
-    txt = p.read_text()
+    txt = p.read_text(encoding="utf-8")
     txt = re.sub(
         r"(using ad_t = ad::(?:Dual|RevVar)<ad_scalar_t>;)",
         r"\1\nusing real = ad_t;",
         txt,
         count=1,
     )
-    p.write_text(txt)
+    p.write_text(txt, encoding="utf-8", newline="\n")
 
 def patch_colcell_kernel(
     cu_path: Path,
@@ -235,7 +235,7 @@ def patch_colcell_kernel(
     RAII ColCellRev2D/4L (AD) or ColCellDual2D/4L (TL) so EVERY early return,
     conditional write, read-after-write, and multi-write is exact.
     """
-    src = cu_path.read_text()
+    src = cu_path.read_text(encoding="utf-8")
     src = src.replace('#include "ad_dual_rev.cuh"', '#include "ad_gpuwm_compat.cuh"')
 
     k_marker = f"void {kernel_name}_{mode}("
@@ -330,14 +330,14 @@ def patch_colcell_kernel(
 
         new_lines.append(line)
 
-    cu_path.write_text(header_part + "".join(new_lines))
+    cu_path.write_text(header_part + "".join(new_lines), encoding="utf-8", newline="\n")
     ensure_real_alias(cu_path)
 
 
 def build_sfclay():
     print("\n=== Building sfclay_column ===")
-    classic = (KDIR / "sfclay_classic.cuh").read_text()
-    sf = (KDIR / "sfclay.cu").read_text()
+    classic = (KDIR / "sfclay_classic.cuh").read_text(encoding="utf-8")
+    sf = (KDIR / "sfclay.cu").read_text(encoding="utf-8")
 
     # Classic header: strip #if (its GPUWM_AD_MODE arms are the reach generator's
     # ad_t overloads, not needed once its float routines are `real`), then
@@ -359,7 +359,7 @@ def build_sfclay():
     # sf_log_zratio is differentiated as written: its rescue widens through the hooks.
 
     prep_path = WORK_DIR / "sfclay_prep.cu"
-    prep_path.write_text(classic + "\n\n" + sf)
+    prep_path.write_text(classic + "\n\n" + sf, encoding="utf-8", newline="\n")
 
     inout_2d = ["znt", "ust", "ustm", "mol", "hfx", "qfx", "qsfc", "zol_o", "chs_o", "chs2_o", "cqs2_o"]
     out_2d = [
@@ -381,7 +381,7 @@ def build_sfclay():
 
     # Patch sfclay_classic_point signature so all 34 output/inout pointer params accept ColScalarPtr<ad_t>
     for p, mode in [(tl_path, "tl"), (ad_path, "ad")]:
-        txt = p.read_text()
+        txt = p.read_text(encoding="utf-8")
         txt = re.sub(
             r"__device__\s+void\s+sfclay_classic_point\s*\((.*?)\)",
             lambda m: "__device__ void sfclay_classic_point(" + re.sub(
@@ -394,7 +394,7 @@ def build_sfclay():
         # Also make sf_log / sf_exp / sf_pow __forceinline__ instead of __noinline__
         txt = txt.replace("__device__ __noinline__ ad_t sf_", "__device__ __forceinline__ ad_t sf_")
         # Fix sfc_table & references: already ad_t&
-        p.write_text(txt)
+        p.write_text(txt, encoding="utf-8", newline="\n")
         patch_colcell_kernel(
             p, mode, "sfclay_column",
             col_expr="blockIdx.x * blockDim.x + threadIdx.x",
@@ -409,8 +409,8 @@ def build_sfclay():
 
 def build_ysu():
     print("\n=== Building ysu_column ===")
-    topo = (KDIR / "ysu_480_topo.cuh").read_text()
-    ysu = (KDIR / "ysu_480.cu").read_text()
+    topo = (KDIR / "ysu_480_topo.cuh").read_text(encoding="utf-8")
+    ysu = (KDIR / "ysu_480.cu").read_text(encoding="utf-8")
 
     # ysu_f2d and the YsuTopo views are the hooks' AD arms.
     topo = strip_inactive_pp(topo, AD_HOOK_DEFINES)
@@ -434,7 +434,7 @@ def build_ysu():
         ysu = ysu[:cut]
 
     prep_path = WORK_DIR / "ysu_480_prep.cu"
-    prep_path.write_text(topo + "\n\n" + ysu)
+    prep_path.write_text(topo + "\n\n" + ysu, encoding="utf-8", newline="\n")
 
     in_args = [
         "u", "v", "theta", "qv", "qc", "qi", "p", "p_interface", "exner", "dz",
@@ -460,7 +460,7 @@ def build_ysu():
 
     out_set = set(out_args)
     for p, mode in [(tl_path, "tl"), (ad_path, "ad")]:
-        txt = p.read_text()
+        txt = p.read_text(encoding="utf-8")
         txt = txt.replace('#include "ad_dual_rev.cuh"', '#include "ad_gpuwm_compat.cuh"')
         # In ysu_column_slots and ysu_column_body, change `ad_t *__restrict__ <out>` to `ad_out_ptr <out>`
         for name in out_args:
@@ -469,13 +469,13 @@ def build_ysu():
         txt = txt.replace("    real *ws,", f"    ad_ysu_480_{mode}_detail::ad_t *ws,")
         # Also make ysu_thx accept template pointers if cuda-ad-gen didn't (check!)
         # And in ysu_column_slots, make sure `exch_h[col] = exch_m[col] = 0.0f;` works (RevOutRef::operator= returns RevVar<T>!)
-        p.write_text(txt)
+        p.write_text(txt, encoding="utf-8", newline="\n")
         ensure_real_alias(p)
     return tl_path, ad_path, meta_path
 
 
 def _prep_noah_source() -> str:
-    noah = (KDIR / "noah.cu").read_text()
+    noah = (KDIR / "noah.cu").read_text(encoding="utf-8")
     # noah_f2d and the energy-balance residual (AD_WIDE reslin) are the hooks'.
     noah = strip_inactive_pp(noah, AD_HOOK_DEFINES)
     # noah_log10f stays as written: the generator keeps it passive (a bit-exact
@@ -511,7 +511,7 @@ def build_noah_column():
         "",
     )
     prep_path = WORK_DIR / "noah_column_prep.cu"
-    prep_path.write_text(noah)
+    prep_path.write_text(noah, encoding="utf-8", newline="\n")
 
     in_args = [
         "psfc_a", "sfcprs_a", "sfctmp_a", "qv1_a", "qgh_a", "dz8w1_a", "glw_a",
@@ -546,7 +546,7 @@ def build_noah_column():
     tl_path, ad_path, meta_path = run_cuda_ad_gen(prep_path, "noah_column", spec, "noah_column")
 
     for p, mode in [(tl_path, "tl"), (ad_path, "ad")]:
-        txt = p.read_text()
+        txt = p.read_text(encoding="utf-8")
         # Patch noah_glacial_column and noah_column_body pointer params for ColScalarPtr / ColSoilPtr
         for fn_name in ("noah_glacial_column", "noah_column_body"):
             m = re.search(rf"void\s+{fn_name}\s*\((.*?)\)\s*\{{", txt, flags=re.DOTALL)
@@ -568,7 +568,7 @@ def build_noah_column():
         txt = txt.replace("__launch_bounds__(64, 8)", "")
         txt = txt.replace("const ad_t* sv = soiltbl", "auto sv = soiltbl")
         txt = txt.replace("const ad_t* vv = vegtbl", "auto vv = vegtbl")
-        p.write_text(txt)
+        p.write_text(txt, encoding="utf-8", newline="\n")
         patch_colcell_kernel(
             p, mode, "noah_column",
             col_expr="blockIdx.x * blockDim.x + threadIdx.x",

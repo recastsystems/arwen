@@ -424,31 +424,28 @@ def test_larger_than_vram() -> None:
          result["gb_per_s"] >= 35.0, f"{result['gb_per_s']:.1f} GB/s")
     store.free()
 
-    # The driver's pinned ceiling (46 GiB measured on a 94 GiB box) is BELOW
-    # MemAvailable (91 GiB), so a request the /proc/meminfo gate alone would
-    # wave through must still be refused by the fraction cap.  The request is
-    # sized just past THIS machine's cap (never below 6000 x 6000, ~53 GiB):
-    # on a 2 TB box a fixed 53 GiB store sits far inside both gates and was
-    # rightly allocated.
+    # Windows and WSL2 apply a fraction cap by default. Plain Linux uses
+    # available memory unless a limit is requested, so ask for this cap
+    # explicitly. Size the request above it even on a large host.
     mem = HS.host_memory()
-    cap = int(HS.DEFAULT_MAX_TOTAL_FRACTION * mem["total"])
+    fraction = HS.DEFAULT_MAX_TOTAL_FRACTION
+    cap = int(fraction * mem["total"])
     side = max(6000, HS.max_square_domain(cap, manifest, 49)["nx"] + 1)
-    over = H.make_config(side, side, 49)          # past the wall
+    over = H.make_config(side, side, 49)
     plan = HS.HostDomainStore(over, allocate=False)
-    fits_meminfo = plan.nbytes < mem["available"] - HS.DEFAULT_RESERVE_BYTES
+    fits_meminfo = plan.nbytes <= mem["available"] - HS.host_reserve_bytes(mem["total"])
     print(f"    a 49x{side}x{side} store needs {plan.nbytes / HS.GIB:.1f} GiB; "
+          f"requested cap {fraction:.0%} ({cap / HS.GIB:.1f} GiB); "
           f"MemAvailable-based gate alone would "
           f"{'ALLOW' if fits_meminfo else 'reject'} it")
     try:
-        HS.HostDomainStore(over)
-        gate("request past the driver's pinned ceiling is refused", False,
-             "NO EXCEPTION -- it walked into cudaErrorMemoryAllocation")
+        HS.HostDomainStore(over, max_total_fraction=fraction)
     except HS.HostMemoryExhausted as exc:
-        gate("request past the driver's pinned ceiling is refused", True,
-             f"caught by the fraction cap: {str(exc)[:110]}")
-    except HS.PinnedAllocationFailed as exc:
-        gate("request past the driver's pinned ceiling is refused", True,
-             f"caught at the wall, cleanly: {str(exc)[:110]}")
+        gate("the host guard refuses a request above the explicit cap", True,
+             str(exc).split("  ", 1)[0])
+    else:
+        gate("the host guard refuses a request above the explicit cap", False,
+             "the store allocated despite the requested limit")
     cp.get_default_pinned_memory_pool().free_all_blocks()
     if not exceeds_vram and __name__ != "__main__":
         pytest.skip("host allocation backed off below the size needed to exceed VRAM")
@@ -507,13 +504,9 @@ def test_exact_allocator() -> None:
     store.free()
     gc.collect()
 
-    # (c) the wall itself, predicted from MemTotal.
+    # (c) Keep room below the half-memory wall on systems where it applies.
     mem = HS.host_memory()
-    print(f"    MemTotal {mem['total'] / HS.GIB:.4f} GiB -> page-locked wall "
-          f"{HS.pinned_ceiling_bytes() / HS.GIB:.4f} GiB "
-          f"({HS.PINNED_CEILING_FRACTION:.0%}); MEASURED 46.9375 GiB "
-          f"(0.4998 x MemTotal) to 64 MiB resolution")
-    gate("the store's own cap sits below the measured page-locked wall",
+    gate("the Windows and WSL2 fraction cap sits below half of memory",
          HS.DEFAULT_MAX_TOTAL_FRACTION < HS.PINNED_CEILING_FRACTION,
          f"cap {HS.DEFAULT_MAX_TOTAL_FRACTION:.2f} "
          f"({HS.DEFAULT_MAX_TOTAL_FRACTION * mem['total'] / HS.GIB:.2f} GiB) "

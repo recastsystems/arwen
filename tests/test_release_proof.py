@@ -146,7 +146,8 @@ head = json.dumps(dict(config=dict({settings!r}, **(dict(mp_physics=10) if how =
 for step in range(first, 3 if "--keep-checkpoints" in sys.argv else 1):
     with netCDF4.Dataset(out + "/wrfout_d02_2024-05-21_18_0" + str(step) + "_00", "w") as f:
         f.createDimension("y", 3); f.createDimension("x", 4); f.createVariable("T", "f4", ("y", "x"))[:] = values
-    np.savez(out + "/gpuwmrst_d02_" + str(step) + ".npz", __gpuwm_restart_header__=np.frombuffer(head.encode(), "u1"), t=values)
+    np.savez(out + "/writing.npz", __gpuwm_restart_header__=np.frombuffer(head.encode(), "u1"), t=values)
+    os.replace(out + "/writing.npz", out + "/gpuwmrst_d02_" + str(step) + ".npz")       # whole once it has its name
     if out.endswith("-stopped") and not again and how != "too short": time.sleep(60)
 if how == "fails" and off: print("no card"); sys.exit(3)
 named = {words!r}.replace("mixing, ", "") if how == "part missing" else {words!r}

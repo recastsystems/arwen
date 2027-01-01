@@ -41,7 +41,7 @@ def nesting_source():
     """The stock nest loader's exact translation unit and compile policy."""
     from gpuwm.core.kernels import _preamble
     from gpuwm.core import nest_interp
-    return _preamble() + (Path(nest_interp.__file__).parent / "kernels/nest.cu").read_text()
+    return _preamble() + (Path(nest_interp.__file__).parent / "kernels/nest.cu").read_text(encoding="utf-8")
 
 
 def _member_array(value, members, shape, label):

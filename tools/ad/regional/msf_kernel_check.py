@@ -464,7 +464,7 @@ for name in TARGETS:
         print(f"  {tag}: T3 {res[tag]['T3']}; T4 {res[tag]['T4']}; {res[tag].get('vs_double', '')}", flush=True)
     del CAP.caps[name]
     cp.get_default_memory_pool().free_all_blocks()
-    pathlib.Path(A.out).write_text(json.dumps(receipt, indent=1, default=str))
+    pathlib.Path(A.out).write_text(json.dumps(receipt, indent=1, default=str), encoding="utf-8", newline="\n")
 receipt["seconds"] = time.time() - T_START
-pathlib.Path(A.out).write_text(json.dumps(receipt, indent=1, default=str))
+pathlib.Path(A.out).write_text(json.dumps(receipt, indent=1, default=str), encoding="utf-8", newline="\n")
 print("done", time.time() - T_START, flush=True)

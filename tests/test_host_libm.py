@@ -111,6 +111,13 @@ def test_outside_the_domain_the_answers_are_numpys():
             np.power(np.array([0.0, -2.0, 1e300]), np.array([-1.0, 0.5, 2.5])))
 
 
+def _same(got, expected):
+    """Bit for bit, and a NaN where one is expected: which NaN it is belongs to the reference (Python 3.15 returns its own)."""
+    nan = np.isnan(expected)
+    assert np.isnan(got[nan]).all()
+    return got[~nan].tobytes() == expected[~nan].tobytes()
+
+
 @pytest.mark.parametrize("workers", [1, 8, 32])
 def test_native_host_math_preserves_scalar_bits_and_special_values(workers):
     from gpuwm.core import portable_math as pm
@@ -135,7 +142,7 @@ def test_native_host_math_preserves_scalar_bits_and_special_values(workers):
     with pm.worker_limit(workers):
         for function, reference in references:
             expected = np.array([reference(float(value)) for value in values])
-            assert function(values).tobytes() == expected.tobytes(), function.__name__
+            assert _same(function(values), expected), function.__name__
         bases = rng.integers(0, np.iinfo(np.uint64).max, 65_539, dtype=np.uint64).view(np.float64)
         exponents = rng.uniform(-4, 4, bases.size)
         bases[:len(specials)] = specials
@@ -143,12 +150,12 @@ def test_native_host_math_preserves_scalar_bits_and_special_values(workers):
             exponents[:len(specials)] = power
             expected = np.array([host_libm._pow(float(x), float(y))
                                  for x, y in zip(bases, exponents)])
-            assert host_libm.power(bases, exponents).tobytes() == expected.tobytes()
+            assert _same(host_libm.power(bases, exponents), expected)
         for y, x in ((values, 0.0), (values, values[::-1])):
             a, b = np.broadcast_arrays(y, x)
             expected = np.array([math.atan2(float(u), float(v))
                                  for u, v in zip(a.flat, b.flat)])
-            assert host_libm.arctan2(y, x).tobytes() == expected.tobytes()
+            assert _same(host_libm.arctan2(y, x), expected)
 
 
 def test_native_host_math_broadcast_blocks_and_older_bridge_fallback(monkeypatch):

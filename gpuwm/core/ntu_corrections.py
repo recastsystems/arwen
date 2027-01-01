@@ -169,3 +169,126 @@ def corrected(source: str, without: frozenset[str] | None = None, version: str =
 
 
 __all__ = ["CORRECTIONS", "ECHO_CORRECTIONS", "WITHOUT_ENV", "corrected", "corrections", "left_out"]
+
+
+#: THE BREAKAGE: four searches of the scheme leave their loop from inside it.  Columns of one group that part at such an
+#: exit can go on apart, and the address of the kernel's work arrays, kept once for the group, is then moved twice
+#: (tools/kernel_lane_exits.py named ntu_level_pre_kernel on compute capability 7.5 to 8.9).  Here each search ends by the
+#: loop's own condition.  Every value stays, so strict numerics takes this form too.
+LOOP_ENDS = (
+    # FIND_RC0
+    ('    { const int ntu_hi_i = ITERMAX;\n'
+     '    for (I = 1; I <= ntu_hi_i; ++I) {\n'
+     '        Y = Y0;\n'
+     '        DY = ntu_dyequ(DRC, DWMAS, DMODE, DSTDV);\n'
+     '        if ((DY <= 1.E-50)) {\n'
+     "            /* PRINT *,'IN FIND_RC0.F DY IS',DY */\n"
+     '            /* PRINT *,I,DX,Y,DY,DEXP(DRC),DRC,XAFRC,X1MAFRC,DMODE,DSTDV, C */\n'
+     '            NTU_FATAL(NTU_ERR_STOP);\n'
+     '        }\n'
+     '        DX = (-(Y / DY));\n'
+     '        if ((fabs(DX) > 3.E+0)) {\n'
+     '            DX = (DX / fabs((DX / (double)(0.4f))));\n'
+     '        }\n'
+     '        if ((fabs(DX) < (double)(XTOR))) {\n'
+     '            RC = (float)(NTU_EXP((DRC + DX)));\n'
+     '            RC = ntu_fmin(RC_MAX, ntu_fmax(RC, RC_MIN));\n'
+     '            return;\n'
+     '        }\n'
+     '        Y0 = ntu_yequ((DRC + DX), XAFRC, DWMAS, DMODE, DSTDV);\n'
+     '        if (((Y * Y0) < (double)(0.0f))) {\n'
+     '            DX = (DX * 5.E-1);\n'
+     '            Y0 = ntu_yequ((DRC + DX), XAFRC, DWMAS, DMODE, DSTDV);\n'
+     '        }\n'
+     '        DRC = (DRC + DX);\n'
+     '    } }\n'
+     '    RC = (float)(NTU_EXP(DRC));\n'
+     '}\n',
+     "    // The search ends by the loop's own condition, never from inside it: columns that part at an exit there share the\n"
+     '    // address of the work arrays behind it (tools/kernel_lane_exits.py names such a kernel).\n'
+     '    bool flat = false, found = false;\n'
+     '    { const int ntu_hi_i = ITERMAX;\n'
+     '    for (I = 1; I <= ntu_hi_i && !(flat | found); ++I) {\n'
+     '        Y = Y0;\n'
+     '        DY = ntu_dyequ(DRC, DWMAS, DMODE, DSTDV);\n'
+     '        flat = DY <= 1.E-50;\n'
+     '        DX = (-(Y / DY));\n'
+     '        if ((fabs(DX) > 3.E+0)) {\n'
+     '            DX = (DX / fabs((DX / (double)(0.4f))));\n'
+     '        }\n'
+     '        found = !flat & (fabs(DX) < (double)(XTOR));\n'
+     '        if (!(flat | found)) {\n'
+     '            Y0 = ntu_yequ((DRC + DX), XAFRC, DWMAS, DMODE, DSTDV);\n'
+     '            if (((Y * Y0) < (double)(0.0f))) {\n'
+     '                DX = (DX * 5.E-1);\n'
+     '                Y0 = ntu_yequ((DRC + DX), XAFRC, DWMAS, DMODE, DSTDV);\n'
+     '            }\n'
+     '            DRC = (DRC + DX);\n'
+     '        }\n'
+     '    } }\n'
+     '    if (flat) {\n'
+     "        /* PRINT *,'IN FIND_RC0.F DY IS',DY */\n"
+     '        /* PRINT *,I,DX,Y,DY,DEXP(DRC),DRC,XAFRC,X1MAFRC,DMODE,DSTDV, C */\n'
+     '        NTU_FATAL(NTU_ERR_STOP);\n'
+     '    }\n'
+     '    RC = (float)(NTU_EXP((found ? (DRC + DX) : DRC)));\n'
+     '    if (found) {\n'
+     '        RC = ntu_fmin(RC_MAX, ntu_fmax(RC, RC_MIN));\n'
+     '    }\n'
+     '}\n'),
+    # GUESS_RC
+    ('    for (I = IEND; I >= ntu_hi_i; --I) {\n'
+     '        if ((XAFRC >= TBLXA[(I) - (1)])) {\n'
+     '            goto L_111;\n'
+     '        }\n'
+     '    } }\n'
+     '    L_111:;\n',
+     '    for (I = IEND; I >= ntu_hi_i && !(XAFRC >= TBLXA[(I) - (1)]); --I) {\n'
+     '    } }\n'),
+    # CFG
+    ('    { const int ntu_hi_i = ITMAX;\n'
+     '    for (I = 1; I <= ntu_hi_i; ++I) {\n'
+     '        AN =',
+     '    { const int ntu_hi_i = ITMAX;\n'
+     '    bool settled = false;\n'
+     '    for (I = 1; I <= ntu_hi_i && !settled; ++I) {\n'
+     '        AN ='),
+    # CFG
+    ('        if ((fabsf((DE1 - 1.0f)) < EPS)) {\n'
+     '            goto L_888;\n'
+     '        }\n'
+     '    } }\n'
+     "    NTU_FATAL(NTU_ERR_FATAL); /* 'Warning : ITMAX too small in gcf' */\n"
+     '    L_888:;\n',
+     '        settled = fabsf((DE1 - 1.0f)) < EPS;\n'
+     '    }\n'
+     '    if (!settled) {\n'
+     "        NTU_FATAL(NTU_ERR_FATAL); /* 'Warning : ITMAX too small in gcf' */\n"
+     '    } }\n'),
+    # GSER
+    ('    { const int ntu_hi_n = ITMAX;\n'
+     '    for (N = 1; N <= ntu_hi_n; ++N) {\n',
+     '    { const int ntu_hi_n = ITMAX;\n'
+     '    bool settled = false;\n'
+     '    for (N = 1; N <= ntu_hi_n && !settled; ++N) {\n'),
+    # GSER
+    ('        if ((fabsf(DE1) < (fabsf(SUMM) * EPS))) {\n'
+     '            goto L_777;\n'
+     '        }\n'
+     '    } }\n'
+     "    NTU_FATAL(NTU_ERR_FATAL); /* 'Warning : ITMAX too small in GSER' */\n"
+     '    L_777:;\n',
+     '        settled = fabsf(DE1) < (fabsf(SUMM) * EPS);\n'
+     '    }\n'
+     '    if (!settled) {\n'
+     "        NTU_FATAL(NTU_ERR_FATAL); /* 'Warning : ITMAX too small in GSER' */\n"
+     '    } }\n'),
+)
+
+
+def loops_end_by_their_condition(source: str) -> str:
+    for old, new in LOOP_ENDS:
+        if source.count(old) != 1:
+            raise ValueError(f"NTU's searches: {old[:60]!r} is in the source {source.count(old)} times, not once")
+        source = source.replace(old, new)
+    return source

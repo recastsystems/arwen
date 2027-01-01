@@ -2837,6 +2837,7 @@ def test_unnamed_forecast_main_reaches_execution_and_states_the_status(
     def fake_run(inputs, *, output_directory, observer=None,
                  first_products=None, stream_init="auto",
                  progress_options=None, preflight_seconds=None,
+                 preflight_ended_unix_ms=None,
                  kernel_cache_census=None, restart=None, health_debug=False,
                  columns=None):
         observed["inputs"] = inputs
@@ -2846,6 +2847,7 @@ def test_unnamed_forecast_main_reaches_execution_and_states_the_status(
         observed["stream_init"] = stream_init
         observed["progress_options"] = progress_options
         observed["preflight_seconds"] = preflight_seconds
+        observed["preflight_end"] = preflight_ended_unix_ms
         observed["kernel_cache_census"] = kernel_cache_census
         assert restart is None and not health_debug
         return {
@@ -2886,6 +2888,7 @@ def test_unnamed_forecast_main_reaches_execution_and_states_the_status(
     # step log and in report.json, and it did not measure it itself.
     assert isinstance(observed["preflight_seconds"], float)
     assert observed["preflight_seconds"] >= 0.0
+    assert isinstance(observed["preflight_end"], int) and observed["preflight_end"] > 0
     # The kernel cache as this run INHERITED it, read before the door
     # did anything: taken later it describes a cache this run has been
     # filling, which is how a card swap stayed silent.

@@ -281,6 +281,14 @@ def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
              "command-line limit",
     )
     mapped.add_argument(
+        "--record-profile",
+        dest="record_profile",
+        metavar="PROFILE",
+        help="read the window with the profile its files were fetched for "
+             "(gpuwm fetch --record-profile): the source's own, or that of "
+             "its start; a fetch for a nested run writes it into its handoff",
+    )
+    mapped.add_argument(
         "--supplement",
         action="append",
         metavar="ROLE=PATH",
@@ -883,6 +891,7 @@ def _required_hrrr_args(args: argparse.Namespace) -> list[str]:
             "--composition": args.composition,
             "--input": args.mapped_inputs,
             "--input-list": args.input_list,
+            "--record-profile": args.record_profile,
             "--supplement": args.supplement,
             "--contributing-mapping": args.contributing_mapping,
             "--provenance": args.provenance,
@@ -975,6 +984,7 @@ def _required_hrrr_args(args: argparse.Namespace) -> list[str]:
         "--composition": args.composition,
         "--input": args.mapped_inputs,
         "--input-list": args.input_list,
+        "--record-profile": args.record_profile,
         "--contributing-mapping": args.contributing_mapping,
         "--provenance": args.provenance,
         "--grib2-inventory": args.grib2_inventory,
@@ -1552,6 +1562,13 @@ def _apply_packaged_profile(
                 profile_id = selector(args, adapter)
         else:
             profile_id = _layout_variant(args, str(profile_id))
+        asked = getattr(args, "record_profile", None)
+        if asked and asked != profile_id:
+            from gpuwm.initial_source import initial_state_profile
+            if asked != initial_state_profile(adapter.source_id):
+                return [f"--record-profile {asked} is not a profile the {adapter.source_id} window is read with; "
+                        f"leave it out, or fetch the window with gpuwm fetch --source {adapter.source_id}"]
+            profile_id = asked
         profile = packaged_profile(str(profile_id))
         authorities = packaged_authorities(str(profile_id))
         contributing = packaged_contributing_mappings(

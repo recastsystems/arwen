@@ -42,7 +42,8 @@ GROUP_RAW_BYTES = 16_000_000
 #: Bytes of unpacked groups kept for the next image: a first run reads the images of one unit one after another.
 GROUP_CACHE_BYTES = 96_000_000
 
-_GROUPS: dict = {}                      # group digest -> its compressed bytes, base64, as the pack file holds them
+_GROUPS: dict = {}                      # group digest -> its compressed bytes, base64, as the pack file holds them,
+                                        # or where they lie: (the pack, its decoded copy, offset, length)
 _UNPACKED: "OrderedDict[str, bytes]" = OrderedDict()
 _GROUP_LOCK = threading.Lock()
 _GROUP_LOCKS: dict = {}
@@ -86,10 +87,38 @@ SAME_HEADERS = {
 }
 
 
-def same_headers(asked, built) -> bool:
-    """Whether the header folders of a request are the ones a row was built with, or their Windows edition."""
-    named = [{**tree, "tree_sha256": SAME_HEADERS.get(tree.get("tree_sha256"), tree.get("tree_sha256"))} for tree in asked]
-    return asked == built or named == built
+#: CuPy's main header folder as rows up to 3.1.4 carry it (summed as the files lie) -> its sum with CR LF read as LF,
+#: the one rows carry since.  The two differ for this folder alone: the Linux wheel holds one file with CR LF, a README
+#: beside the complex headers.  Measured in the Linux and the Windows wheel of each release, CUDA 12 and 13 alike.
+TEXT_SUMS = {
+    # CuPy 14.0.1
+    "ed15af72387a5819f43c3d87c110c99f058222fff848093f828307d93d3008ee":
+        "0a1fc38e46d79d8b2150607dbd7f4ef5d05bcecb0b8b8ffb445ce263b2e4bca5",
+    # CuPy 14.1.0 and 14.1.1
+    "57364e1418bf4c78e32e84e129f1f46169a63f3ce4bd8bb8c86ff54bc2633dbb":
+        "1011f150dded4f9bda6c51996c86571da2266da607f9ab033287524a15edb79b",
+    # CuPy 14.2.0
+    "a7e31fe2aefbd276990d8d1b436a88886a2de4db321b7e7fa18619cdc5a89de4":
+        "5ade2a43aafa14401f346d6545daef94e7bac88eb001d9ebe931171e1aa62b42",
+    # CuPy 14.3.0
+    "9322b1752078a9270d4451db25c4edbb38ae58b70e40abba2e7f6b4ef17b822f":
+        "bc39382927a2a68aa734f5e56ddc640dfe6caed9abb7856f147872c21e0c19c1",
+}
+
+
+def same_headers(built, *asked) -> bool:
+    """Whether the header folders of a request are the ones a row was built with, or their Windows edition.
+
+    ``asked``: the folders in each way they were summed (:func:`gpuwm.kernel_dependencies.include_tree_dependencies`:
+    as they lie, without unnamed library headers, with CR LF read as LF).  Each folder may match in any of them."""
+    def same(tree, wanted):
+        here, there = tree.get("tree_sha256"), wanted.get("tree_sha256")
+        return tree == wanted or (there is not None and there == SAME_HEADERS.get(here)
+                                  or here is not None and here == TEXT_SUMS.get(there))
+    return (all(len(trees) == len(built) for trees in asked)
+            and all(any(same(trees[at], wanted) for trees in asked) for at, wanted in enumerate(built)))
+
+
 #: A row holding no image of its own, only its digest (``cubin_sha256``): another row of the same compiler's loaded
 #: packs holds those bytes.
 SHARED_IMAGE = "cubin_shared"
@@ -198,17 +227,102 @@ def _decoded_write(path: Path, st, data: bytes) -> None:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
-        for older in target.parent.glob(target.name.split("-")[0] + "-*.json"):
-            if older != target:
+        for older in target.parent.glob(target.name.split("-")[0] + "-*.*"):
+            if older.stem != target.stem and older.suffix in (".json", ".rows"):
                 older.unlink(missing_ok=True)
     except OSError:
         pass
 
 
+#: A pack's rows alone, beside its decoded copy: their SHA-256, a newline, then JSON with the place of every image group
+#: in the copy.  THE COST THIS REMOVES (3.1.4): every start parsed whole packs, 48 MB of which 3.5 MB are rows, and
+#: checked the digests of 2,000 rows one by one: 0.12 to 0.15 s of a start on a fast desktop, and 45 MB
+#: of images in base64 stayed in memory of which a warm start reads next to none.  The rows were checked one by one
+#: when this file was written and are checked as one here; a group is checked by its own digest where it is used.
+ROWS_SCHEMA = "gpuwm.kernel-pack-rows/v1"
+
+
+def _state_of(path) -> list[int]:
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns, st.st_ino]
+
+
+def _kept_rows(path: Path, compiler):
+    """The checked rows of the .xz pack at `path` as an earlier process kept them, its groups' places noted; or None."""
+    if not str(path).endswith(".xz"):
+        return None
+    try:
+        copy = _decoded_path(path, path.stat())
+        stamp, _, body = copy.with_suffix(".rows").read_bytes().partition(b"\n")
+        if hashlib.sha256(body).hexdigest().encode("ascii") != stamp:
+            return None
+        kept = json.loads(body.decode("utf-8"))
+        if (kept["schema"] != ROWS_SCHEMA or kept["copy"] != _state_of(copy)
+                or binding(kept["compiler"]) != binding(compiler)):
+            return None
+        places = {name: (path, copy, int(offset), int(length)) for name, (offset, length) in kept["groups"].items()}
+        rows = kept["rows"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    with _GROUP_LOCK:
+        for name, place in places.items():
+            _GROUPS.setdefault(name, place)
+    return rows
+
+
+def _keep_rows(path: Path, document, rows) -> None:
+    """Keep `rows`, just checked, for the next process.  Never raises."""
+    if not str(path).endswith(".xz"):
+        return
+    try:
+        copy = _decoded_path(path, path.stat())
+        before, data = _state_of(copy), copy.read_bytes()
+        places, at = {}, 0
+        for name, text in (document.get("groups") or {}).items():
+            text = text.encode("ascii")
+            at = data.index(b'"' + text + b'"', at) + 1
+            places[name] = (at, len(text))
+            at += len(text)
+        body = json.dumps({"schema": ROWS_SCHEMA, "copy": before, "compiler": document["compiler"],
+                           "groups": places, "rows": rows}).encode("utf-8")
+        if _state_of(copy) != before:
+            return
+        handle, temporary = tempfile.mkstemp(prefix=".rows.", dir=copy.parent)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(hashlib.sha256(body).hexdigest().encode("ascii") + b"\n" + body)
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, copy.with_suffix(".rows"))
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _placed(name, path: Path, copy: Path, offset: int, length: int) -> str:
+    """Group ``name``'s text from the decoded copy; from the pack itself when the copy is gone or is not the one whose
+    places were noted."""
+    try:
+        with open(copy, "rb") as stream:
+            stream.seek(offset)
+            text = stream.read(length).decode("ascii")
+        if hashlib.sha256(base64.b64decode(text, validate=True)).hexdigest() == name:
+            return text
+    except (OSError, ValueError):
+        pass
+    try:
+        return json.loads(lzma.decompress(path.read_bytes()).decode("utf-8"))["groups"][name]
+    except (OSError, ValueError, KeyError, TypeError, lzma.LZMAError) as error:
+        raise ValueError(f"kernel image group {name[:16]} is not to be read from its pack: {error}") from None
+
+
 def _drop_decoded(path: Path) -> bool:
     """Remove the decoded copy of the pack at `path`; True when there was one."""
     try:
-        _decoded_path(path, Path(path).stat()).unlink()
+        copy = _decoded_path(path, Path(path).stat())
+        copy.with_suffix(".rows").unlink(missing_ok=True)
+        copy.unlink()
         return True
     except OSError:
         return False
@@ -249,13 +363,21 @@ def compiler_of(path) -> dict | None:
 
 
 def read(path, compiler) -> list[dict]:
+    path = Path(path)
+    rows = _kept_rows(path, compiler)
+    if rows is not None:
+        return rows
     try:
-        return _read(path, _load(Path(path)), compiler)
+        document = _load(path)
+        rows = _read(path, document, compiler)
     except ValueError:
         # A decoded copy that does not hold its pack's entries: drop it and read the pack itself.
-        if not _drop_decoded(Path(path)):
+        if not _drop_decoded(path):
             raise
-        return _read(path, _load(Path(path)), compiler)
+        document = _load(path)
+        rows = _read(path, document, compiler)
+    _keep_rows(path, document, rows)
+    return rows
 
 
 def _read(path, document, compiler) -> list[dict]:
@@ -297,6 +419,8 @@ def _unpacked(name) -> bytes:
             held = _UNPACKED.get(name)
         if held is not None:
             return held
+        if isinstance(text, tuple):
+            text = _placed(name, *text)
         try:
             packed = base64.b64decode(text, validate=True)
         except ValueError as error:

@@ -108,8 +108,12 @@ def test_go_spawns_the_kernel_prewarm_and_joins_it_before_the_forecast(monkeypat
         def __init__(self, command, **kwargs):
             started.append((command, kwargs)); self.waited = None
 
+        def poll(self):
+            return 0  # The download relay sees an already finished child.
+
         def wait(self, timeout=None):
             self.waited = timeout
+            return 0
 
     monkeypatch.setattr(go_cli, "_KERNEL_PREWARM", {})
     monkeypatch.setattr(go_cli, "explain_enabled", lambda args: False)
@@ -265,6 +269,9 @@ def test_registered_moving_tree_go_reaches_prewarm_before_fetch(monkeypatch, tmp
             assert (tmp_path / "go").is_dir()
             order.append("spawn")
 
+        def poll(self):
+            return 0
+
         def wait(self, timeout=None):
             order.append("join")
             return 0
@@ -347,3 +354,40 @@ def test_static_jobs_cover_the_moving_tree_forecast_compile_events():
     assert observed <= labels, observed - labels
     tiers = {args[1] for label, _, args in jobs if label.startswith("rrtmgp_rte[")}
     assert tiers == {(("RRTMGP_MAX_LAYERS", 62),), (("RRTMGP_MAX_LAYERS", 50),)}
+
+
+def test_go_prewarm_off_never_probes_the_card_or_starts_a_child(monkeypatch, tmp_path):
+    from gpuwm import go_cli
+
+    calls = []
+    monkeypatch.setenv(kernel_prewarm.ENV, "0")
+    monkeypatch.delenv(kernel_plan.ENVIRONMENT, raising=False)
+    monkeypatch.setattr(go_cli, "explain_enabled", lambda args: False)
+    monkeypatch.setattr("gpuwm.local_gpu.no_local_gpu", lambda: False)
+    monkeypatch.setattr(go_cli, "_local_card_gap", lambda: calls.append("probe"))
+    monkeypatch.setattr(subprocess, "Popen",
+                        lambda *a, **k: calls.append("spawn") or SimpleNamespace(poll=lambda: 0))
+    monkeypatch.setattr(go_cli, "_KERNEL_PREWARM", {})
+    monkeypatch.setattr(go_cli, "_kernel_prewarm_status",
+                        lambda plan, status, reason=None, **attrs: calls.append((status, reason)))
+    plan = {"config": tmp_path / "run.toml", "root": tmp_path}
+    go_cli.SpeedHooks.warm_kernels_spawn(_go_args(), plan)
+    assert calls == [("not started", "GPUWM_KERNEL_PREWARM is off")]
+    assert not (tmp_path / "kernel-prewarm.log").exists()
+
+
+def test_prepared_forecast_respects_prewarm_off_during_restore(monkeypatch):
+    calls = []
+    monkeypatch.setenv(kernel_prewarm.ENV, " Off ")
+    monkeypatch.setattr("gpuwm.local_gpu.no_local_gpu", lambda: False)
+    monkeypatch.setattr("gpuwm.start_ahead.begin", lambda experiment: calls.append("ahead"))
+    monkeypatch.setattr(kernel_plan, "install", lambda **kw: calls.append("install"))
+    assert kernel_prewarm.start_plan(object()) is None
+    assert calls == []
+
+    # The ensemble submits its members directly, bypassing start_plan.
+    from gpuwm.ensemble.wofs_recipe import prewarm_member_kernels
+    monkeypatch.delenv(kernel_plan.ENVIRONMENT, raising=False)
+    monkeypatch.setattr(kernel_prewarm, "plan_tag", lambda experiment: "member")
+    prewarm_member_kernels([object()])
+    assert calls == []

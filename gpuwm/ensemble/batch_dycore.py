@@ -6,7 +6,7 @@ integrations and are refused until their bindings exist.
 """
 from __future__ import annotations
 
-from gpuwm.ensemble.batch_state import BatchedDomainState, BatchStateUnsupported
+from gpuwm.ensemble.batch_state import BatchedDomainState, BatchStateUnsupported, ordinary_step_diagnostics
 
 
 def member_domain_view(state, member):
@@ -67,7 +67,8 @@ def _validate_configuration(state):
                                     "executor's closure does not; use the native member forecast executor")
     if cfg.open_x or cfg.open_y or _boundary_forced(cfg) or state.lateral_boundaries is not None:
         raise BatchStateUnsupported("lateral forcing/open-boundary bindings are not attached to this executor")
-    if cfg.w_damping or cfg.zadvect_implicit or cfg.nwp_diagnostics or cfg.tke_budget:
+    if (cfg.w_damping or cfg.zadvect_implicit or cfg.nwp_diagnostics or cfg.tke_budget
+            or ordinary_step_diagnostics(cfg)):
         raise BatchStateUnsupported("vertical damping/implicit/optional diagnostics require their member bindings")
     if getattr(cfg, "use_adaptive_time_step", False):
         raise BatchStateUnsupported("adaptive schedules need a member trajectory identity proof")

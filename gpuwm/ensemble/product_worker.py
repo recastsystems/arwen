@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 import ctypes
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -76,12 +75,15 @@ def _identity(path, *, expected=None):
     descriptor = os.open(path, flags)
     try:
         before = os.fstat(descriptor)
-        digest = hashlib.sha256()
+        from gpuwm.io.npfiles import Sha256
+        digest = Sha256()
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            for block in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(block)
+            # Use the descriptor we checked. One byte past the recorded
+            # length distinguishes EOF from growth, even for an empty file.
+            size = digest.update_file(stream, before.st_size + 1)
         signature = _signature(before)
-        if _signature(os.fstat(descriptor)) != signature or _signature(path.stat()) != signature:
+        if (size != before.st_size or _signature(os.fstat(descriptor)) != signature
+                or _signature(path.stat()) != signature):
             raise ValueError("product worker file changed during its verified hash")
         record = {"bytes": before.st_size, "sha256": digest.hexdigest()}
         if expected is not None and any(record[key] != expected.get(key)
@@ -175,7 +177,7 @@ def execute_request(request):
     if not isinstance(coordinate, dict):
         raise ValueError("product worker requires its committed coordinate file")
     coordinate_path = _owned_path(root, coordinate.get("path"))
-    _, coordinate_identity = _identity(coordinate_path, expected=coordinate)
+    accepted = _identity(coordinate_path, expected=coordinate)
     frame = deepcopy(request.get("frame"))
     if (not isinstance(frame, dict) or frame.get("status") != "pending"
             or frame.get("valid_time") != valid or frame.get("members_received") != sorted(order)):
@@ -225,7 +227,9 @@ def execute_request(request):
     with open_dataset(coordinate_path) as dataset:
         latitude = np.asarray(dataset.variables["XLAT"][:]).copy()
         longitude = np.asarray(dataset.variables["XLONG"][:]).copy()
-    if (_signature(coordinate_path.stat()) != coordinate_identity
+    # A same-size rewrite can finish in one filesystem clock tick. Recheck
+    # both the content and the file identity after the native read.
+    if (_identity(coordinate_path) != accepted
             or latitude.shape != tuple(shape) or longitude.shape != tuple(shape)):
         raise ValueError("product worker coordinates changed their committed identity or grid")
     renderer_value = request.get("renderer")

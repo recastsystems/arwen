@@ -970,6 +970,7 @@ pub(super) fn run(
                     std::fs::create_dir_all(&cell_scratch)
                         .map_err(|error| format!("create {}: {error}", cell_scratch.display()))?;
                     let frame = PanelFrame {
+                        bounds: args.bounds,
                         geometry,
                         width: args.width,
                         height: args.height,
@@ -1162,13 +1163,16 @@ pub(super) fn run(
                 std::fs::create_dir_all(flat).map_err(|error| error.to_string())?;
                 copy_flat_sheet(&path, &flat.join(format!("{stem}.png")))?;
             }
-            let receipt = serde_json::json!({
+            let mut receipt = serde_json::json!({
                 "schema": "gpuwm.compare-sheet.v3", "product": spec.name, "slug": spec.slug,
                 "title": spec.title, "display_units": header_units,
                 "run_source_label": args.source_label, "domain": domain_token,
                 "order": column_tokens, "rows": row_receipts,
                 "panel_size": [panel_size.0, panel_size.1], "sheet": path,
             });
+            if let Some(bounds) = args.bounds {
+                receipt["bounds"] = serde_json::json!(bounds);
+            }
             std::fs::write(
                 path.with_extension("json"),
                 serde_json::to_vec_pretty(&receipt).map_err(|error| error.to_string())?,

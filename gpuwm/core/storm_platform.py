@@ -33,11 +33,14 @@ FILTER_ROWS = "FILTER_ROWS"
 # nest takes them only joined (les_mixing.mix_all).
 MARCH_ONLY = "march_only"
 
+# The fallout of columns above 128 levels (nssl2_fast) was compared here alone.
+NSSL_ABOVE_128 = "nssl_above_128"
+
 # One line per compiler. Only members of ALL_PARTS grant approval.
 # Lowercase terms require independent allocation or stack measurements.
 AUDITED_PLATFORMS = {
-    ("120", "13.4.92"): ALL_PARTS | {SCALAR_METRICS, FILTER_ROWS, "child_views", "nssl_64", "child_pool", "les_pool", "whole_nssl",
-                         "rte_levels"},
+    ("120", "13.4.92"): ALL_PARTS | {SCALAR_METRICS, FILTER_ROWS, NSSL_ABOVE_128, "child_views", "nssl_64",
+                         "child_pool", "les_pool", "whole_nssl", "rte_levels"},
     # The large-eddy mixing of this compiler equals itself whole, in windows, in slabs and after a restart, and differs from
     # the ordinary steps by rounding.
     ("120", "12.9.86"): STORM | {"LES_MIXING", W_SPLIT, FILTER_ROWS, "nssl_64"},

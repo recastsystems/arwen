@@ -63,7 +63,7 @@ def chain(tmp_path, monkeypatch):
         return dict(reference={"XLAT": plane, "XLONG": plane}, frames=[{}, {}], seconds=0.0, workers=1,
                     geometry_disagreement={}, centre_latlon=[0.0, 0.0])
 
-    feet = [SimpleNamespace(valid_time=START + timedelta(minutes=n), path=Path("p"), to_json=dict) for n in range(9)]
+    feet = [SimpleNamespace(valid_time=START + timedelta(minutes=n), path=Path("p"), to_json=dict, origin_i=0, origin_j=0) for n in range(9)]
     for name, value in dict(
             _discover_parent_series=lambda paths, domain: [tmp_path / "wrfout_d02_2026-05-19_21_00_00"],
             _frame_spacing_m=lambda path: 900.0, _resolve_parent_restart=lambda *a: tmp_path / "parent.npz",

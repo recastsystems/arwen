@@ -101,6 +101,19 @@ class NextGenCollector:
             return self.original.submit(state=state, valid_time=valid_time,
                 grid_id=grid_id, member_id=member_id, **kwargs)
 
+    def member_mark(self, member_id, seconds):
+        with self._capture_lock:
+            held = self.original.member_mark(member_id, seconds)
+            return None if held is None else (held, self.nextgen_points.hours_of(member_id))
+
+    def member_take_back(self, member_id, held):
+        """The member's maps go back with it; a reach's count holds no member apart, so an hour that is counted stays."""
+        with self._capture_lock:
+            maps, hours = (None, set()) if held is None else held
+            self.nextgen_points.take_back(member_id, hours)
+            self.channel_depth_archive.take_back(member_id, hours)
+            return self.original.member_take_back(member_id, maps)
+
     def submit_hydro(self, *, member_id, valid_time, sample=None, reach_ids=None,
                      discharge=None, stream=None, channel_depth_m=None):
         if sample is None:
@@ -138,7 +151,7 @@ class NextGenCollector:
 
     def restore_resume(self):
         with self.checkpoint_hold():
-            document = json.loads((Path(self.root) / ".ensemble-resume" / "collector.json").read_text())
+            document = json.loads((Path(self.root) / ".ensemble-resume" / "collector.json").read_text(encoding="utf-8"))
             if "nextgen_points" not in document:
                 raise ValueError("NextGen continuation needs its sealed point-product state")
             self.nextgen_points.restore(self.root, document["nextgen_points"])

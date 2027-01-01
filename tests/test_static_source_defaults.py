@@ -395,7 +395,8 @@ def test_native_root_receipt_says_the_default_texture_where_the_pair_is_not_stag
     from gpuwm.static import build
     _, receipt = _native_root(tmp_path / "off", monkeypatch, recipe="default")
     for role in ("soil_top", "soil_bottom"):
-        assert receipt["geog_selection"][role].endswith(build._DEFAULT_GEOG_DIRS[role])
+        path = receipt["geog_selection"][role].replace("\\", "/")
+        assert path.endswith("/" + build._DEFAULT_GEOG_DIRS[role])
     assert receipt["static_source_fallback"]["d01"]["geog_data_res"] == "default"
 
 

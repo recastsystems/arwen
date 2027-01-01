@@ -173,7 +173,8 @@ impl From<net::TransferFault> for Failure {
     fn from(fault: net::TransferFault) -> Self {
         match fault {
             net::TransferFault::Network(text) => Failure::Transfer(text),
-            net::TransferFault::Refused(text) => Failure::Refused(text),
+            net::TransferFault::NoRanges(text) | net::TransferFault::Refused(text) =>
+                Failure::Refused(text),
         }
     }
 }
@@ -670,7 +671,7 @@ fn command_fetch(options: &Options) -> Result<String, Failure> {
                 candidate.idx_url.as_deref(),
                 consult_idx,
             );
-            let (mode, reason) = match decide(options.mode, &facts, options.patterns()) {
+            let (mut mode, mut reason) = match decide(options.mode, &facts, options.patterns()) {
                 Decision::Take(mode, reason) => (mode, reason),
                 Decision::Refuse(reason) => {
                     let said = format!("{}: {reason}", candidate.source);
@@ -719,12 +720,19 @@ fn command_fetch(options: &Options) -> Result<String, Failure> {
                         }
                         chosen
                     };
-                    let (receipt, ranges) = fetcher
-                        .stream_idx_subset(&candidate.grib_url, payload, &selection, &destination)
-                        .map_err(Failure::from)?;
-                    let idx_name = format!("{name}.idx");
-                    write_idx(&out, &idx_name, &payload.text)?;
-                    (receipt, ranges, Some(selection.len()), Some(idx_name))
+                    let (receipt, ranges) = fetcher.stream_selection(
+                        &candidate.grib_url, payload, &selection, &destination,
+                        options.mode, facts.object_bytes,
+                    )?;
+                    if let Some(ranges) = ranges {
+                        let idx_name = format!("{name}.idx");
+                        write_idx(&out, &idx_name, &payload.text)?;
+                        (receipt, ranges, Some(selection.len()), Some(idx_name))
+                    } else {
+                        mode = Mode::FullFile;
+                        reason = "auto: the origin declined byte ranges, fetched the whole object".into();
+                        (receipt, Vec::new(), None, None)
+                    }
                 }
             };
 
@@ -1416,6 +1424,76 @@ mod tests {
         format!("http://{address}")
     }
 
+    #[test]
+    fn full_fetch_restarts_without_ranges_when_the_server_refuses_them() {
+        let folder = governor_scratch("no_ranges");
+        let path = folder.join("weather.grib2");
+        let probe = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/200\r\n\
+                      Content-Length: 1\r\nConnection: close\r\n\r\nG".to_vec();
+        let denied = b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\
+                       Connection: close\r\n\r\n".to_vec();
+        let body = two_messages(100);
+        let full = |bytes: &[u8]| {
+            let mut response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()
+            ).into_bytes();
+            response.extend_from_slice(bytes);
+            response
+        };
+        // A complete GRIB message can still be a truncated object.
+        let origin = local_origin(vec![probe.clone(), denied.clone(), full(&body[..100])]);
+        let fetcher = Fetcher::for_test();
+        assert!(fetcher.stream_full_file(&origin, &path).is_err());
+        assert!(!path.exists());
+        let origin = local_origin(vec![probe, denied, full(&body)]);
+        let receipt = fetcher.stream_full_file(&origin, &path).expect("whole GET");
+        assert_eq!(receipt.grib2_messages, 2);
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn only_an_automatic_subset_can_restart_as_a_full_get() {
+        let folder = governor_scratch("auto_no_ranges");
+        let path = folder.join("weather.grib2");
+        let text = "1:0:d=2026100221:PRES:1 hybrid level:anl:\n\
+                    2:100:d=2026100221:PRES:2 hybrid level:anl:\n".to_string();
+        let payload = net::IdxPayload {
+            rows: plan::validate_idx(&text, Some(200)).unwrap(),
+            bytes: text.len() as u64,
+            sha256: String::new(),
+            text,
+        };
+        let body = two_messages(100);
+        let mut full = b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n".to_vec();
+        full.extend_from_slice(&body);
+        let fetcher = Fetcher::for_test();
+        let origin = local_origin(vec![full.clone()]);
+        assert!(matches!(
+            fetcher.stream_selection(&origin, &payload, &[0], &path, ModeRequest::IdxSubset, Some(200)),
+            Err(net::TransferFault::NoRanges(_))
+        ));
+        // A foreign span is a data error. Auto cannot hide it.
+        let bad = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-100/200\r\n\
+                    Content-Length: 100\r\nConnection: close\r\n\r\n".to_vec();
+        let origin = local_origin(vec![bad, full.clone()]);
+        assert!(matches!(
+            fetcher.stream_selection(&origin, &payload, &[0], &path, ModeRequest::Auto, Some(200)),
+            Err(net::TransferFault::Refused(_))
+        ));
+        assert!(!path.exists());
+        let origin = local_origin(vec![full.clone(), full]);
+        let (receipt, ranges) = fetcher.stream_selection(
+            &origin, &payload, &[0], &path, ModeRequest::Auto, Some(200)
+        ).expect("automatic fallback");
+        assert!(ranges.is_none());
+        assert_eq!(receipt.grib2_messages, 2);
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
     /// An origin that answers a chunk's range request with the whole
     /// object (200, not 206) ignored the Range header on purpose.  That
     /// is a refusal (exit 1), not a transfer the network cut off
@@ -1434,7 +1512,7 @@ mod tests {
         let fault = Fetcher::for_test()
             .get_full_file(&format!("{origin}/hrrr.t06z.wrfnatf00.grib2"))
             .expect_err("a 200 to a range request is refused");
-        assert!(matches!(fault, net::TransferFault::Refused(_)), "{fault:?}");
+        assert!(matches!(fault, net::TransferFault::NoRanges(_)), "{fault:?}");
         let failure = Failure::from(fault);
         assert_eq!(failure.exit_status(), EXIT_REFUSED);
         assert!(failure.message().contains("not 206"), "{}", failure.message());

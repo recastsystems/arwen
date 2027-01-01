@@ -639,6 +639,7 @@ def _lbc_step_info(state, cfg):
         "specified", id(iv_start), int(resident.external_reload_count),
         width, int(cfg.spec_zone), int(cfg.relax_zone),
         getattr(cfg, "qv_relaxation_mass", "standard"),
+        getattr(state.lateral_boundaries, "advected_condensate", ()),
     )
     return True, lbc_key, dtbc_start, dtbc_end, width, fcx, gcx, dev_iv
 
@@ -1217,6 +1218,8 @@ def _do_install_hooks() -> None:
              np.int32(nz), np.int32(ny), np.int32(nx)),
         )
 
+        dycore.record_jet_cfl(state, cfg, _CTX.cfl_row, dt_buf=_CTX.dt_buf)
+
     dycore.apply_w_damping = dtptr_apply_w_damping
     dycore.record_wrf_vertical_cfl = dtptr_record_wrf_vertical_cfl
 
@@ -1607,7 +1610,9 @@ def run_rk3_core(
 
     cfl_enabled = bool(dycore._wrf_cfl_recording_enabled())
     struct_key = (
-        cfg.nx, cfg.ny, cfg.nz, nsubs, cfg.diff_opt, cfg.km_opt,
+        # A shorter startup sound step can carry different pressure
+        # weighting from a later adaptive step with the same count.
+        cfg.nx, cfg.ny, cfg.nz, nsubs, cfg.smdiv, cfg.epssm, cfg.diff_opt, cfg.km_opt,
         cfg.diff_6th_opt, cfg.damp_opt, cfg.specified, cfg.nested,
         cfg.moist_mix6_off, cfg.rain_mix6_off,
         cfg.w_damping, cfg.mp_physics, cfg.use_theta_m,

@@ -86,6 +86,40 @@ def test_make_records_once_more_for_another_suite(child, monkeypatch):
     assert len(started) == 2
 
 
+@pytest.mark.parametrize("beside", [True, False])
+def test_failed_recording_is_tried_once_per_suite_per_run(child, monkeypatch, beside):
+    from dataclasses import replace
+    from gpuwm.config import RunConfig
+    from gpuwm.core import streaming
+
+    started = child("raise SystemExit('no room for the recording')")
+    monkeypatch.delenv(step_record.OFF_ENV, raising=False)
+    monkeypatch.setattr(streaming, "host_duplex_enabled", lambda *a: True)
+    monkeypatch.setattr(step_record, "known", lambda cfg: (None, None))
+    monkeypatch.setattr(step_record, "find", lambda cfg: (None, "no record"))
+    cfg = RunConfig(nx=449, ny=369, nz=49, dx=3000.0, dy=3000.0, ztop=16000.0, dt=15.0,
+                    run_seconds=86400.0, moist=True, mp_physics=10, specified=True)
+    size = 8 << 30
+    decision = SimpleNamespace(nbuffers=2, detail={"host_claim_bytes": size})
+    domains, decisions = [SimpleNamespace(grid_id=1, run=cfg)], {1: decision}
+    if beside:
+        assert step_record.begin_where_it_pays(domains, decisions)
+    with streaming.tile_pool_scope():
+        step_record.finish()  # prepared tree waits before measuring the free card
+        assert not streaming.record_before_the_plan(domains, decisions)
+        # Attachment gets the same suite in a fresh configuration and still has no list.
+        same = replace(cfg, nx=450)
+        row, why = step_record.make(same)
+        assert row is None and "no room" in why
+        assert len(started) == 1
+        assert step_record.why_not(same, decision, size) == why
+        step_record.make(replace(cfg, mp_physics=8))
+        assert len(started) == 2
+    with streaming.tile_pool_scope():
+        step_record.make(cfg)
+        assert len(started) == 3
+
+
 def _domain(grid_id=1, nested=False, seconds=21600.0):
     return SimpleNamespace(grid_id=grid_id, run=SimpleNamespace(
         nested=nested, specified=not nested, open_x=False, open_y=False, mp_physics=8, bl_pbl_physics=5, ra_physics=4, run_seconds=seconds, dt=15.0))

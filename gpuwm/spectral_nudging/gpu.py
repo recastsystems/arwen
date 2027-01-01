@@ -12,7 +12,8 @@ from pathlib import Path
 
 import cupy as cp
 import numpy as np
-from cupyx.scipy.fft import get_fft_plan
+
+from gpuwm.fourier_plans import plan_of
 
 from .config import NudgingConfig
 
@@ -102,7 +103,7 @@ class SpectralNudger:
         self.stage_count = cp.zeros(1, dtype=cp.uint64)
         self.stream = cp.cuda.Stream(non_blocking=True)
         self.pool = cp.cuda.MemoryPool()
-        source = Path(__file__).with_name("kernels.cu").read_text()
+        source = Path(__file__).with_name("kernels.cu").read_text(encoding="utf-8")
         if live:
             from .live_clock import kernel_source
             source = kernel_source(source)
@@ -119,7 +120,7 @@ class SpectralNudger:
                             for name, b in self.bindings.items()}
             self.held = {name: (b.held_tendency if b.held_tendency is not None else
                                cp.zeros_like(b.values)) for name, b in self.bindings.items()}
-            self.plans = ({name: get_fft_plan(work, axes=(-2, -1), value_type="C2C")
+            self.plans = ({name: plan_of(work, owner=self, name=name)
                           for name, work in self.fft_work.items()} if config.mode == "spectral" and not given else {})
             for name in self.plans:
                 work = self.fft_work[name]

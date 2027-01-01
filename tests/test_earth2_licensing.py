@@ -59,7 +59,8 @@ def test_current_authority_overrides_a_receipt_claim(tmp_path):
         check_argv(["prep", "--source", "earth2", "--input", str(source)])
     check_argv(["prep", "--source", "earth2", "--input", str(source), "--accept-licence", LICENCE])
     config = tmp_path / "run.toml"
-    config.write_text(f'[fetch]\nsource = "earth2"\nsource_root = "{tmp_path}"\n')
+    root = json.dumps(str(tmp_path), ensure_ascii=False)
+    config.write_text(f'[fetch]\nsource = "earth2"\nsource_root = {root}\n', encoding="utf-8")
     with pytest.raises(ValueError, match=LICENCE):
         check_argv(["go", str(config)])
 

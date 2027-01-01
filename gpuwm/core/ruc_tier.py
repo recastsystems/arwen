@@ -354,6 +354,39 @@ def snow_books() -> bool:
     return _land_fix_on(SNOW_BOOKS_ENV) and not ruc_snow_closure_active()
 
 
+#: ``0`` starts both parts of a cell with patchy snow from their common vapour, as WRF does, ``1`` asks for each part's own
+#: outside an ArWen door.
+SNOW_PARTS_ENV = "GPUWM_RUC_SNOW_PARTS"
+
+
+def snow_parts() -> bool:
+    """Whether the snow and the open ground of one cell start each step from the vapour each of them holds.
+
+    Where snow covers less than three quarters of a cell, ``module_sf_ruclsm.F`` (sfctmp, and HRRR's form of it) solves the
+    snow and the open ground one by one and then takes the mean of both, weighted by area, as the start of the next step of
+    both.  The air at the ground holds less vapour over open ground than over snow.  From the common vapour, water condenses on the
+    open ground at every step and evaporates from the snow, and the heat of that, over the thin layer of air WRF counts
+    (half the lowest level), is a change of temperature per step whatever the step: 3 K up and 0.7 K down.  The two parts
+    hold different amounts of heat per degree, so the mean of the two temperatures holds more heat than the parts did, by an amount per
+    step.  At 1.67 s that is 3,400 W/m2.  NOAA's own HRRR code (v4.1.21) took ground under 9 mm of snow in air of 7 C to 110 C in
+    ten minutes of 1.67 s steps, by night too, to 19 C with 5 s and to 10 C with 15 s.
+    Here the store of vapour starts from what each part holds at the common temperature: the snow the saturated
+    value, the open ground its own mixture of that and the air's.  The step no longer decides the temperature.
+    On by default in a fast-numerics process that entered one of ArWen's doors, for ``ruc_snow = "wrf_45"``.  WRF 4.6.1's form
+    keeps its words: it holds the skin of a cell with melting snow near 0 C whatever the vapour does.  It needs
+    :func:`snow_books`, which tells the snow step which columns are the snowy part of a cell.  Strict numerics,
+    ``GPUWM_WRF_EXACT=1`` and the regional adjoint's tape keep WRF's words, the opt-in :func:`heat_books` has a heat step of its
+    own, and the opt-in ``ruc_snow_closure`` has one surface for the cell.
+    """
+    import os
+    on = _land_fix_on(SNOW_PARTS_ENV) and not ruc_snow_closure_active()
+    if on and not snow_books():
+        if os.environ.get(SNOW_PARTS_ENV, "").strip() == "1":
+            raise ValueError(f"{SNOW_PARTS_ENV}=1 needs {SNOW_BOOKS_ENV}=1: it says which columns are the snowy part of a cell")
+        return False
+    return on and not heat_books()
+
+
 #: ``0`` keeps WRF's soil water in a fast run, ``1`` asks for the closed books outside an ArWen door.
 SOIL_BOOKS_ENV = "GPUWM_RUC_SOIL_BOOKS"
 
@@ -404,6 +437,33 @@ def heat_books() -> bool:
     if not snow_books():
         raise ValueError(f"{HEAT_BOOKS_ENV}=1 needs {SNOW_BOOKS_ENV}=1: a pack pays for the water it loses")
     return on
+
+
+#: ``0`` melts patchy snow over the whole cell at the pace of its covered part, as WRF does, ``1`` asks for the covered share
+#: outside an ArWen door.
+SNOW_MELT_SHARE_ENV = "GPUWM_RUC_SNOW_MELT_SHARE"
+
+
+def snow_melt_share() -> bool:
+    """Whether a cell with patchy snow loses the snow that the heat of its snow-covered part melts, and no more.
+
+    ``module_sf_ruclsm.F`` (snowtemp, and HRRR's form of it) keeps the snow as water per m2 of the cell, solves the heat of the
+    snow-covered part, and takes what melts per m2 of snow off every m2 of the cell.  Under a cover of 0.03 the pack goes 30
+    times as fast as heat comes in: 1 mm in half an hour of a sunny afternoon at 1 C.  WRF then drops most of that water, so
+    its ground stays dry.  With :func:`snow_books` the ground receives all of it, in minutes, over the whole cell, and
+    evaporated as if soaked: 110 to 140 W/m2 beside the 20 to 35 of the same dry ground with the snow lying on 3 to 16 % of it.
+    Here the pack loses the melt times the cover and the ground gets that water.
+    On by default in a fast-numerics process that entered one of ArWen's doors, for both snow forms.  It needs
+    :func:`snow_books`.  Strict numerics, ``GPUWM_WRF_EXACT=1`` and the regional adjoint's tape keep WRF's words, and the opt-ins
+    :func:`heat_books` and ``ruc_snow_closure`` have a melt of their own.
+    """
+    import os
+    on = _land_fix_on(SNOW_MELT_SHARE_ENV) and not ruc_snow_closure_active()
+    if on and not snow_books():
+        if os.environ.get(SNOW_MELT_SHARE_ENV, "").strip() == "1":
+            raise ValueError(f"{SNOW_MELT_SHARE_ENV}=1 needs {SNOW_BOOKS_ENV}=1: WRF's ground drops the water that melts")
+        return False
+    return on and not heat_books()
 
 
 #: ``0`` leaves the drainage out of the runoff total in a fast run, as WRF does, ``1`` counts it outside an ArWen door.
@@ -516,6 +576,10 @@ def ruc_module_defines(nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,
         lineage += (("GPUWM_RUC_GROUND_COVER", 1),)
     if snow_books():
         lineage += (("GPUWM_RUC_SNOW_BOOKS", 1),)
+    if snow_parts():
+        lineage += (("GPUWM_RUC_SNOW_PARTS", 1),)
+    if snow_melt_share():
+        lineage += (("GPUWM_RUC_SNOW_MELT_SHARE", 1),)
     if soil_books():
         lineage += (("GPUWM_RUC_SOIL_BOOKS", 1),)
     if drainage_counted():
@@ -555,6 +619,8 @@ def resolve_ruc_guards(text: str, *, fused: bool = False, spp: bool = False) -> 
                       ("GPUWM_RUC_CANOPY_DRIP", canopy_drip_closed()),
                       ("GPUWM_RUC_GROUND_COVER", ground_cover()),
                       ("GPUWM_RUC_SNOW_BOOKS", snow_books()),
+                      ("GPUWM_RUC_SNOW_PARTS", snow_parts()),
+                      ("GPUWM_RUC_SNOW_MELT_SHARE", snow_melt_share()),
                       ("GPUWM_RUC_SOIL_BOOKS", soil_books()),
                       ("GPUWM_RUC_HEAT_BOOKS", fused and heat_books()),
                       ("GPUWM_RUC_SPP", spp),
@@ -791,11 +857,20 @@ def ruc_fused_source(nzs: int, *, kernel_dir=None,
     # differ inside the leaves, not in the stages. The generated
     # headers and the ordinary, closure and ensemble units stay intact.
     if _specialized(nzs, soilprop, snow, fast_libm, spp):
-        source = _private_sfctmp_scalars(_skip_snow_work(source))
-        if _short_walk_enabled():
-            from gpuwm.core.ruc_short_walk import short_walk
+        # 0.2 s of text work (0.35 s on a server's processor), in the first step of every run: kept beside the binary32
+        # texts for as long as the source and these three modules are the same.
+        import sys
 
-            return short_walk(source)
+        from gpuwm import fp32_source_cache
+        from gpuwm.core import ruc_sfctmp_layout, ruc_short_walk
+        walk = _short_walk_enabled()
+
+        def form(text):
+            text = _private_sfctmp_scalars(_skip_snow_work(text))
+            return ruc_short_walk.short_walk(text) if walk else text
+        return fp32_source_cache.lowered(
+            "ruc short walk" if walk else "ruc private scalars", source,
+            (sys.modules[__name__], ruc_short_walk, ruc_sfctmp_layout), form)
     return source
 
 
@@ -838,7 +913,7 @@ def ruc_fused_kernel(func: str, nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,
     narrow = arwen_plus.on("ARWEN_PLUS_LAND")
     options = ("-std=c++17", *(("--maxrregcount=128",) if narrow else ()))
     owner = (int(cp.cuda.Device().id), nzs, soilprop, snow, fast_libm,
-             ruc_hail_melt_active(), ruc_snow_closure_active(), canopy_drip_closed(), ground_cover(), snow_books(), soil_books(), heat_books(),
+             ruc_hail_melt_active(), ruc_snow_closure_active(), canopy_drip_closed(), ground_cover(), snow_books(), snow_parts(), snow_melt_share(), soil_books(), heat_books(),
              drainage_counted(), leaf_transpiration(), ground_vapour(), level_heat(), narrow, spp,
              _specialized(nzs, soilprop, snow, fast_libm, spp) and _short_walk_enabled())
     module = _RUC_FUSED_MODULES.get(owner)

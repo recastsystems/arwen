@@ -162,6 +162,24 @@ class MemberScheduleBinding:
         return {int(node.cfg.grid_id): node.clock for node in self.model.walk_parent_first()}
 
 
+def member_period_steps(submit, driver):
+    """One member's ``on_period_steps``, with every call of its controller handed to ``submit(kind, *args)``.
+
+    A nest shortens its remaining steps between two solves (``refine_steps``). Without that hook here a member of an
+    ensemble kept the long step to the end of the parent's step, where the same forecast alone had halved it.
+    """
+    def period_steps(*args):
+        return submit("period_steps", *args)
+
+    if hasattr(driver, "refine_steps"):
+        def refine_steps(ops, clocks):
+            refined = driver.refine_steps(ops, clocks)
+            while (op := submit("refine_steps", refined)) is not None:
+                yield op
+        period_steps.refine_steps = refine_steps
+    return period_steps
+
+
 @dataclass
 class ReadyMemberOperation:
     binding: MemberScheduleBinding
@@ -204,6 +222,8 @@ class ScheduleBatchAdmission:
 
 
 def _operation_key(binding, kind, args):
+    if kind == "refine_steps":
+        return kind, binding.member_id   # the member's own controller, never joined with another's
     clocks = binding.clocks
     if any(clock.tick_den != binding.model.schedule.clock.tick_den for clock in clocks.values()):
         raise ValueError("member domain clock lattice differs from its original schedule authority")
@@ -329,7 +349,7 @@ def execute_packed_member_schedules(bindings, *, admitted_callbacks=None, batch_
                 committed_initial_history_grid_ids=binding.committed_initial_history_grid_ids,
                 skip_feedback_path=binding.skip_feedback_path,
                 on_period_steps=(None if binding.adaptive_driver is None else
-                    lambda *args: submit("period_steps", *args)), **callbacks)
+                    member_period_steps(submit, binding.adaptive_driver)), **callbacks)
             queue.put((binding.member_id, report, None))
         except BaseException as error:
             queue.put((binding.member_id, None, error))
@@ -339,6 +359,8 @@ def execute_packed_member_schedules(bindings, *, admitted_callbacks=None, batch_
         def call():
             if request.kind == "period_steps":
                 return binding.adaptive_driver(*request.args)
+            if request.kind == "refine_steps":
+                return next(request.args[0], None)
             if request.kind == "before_step" and binding.adaptive_driver is not None:
                 binding.adaptive_driver.before_step(request.grid_id)
             callback = binding.callbacks.get(request.kind)
@@ -403,6 +425,8 @@ def execute_packed_member_schedules(bindings, *, admitted_callbacks=None, batch_
                         results = tuple(original(request) for request in group.requests)
                 for request, result in zip(group.requests, results, strict=True):
                     request.result = result
+                if group.kind == "refine_steps":
+                    continue   # which step comes next, not a step
                 row = {"kind": group.kind, "member_ids": list(group.member_ids), "packed": packed,
                        "admission_reason": None if admission is None else admission.reason}
                 if not packed and original_group_dispatch is not None and group.kind in _PACKABLE:

@@ -58,6 +58,8 @@ pub struct Words {
     pub captions: Vec<String>,
     /// In place of the clock: a large and a small line, for the highest of a whole run or storm.
     pub when: Option<(String, String)>,
+    /// The map holds what was since this time: the clock says from when to when.
+    pub since: Option<i64>,
     /// The bar's ends, held through a loop.
     pub bar: Option<(f32, f32)>,
 }
@@ -154,6 +156,17 @@ pub fn head(img: &mut RgbaImage, plan: &Plan, words: &Words, t: &Theme, zone: &s
         let day = utc.split(' ').skip(2).collect::<Vec<_>>().join(" ");
         let zulu = if p.join(", ").ends_with(&day) { zulu } else { format!("{zulu} {}", short(&day)) };
         (hour.to_owned(), zone.to_owned(), format!("{}   {zulu}", p.join(", ")))
+    };
+    let (big, below) = match words.since.filter(|_| words.when.is_none() && !small.is_empty()) {
+        Some(from) => {
+            let (l, z) = clock(from, zone);
+            let hour = l.rsplit(", ").next().and_then(|h| h.rsplit_once(' ')).map_or("", |h| h.0);
+            // One AM or PM where both have the same.
+            let first = match (hour.rsplit_once(' '), big.rsplit_once(' ')) { (Some(a), Some(b)) if a.1 == b.1 => a.0, _ => hour };
+            let zulu = z.split(' ').next().unwrap_or("");
+            (format!("{first} to {big}"), below.replacen("   ", &format!("   {zulu} to "), 1))
+        }
+        None => (big, below),
     };
     let (bx, sx, dx) = (39.0 * u, 21.0 * u, 20.0 * u);
     let sw = letters::width(&small, sx, false);

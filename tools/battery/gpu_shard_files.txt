@@ -363,6 +363,8 @@ tests/test_dycore_symmetry_relations.py
 tests/test_acoustic.py
 tests/test_acoustic_graph.py
 tests/test_lateral_bc.py
+# A made-up world with map factors of one takes the joined kernels (GPUWM_FLAT_FAST); every other run stays as it was.
+tests/test_flat_fast.py
 tests/test_advection.py
 tests/test_pd_advection.py
 
@@ -671,6 +673,9 @@ tests/test_lbc_weights_pinned_upload_gpu.py
 # device sync and still match the one-card run.  Prevents every card being
 # stopped before each adaptive step, and a dt change reading stale state.
 tests/test_ranked_live_dt_no_sync_gpu.py
+# The live door for other programs: a session on the card (start, frames, moves, save, recovery) and its host half.
+tests/test_live_card.py
+tests/test_live_host.py
 # A split run's rank computes legacy RRTMG on its owned columns and takes the
 # halo from the owning ranks. Prevents a halo column that differs from the
 # resident domain's (1x2, 2x1, 2x2 against the one-card run, every carrier),
@@ -745,6 +750,8 @@ tests/test_child_history_gpu.py
 tests/test_resident_radiation.py
 tests/test_fused_finish_layout_gpu.py
 tests/test_joined_rk_proof_gpu.py
+# Joined moist RK used to leave wide strips to the frame walker. Check the launch, restart and tile seams.
+tests/test_joined_rk_wide_restart_gpu.py
 tests/test_moist_theta_diff_opt1.py
 tests/test_mynn_remaining_gpu.py
 tests/test_ordered_forecast_forms_gpu.py
@@ -785,6 +792,7 @@ tests/test_trace_gas_overrides_gpu.py
 tests/test_acoustic_carrier_lifetime.py
 tests/test_attached_store_health_gpu.py
 tests/test_card_home_gpu.py
+tests/test_sparse_store_gpu.py
 tests/test_streamed_lifecycle_restart.py
 tests/test_rrtmg_legacy_selection.py
 
@@ -819,6 +827,9 @@ tests/test_side_files_gpu.py
 # Actual driver attributes for every boundary-time entry point.
 tests/test_lbc_relax_held_slots_gpu.py
 tests/test_lbc_time_frame.py
+# Verdicts that come a step late still stop a bad run, and nothing written from a bad state leaves it.
+tests/test_late_verdicts.py
+tests/test_late_verdicts_checkpoint_gpu.py
 
 # Actual CUDA follower windows retain independent clocks across three restart storage directions.
 tests/test_follow_window_transport_gpu.py
@@ -1261,6 +1272,10 @@ tests/test_wrf_vert_identity_gpu.py
 tests/test_horizontal_exact_gpu.py
 tests/test_era5_rh_exact_gpu.py
 tests/test_host_setup_cuts_gpu.py
+# Reductions on the card in place of a wait per level: same verdicts and flags (prevents a missed bad number at the start).
+tests/test_finite_amounts_gpu.py
+tests/test_stability_flags_gpu.py
+tests/test_start_lost_numbers.py
 tests/test_real_device_gpu.py
 tests/test_real_nextafter_gpu.py
 tests/test_real_device_math_gpu.py
@@ -1692,7 +1707,10 @@ tests/test_column_lanes_gpu.py
 tests/test_deep_microphysics_gpu.py
 tests/test_fast_sbm_bulk_start_slabs.py
 tests/test_fast_sbm_cells.py
+tests/test_fast_sbm_short.py
 tests/test_fast_sbm_joined_scalars.py
+tests/test_fast_sbm_transport.py
+tests/test_ieva_list_gpu.py
 tests/test_gsfcsw_deep_columns.py
 tests/test_mixed_schemes_two_way_gpu.py
 tests/test_nest_feedback_reverse_edge_gpu.py
@@ -1849,6 +1867,7 @@ tests/test_ensemble_packed_production_physics_gpu.py
 tests/test_ensemble_prepared_nested_batch_gpu.py
 tests/test_ensemble_prepared_route_wave_gpu.py
 tests/test_ensemble_scheduled_production_physics_gpu.py
+tests/test_ensemble_strict_nests_gpu.py
 tests/test_ensemble_spp_runtime_gpu.py
 tests/test_ensemble_wrf_seed_labels_runtime_gpu.py
 tests/test_etanew_mp95_oracle_gpu.py
@@ -2617,6 +2636,8 @@ tests/test_nssl2_storm_gpu.py
 tests/test_shin_surface_flags.py
 tests/test_shinhong_storm_gpu.py
 tests/test_start_vertical_velocity.py
+# The optional 2 m temperature over snow leaves every other cell alone (prevents a changed T2 on bare ground).
+tests/test_snow_temperature.py
 tilestream/test_deferred_flags_join4.py
 # Faster children, tiles and starts (3.1.3).
 tests/test_boundary_real.py
@@ -2740,6 +2761,13 @@ tests/test_scalar_dry_blocks_les.py
 # Thompson's dry blocks (prevents other numbers where no cloud stands).
 tests/test_scalar_dry_blocks_thompson.py
 tests/test_legacy_radiation_width_price.py
+# Verify the pressure and sound steps a storm nest inherits at startup.
+tests/test_nest_storm_start_gpu.py
+
+# The guards on the ground of a run beside a game (prevents a cap that hides a broken state).
+tests/test_surface_guards.py
+# The soil's true longwave: one column on the card, the rest without one.
+tests/test_noah_longwave.py
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py
 tests/test_gf_shallow_cuda.py

@@ -24,11 +24,10 @@ _WINDOW = _scratch(
     "hail_maxk1", "hail_max2d", "hail_maxk1_run", "hail_max2d_run",
     "up_heli_max", "up_heli_max01", "up_heli_max02", "up_heli_max03",
     "sv_uh25_min", "sv_uh03_min", "sv_uh02_min", "sv_max_gust10",
-    "sv_ltg_max", "sv_ltg_jump", "sv_hail_diam_max",
+    "sv_ltg_max", "sv_ltg_jump", "sv_hail_diam_max", "sv_mslp_min", "sv_mslp_max",
 )
-# The NWP maximum consumes the lowest level on every step. Preserve the
-# filtered lightning state on neighbouring columns as well as the interior.
-_FULL = _scratch("sv_ltg_ema", "sv_ltg_dvar", "hailcast_wup_mask", "hailcast_wdur") | {inventory.REFL_KEY}
+# Preserve the filtered lightning state on neighbouring columns as well as the interior.
+_FULL = _scratch("sv_ltg_ema", "sv_ltg_dvar", "hailcast_wup_mask", "hailcast_wdur")
 _FRESH = {
     "driver/pbl_tendencies/ru", "driver/pbl_tendencies/rv",
     "driver/pbl_tendencies/rtheta", "driver/pbl_tendencies/rqv",
@@ -155,7 +154,9 @@ def _kept(selector, tile, direction, fields):
     (True, False),   # checkpoint or health survey between frames
     (True, True),    # history alarm
 ])
-def test_severe_planes_and_pbl_lifetimes(severe, publish, frame):
+@pytest.mark.parametrize("active", [False, True])
+def test_severe_planes_and_pbl_lifetimes(severe, publish, frame, active, monkeypatch):
+    monkeypatch.setenv("GPUWM_WINDOW_EDGE_FIELDS", "1" if active else "0")
     selector = inventory.StepInventory(dict)
     tile, sweep = _sweep(severe, selector, 40 if frame else 7, publish=publish, frame=frame)
     with sweep:
@@ -164,6 +165,12 @@ def test_severe_planes_and_pbl_lifetimes(severe, publish, frame):
         assert _kept(selector, tile, "gather", carriers) == _WINDOW | _FULL | _INOUT
         expected = carriers if publish else _WINDOW | _FULL | _INOUT
         assert _kept(selector, tile, "scatter", carriers) == expected
+        # Of these two a window takes the domain's outermost cells and sends them back for a reader only.
+        ringed = {"acoustic/ww_pp", inventory.REFL_KEY}
+        assert selector.edge_only == selector.edge_keys(severe) == (ringed if active else set())
+        assert not ringed & selector.inputs
+        assert _kept(selector, tile, "gather", ringed) == ringed
+        assert _kept(selector, tile, "scatter", ringed) == (ringed if publish or not active else set())
     assert not selector.interior_only
     assert not selector.inputs and not selector.outputs
 

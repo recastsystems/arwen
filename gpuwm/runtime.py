@@ -541,7 +541,7 @@ def _write_runtime_report(outdir: Path, exp: ExperimentConfig, summary, *,
         report["step_timing"] = step_timing
     path = Path(outdir) / "report.json"
     tmp = path.with_name(f".report.json.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(report, indent=2, default=str) + "\n")
+    tmp.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
 
@@ -4974,6 +4974,16 @@ def _leg_boundary_pass(model, spawn_runner, *, elapsed, writers,
             execute_kwargs["steppers"] = _adjudicate_newborn_steppers(
                 execute_kwargs.get("steppers"), model, attached,
                 spawned_stepper_factory)
+            # Only a newly fired episode. Restored children enter through
+            # _attach_spawned_children elsewhere and keep their checkpoint.
+            for gid in attached:
+                node = model.node(gid)
+                if getattr(node.cfg.run, "nest_storm_start", False):
+                    from gpuwm.core.nest_startup import start_live
+                    from gpuwm.core.streaming import is_streaming
+                    owners = execute_kwargs.get("steppers") or {}
+                    start_live(node, feedback=record["experiment"].feedback, parent_land=True, streamed=any(
+                        is_streaming(owners.get(key)) for key in (gid, node.parent.cfg.grid_id)))
         # A follow target that was dormant could not be wired at
         # build time; now that it exists, it can follow its storm.
         if relocation_runner_factory is not None:
@@ -7614,7 +7624,9 @@ def _run_experiment(exp: ExperimentConfig, data: CaseDataConfig, outdir, *,
     _write_terrain_clock_receipt(outdir, clock)
     _write_acoustic_receipt(outdir, acoustic, clock)
     if ranks is None:
-        from gpuwm.core.streaming import streams_when_the_card_cannot_hold_it
+        from gpuwm.core.streaming import (
+            radiation_pieces_that_run, run_starts, streams_when_the_card_cannot_hold_it)
+        exp = radiation_pieces_that_run(exp, lambda one: run_starts(one, source=source))
         exp = streams_when_the_card_cannot_hold_it(exp)
     if len(exp.domains) == 1:
         # Frozen cardinal path: retain Task-2's exact preparation, loop,

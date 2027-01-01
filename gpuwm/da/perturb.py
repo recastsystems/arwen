@@ -190,6 +190,7 @@ import hashlib
 import math
 import threading
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, Iterable, Mapping
@@ -951,6 +952,22 @@ def _device_fft_plan(shape: Sequence[int], dtype, value_type: str):
     raise ValueError(f"value_type must be 'R2C' or 'C2R', got {value_type!r}")
 
 
+@contextmanager
+def _transient_plan(shape, dtype, value_type):
+    """:func:`_device_fft_plan` for one transform, made and destroyed while no other member uses the library."""
+    import cupy as cp                                      # noqa: PLC0415
+    from gpuwm.fourier_plans import alone                 # noqa: PLC0415
+
+    with alone():
+        plan = _device_fft_plan(shape, dtype, value_type)
+        try:
+            with plan:
+                yield
+        finally:
+            cp.cuda.get_current_stream().synchronize()
+            del plan
+
+
 def _draw_shapes(cfg: "PerturbationConfig", mass_shape: Sequence[int]
                  ) -> tuple[tuple[int, int, int], ...]:
     """Every distinct padded FFT shape the configuration draws.
@@ -1000,14 +1017,16 @@ def fft_plan_work_bytes(cfg: "PerturbationConfig", mass_shape: Sequence[int],
         return {}
     dtype = np.float32 if cfg.compute_dtype == "float32" else np.float64
     sizes = {}
-    for shape in _draw_shapes(cfg, mass_shape):
-        measured = []
-        for value_type in ("R2C", "C2R"):
-            plan = _device_fft_plan(shape, dtype, value_type)
-            area = plan.work_area
-            measured.append(0 if area is None else int(area.mem.size))
-            del plan, area
-        sizes[shape] = tuple(measured)
+    from gpuwm.fourier_plans import alone                 # noqa: PLC0415
+    with alone():
+        for shape in _draw_shapes(cfg, mass_shape):
+            measured = []
+            for value_type in ("R2C", "C2R"):
+                plan = _device_fft_plan(shape, dtype, value_type)
+                area = plan.work_area
+                measured.append(0 if area is None else int(area.mem.size))
+                del plan, area
+            sizes[shape] = tuple(measured)
     # The measured work areas went back to the pool as idle blocks, which
     # cudaMemGetInfo counts as used; hand them to the driver so the free
     # reading an admission takes next sees the card as it was.
@@ -1254,7 +1273,7 @@ def gaussian_random_field(shape: Sequence[int], *, seed: int, name: str,
         # draw (priced by device_working_bytes from fft_plan_work_bytes).
         # cupy's plan cache would keep both plans of every drawn shape,
         # work areas included, on the card for the rest of the process.
-        with _device_fft_plan(fft_shape, np_dtype, "R2C"):
+        with _transient_plan(fft_shape, np_dtype, "R2C"):
             spectrum = fft_xp.fft.rfftn(working, axes=(0, 1, 2))
     hz = _axis_filter(padded_nz, 1.0, float(vertical_scale_levels), half=False)
     hy = _axis_filter(ny, float(dy_km), float(length_scale_km), half=False)
@@ -1267,7 +1286,7 @@ def gaussian_random_field(shape: Sequence[int], *, seed: int, name: str,
     if fft_xp is np:
         field = fft_xp.fft.irfftn(spectrum, s=fft_shape, axes=(0, 1, 2))
     else:
-        with _device_fft_plan(fft_shape, np_dtype, "C2R"):
+        with _transient_plan(fft_shape, np_dtype, "C2R"):
             field = fft_xp.fft.irfftn(spectrum, s=fft_shape, axes=(0, 1, 2))
 
     variance = (_analytic_variance(padded_nz, 1.0, float(vertical_scale_levels))

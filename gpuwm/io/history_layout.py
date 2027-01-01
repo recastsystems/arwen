@@ -997,6 +997,10 @@ def physics_history_fields(physics) -> dict[str, object]:
     fire = getattr(physics, "fire", None)
     if fire is not None:
         output.update(fire.output_fields())
+    if getattr(physics, "bound_snow_t2", False):
+        from gpuwm.core import snow_temperature
+        import cupy
+        snow_temperature.history(physics, output, xp=cupy, exner=physics.exner)
     return output
 
 

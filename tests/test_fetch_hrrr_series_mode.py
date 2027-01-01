@@ -32,7 +32,7 @@ def _grib2_stream(messages: int) -> bytes:
 
 
 def _install_backbone(monkeypatch, calls: list[tuple[int, str, str]],
-                      whole_hours=()):
+                      whole_hours=(), optional=()):
     """A backbone that lands what the mode asks: whole or subset.
 
     ``whole_hours``: hours whose index is absent, so ``auto`` lands them
@@ -48,7 +48,7 @@ def _install_backbone(monkeypatch, calls: list[tuple[int, str, str]],
             records = WHOLE[kind]
         elif kind == "atmosphere":
             records = hrrr_transport.atmosphere_record_count(
-                analyzed_aerosol=analyzed_aerosol)
+                analyzed_aerosol=analyzed_aerosol) + len(optional)
         else:
             records = hrrr_transport.SOIL_RECORD_COUNT
         name = (f"hrrr.t{cycle:%H}z.wrfnatf{hour:02d}.grib2"
@@ -65,8 +65,8 @@ def _install_backbone(monkeypatch, calls: list[tuple[int, str, str]],
             "probe": {"idx_covers_object": False,
                       "idx_record_count": records},
             # A current atmosphere subset names the optional surface
-            # records it took (none listed by this fixture's index).
-            **({"optional_surface": []}
+            # records it took.
+            **({"optional_surface": list(optional)}
                if mode != "full-file" and kind == "atmosphere" else {}),
         }
 
@@ -165,6 +165,40 @@ def test_a_subset_from_before_the_optional_records_is_fetched_again(
     assert len(list(out.glob("*wrfnat*.rejected-*"))) == 2
     assert all("optional_surface" in f for f in manifest["files"]
                if f["role"] == "atmosphere")
+
+
+def test_a_subset_checked_before_canopy_water_is_refreshed_only_once(tmp_path, monkeypatch):
+    from test_fetch import _install_runtime_surface_inputs
+    _install_runtime_surface_inputs(monkeypatch)
+    calls = []
+    prior = ("HPBL:surface", "LCDC:low cloud layer", "MCDC:middle cloud layer",
+             "HCDC:high cloud layer")
+    _install_backbone(monkeypatch, calls, optional=prior)
+    out = tmp_path / "hrrr"
+    _fetch(out, (0, 1), "auto")
+    receipt = out / fetch.FETCH_MANIFEST_NAME
+    old = json.loads(receipt.read_text())
+    for entry in old["files"]:
+        if entry["role"] == "atmosphere" and entry["forecast_hour"] == 0:
+            entry.pop("optional_surface_checked", None)
+    receipt.write_text(json.dumps(old))
+
+    # The first hour predates CNWAT selection. At the second the index
+    # really omitted the record, so it needs no further download.
+    assert fetch._hrrr_receipt_has_old_subsets(old, old["files"])
+    calls.clear()
+    _install_backbone(monkeypatch, calls, optional=prior + ("CNWAT:surface",))
+    current = _fetch(out, (0, 1), "auto")
+    assert calls == [(0, "atmosphere", "auto")]
+    assert len(list(out.glob("*wrfnat*.rejected-*"))) == 1
+    first = next(e for e in current["files"]
+                 if e["role"] == "atmosphere" and e["forecast_hour"] == 0)
+    assert "CNWAT:surface" in first["optional_surface"]
+    first.pop("optional_surface_checked", None)
+    assert not fetch._hrrr_receipt_has_old_subsets(current, current["files"])
+    calls.clear()
+    _fetch(out, (0, 1), "auto")
+    assert not calls
 
 
 def test_an_unclaimed_current_subset_is_verified_not_fetched_again(

@@ -71,6 +71,7 @@ members = [
 
     "crates/rw-columns",
     "crates/rw-cu99-launch",
+    "crates/rw-storms",
     "crates/rw-wrfbatch",
     "crates/rw-wxtiles",
     "crates/static-fields",

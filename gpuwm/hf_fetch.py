@@ -275,7 +275,7 @@ def _fetch_locked(target, repo_root, connections, progress):
     package.mkdir(parents=True, exist_ok=True)
     receipt_path = repo_root / f"{sha}.receipt.json"
     try:
-        previous = json.loads(receipt_path.read_text())
+        previous = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         previous = {}
     previous_files = {f["path"]: f for f in previous.get("files", [])}

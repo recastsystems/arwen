@@ -347,6 +347,7 @@ fire_ideal_register_cli = _lazy_register("gpuwm.fire_ideal")
 les_batch_register_cli = _lazy_register("gpuwm.ensemble.les_batch")
 ideal_plan_register_cli = _lazy_register("gpuwm.ideal_plan")
 geog_register_cli = _lazy_register("gpuwm.geog_assets")
+hunt_register_cli = _lazy_register("gpuwm.hunt")
 go_register_cli = _lazy_register("gpuwm.go_cli")
 race_register_cli = _lazy_register("gpuwm.race_cli")
 hydro_register_cli = _lazy_register("gpuwm.hydro.cli")
@@ -535,6 +536,7 @@ _READER_GONE_EXIT_CODE = 141
 _LONG_RUNNING_COMMANDS = frozenset({
     "go", "run", "run-plan", "resume", "branch", "fetch", "fetch-geog",
     "fetch-tables", "fetch-bridges", "setup", "verify", "downscale",
+    "hunt",
     "enprod", "render", "dual-run", "certify", "spectral",
     # The unbundled stages run for exactly as long as the welded ones
     # they were split out of: preprocessing is minutes of static build,
@@ -958,6 +960,7 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     verification_visuals_register_cli(sub)
     enprod_register_cli(sub)
     downscale_register_cli(sub)
+    hunt_register_cli(sub)
     doctor_register_cli(sub)
     timeline_register_cli(sub)
     obs_register_cli(sub)
@@ -1283,6 +1286,26 @@ def _tiles_flag_scope(modes):
 _READ_AN_EXPERIMENT = ("go", "check", "run", "ensemble", "resume", "branch", "fetch-geog", "static", "ingest")
 
 
+def _with_storm_nests(args) -> Path:
+    """The copy of ``args.config`` with its ``[storm_nests]`` written out: in the run's folder where the command has
+    one, else in a folder of its own that goes with the process."""
+    from gpuwm import storm_nests
+
+    outdir = getattr(args, "outdir", None)
+    if outdir is None:
+        import atexit
+        import shutil
+        import tempfile
+        outdir = tempfile.mkdtemp(prefix="gpuwm-storm-nests-")
+        atexit.register(shutil.rmtree, outdir, ignore_errors=True)
+    restart = getattr(args, "restart", None)
+    goes_on = args.command in ("resume", "branch") or restart is not None
+    return storm_nests.for_door(
+        args.config, outdir, vram_gib=getattr(args, "vram_gib", None), again=goes_on, restart=restart,
+        nests=args.command not in ("static", "ingest"),
+        say=lambda line: print(f"gpuwm {args.command}: {line}", file=sys.stderr))
+
+
 #: This process is one typed ``gpuwm`` command and nothing else (:func:`main` without arguments).
 COMMAND_LINE = False
 
@@ -1518,6 +1541,17 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         if broken is not None:
             print(f"gpuwm {args.command}: {broken}", file=sys.stderr)
             return 2
+        from gpuwm import storm_nests
+        if args.command not in ("go", "ensemble") and storm_nests.has_table(args.config):
+            from gpuwm.go_handoff import is_go_config
+            if args.command == "run" and is_go_config(args.config):
+                pass                    # gpuwm go runs it, and writes the storm nests out itself
+            else:
+                try:
+                    args.config = _with_storm_nests(args)
+                except storm_nests.StormNestsRefusal as error:
+                    print(f"gpuwm {args.command}: {error}", file=sys.stderr)
+                    return 2
     if args.command in ("go", "ensemble", "domain", "fetch"):
         # The cycle as gpuwm prints it (2026-12-20T00Z) and other ISO forms of
         # the same hour, brought to the one form these commands read.
@@ -2201,7 +2235,7 @@ def _dispatch_with_outputs(args) -> int:
                 if args.output.resolve()==args.wps.resolve():raise ValueError('--output aliases the source namelist')
                 args.output.parent.mkdir(parents=True,exist_ok=True)
                 temporary=args.output.with_suffix(args.output.suffix+'.tmp')
-                temporary.write_text(text);os.replace(temporary,args.output)
+                temporary.write_text(text, encoding="utf-8");os.replace(temporary,args.output)
             else:print(text,end='')
             return 0
         if args.output is not None and args.output.resolve() in (
@@ -2275,6 +2309,8 @@ def _dispatch_with_outputs(args) -> int:
             from gpuwm.companion_domains import write_imported_wps
             for line in write_imported_wps(args.wps, args.output, toml_text):
                 print(line)
+            if str(args.source).strip().lower() == "era5":
+                config_source.write_era5_inputs(args.output, toml_text)
         print(report.format())
         print(config_source.next_step(toml_text, args.output, source=args.source))
         return 0

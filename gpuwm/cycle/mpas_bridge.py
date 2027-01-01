@@ -197,7 +197,7 @@ def launch(*, phase: str, port_root: str | os.PathLike[str],
     log_path = out_dir / WORKER_LOG
     completed = subprocess.run(argv, env=child_environment(env),
                                cwd=str(bridge_root()), capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout, encoding="utf-8", errors="replace")
     log_path.write_text(
         f"$ {' '.join(argv)}\n\n--- stdout ---\n{completed.stdout}\n"
         f"--- stderr ---\n{completed.stderr}\n", encoding="utf-8")

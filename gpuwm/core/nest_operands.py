@@ -716,10 +716,11 @@ def round_tripped_canonical_frame(source, run, fields, plan, *, chunk_shape,
     return result
 
 
-def diagnose_canonical_parent(source, window, *, hypsometric_opt, chunk_shape, whole=False):
+def diagnose_canonical_parent(source, window, *, hypsometric_opt, chunk_shape, whole=False, severe=False):
     """Recompute changed columns using the unchanged local diagnostics kernel.
 
     ``whole``: with the launch a domain held on the card takes for all of its columns.
+    ``severe``: fold the new pressure into the severe set's extremes (severe_diagnostics.after_feedback).
     """
     import cupy as cp
     from gpuwm.core.diagnostics import update_diagnostics
@@ -748,3 +749,30 @@ def diagnose_canonical_parent(source, window, *, hypsometric_opt, chunk_shape, w
             source.write(name, win, getattr(local, name))
         if getattr(local, "p_perturbation", None) is not None:
             source.write("p_perturbation", win, local.p_perturbation)
+        if severe:
+            _fold_pressure_window(source, win, local)
+
+
+def _fold_pressure_window(source, win, local, file_t=None):
+    from gpuwm.core.severe_diagnostics import PRESSURE_SLOTS, fold_pressure
+    planes = [source.device("scratch/" + slot, win) for slot in PRESSURE_SLOTS]
+    fold_pressure(local, planes, counted_only=True, file_t=file_t)
+    for slot, plane in zip(PRESSURE_SLOTS, planes):
+        source.write("scratch/" + slot, win, plane)
+
+
+def fold_sea_level_pressure(source, *, chunk_shape):
+    """severe_diagnostics.after_feedback for a parent in tiles under strict numerics: with the T its file writes, that of the
+    end of its step (StreamedDomain.history_fields).
+
+    All of its columns, as for a parent held whole: the force before the feedback has rounded vapour and heights
+    everywhere (nest_round_trip), and a file holds those."""
+    held = "scratch/wrf_history_t"
+    if not source.owner.steps or held not in source.store:
+        held = None
+    names = ("p", "php", "qv", "thb", "phb", "use_theta_m") + (("thp",) if held is None else ())
+    ny, nx = source.shape("mup")
+    for win in rectangle_windows((slice(0, ny), slice(0, nx)), chunk_shape):
+        local = SimpleNamespace(**{name: source.device(name, win) for name in names})
+        local.use_theta_m = int(local.use_theta_m or 0)
+        _fold_pressure_window(source, win, local, None if held is None else source.device(held, win))

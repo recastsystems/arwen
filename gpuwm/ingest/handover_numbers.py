@@ -69,6 +69,7 @@ code before this module existed.  Every gate reads the run's configuration
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Mapping, MutableMapping
 
 import numpy as np
@@ -669,6 +670,22 @@ _THOMPSON_ICE = frozenset({8, 28, 29, 38, 900})
 _SIZE_THEIR_START = frozenset({9, 18, 27, 56})
 
 
+@lru_cache(maxsize=1)
+def _lost_number_kernel():
+    """Repair all levels in place, without a mask or a host read at each level."""
+    import cupy as cp
+
+    return cp.ElementwiseKernel(
+        "T mass, float32 half_limit, float32 limit, bool seed, int32 slot",
+        "U number, raw uint64 counts",
+        """
+        if (number > 0 && number < half_limit * mass) {
+            number = seed ? 0.0f : limit * mass;
+            atomicAdd(reinterpret_cast<unsigned long long *>(&counts[slot]), 1ULL);
+        }
+        """, "gpuwm_drop_lost_numbers")
+
+
 def drop_lost_numbers(mp_physics: int, state) -> dict:
     """Set to zero, in place, analysed numbers that were lost on their way beside a mass that was kept.
 
@@ -688,6 +705,8 @@ def drop_lost_numbers(mp_physics: int, state) -> dict:
     mp = int(mp_physics)
     seeded = {number for _, number in _closure_pairs(mp)}
     counts = {}
+    device_names = []
+    device_counts = None
     for mass_name, number_name, species in _ANALYSED_NUMBERS:
         if mp == 18:
             number_name = NSSL_NUMBER_OF_MASS[mass_name]
@@ -703,16 +722,14 @@ def drop_lost_numbers(mp_physics: int, state) -> dict:
             from gpuwm.ingest import host_arrays
             counts[number_name] = host_arrays.drop_lost_numbers(mass, number, least, seeded=number_name in seeded)
             continue
-        found = 0
-        # A level at a time: the whole field's masks are several copies of a large domain.
-        for level in range(number.shape[0]):
-            q, n = xp.asarray(mass[level]), number[level]
-            lost = (n > 0) & (n < xp.float32(0.5 * least) * q)
-            count = int(lost.sum())
-            if count:
-                n[lost] = 0.0 if number_name in seeded else (xp.float32(least) * q[lost]).astype(n.dtype)
-                found += count
-        counts[number_name] = found
+        if device_counts is None:
+            device_counts = xp.zeros(len(_ANALYSED_NUMBERS), dtype=xp.uint64)
+        _lost_number_kernel()(
+            xp.asarray(mass), xp.float32(0.5 * least), xp.float32(least),
+            number_name in seeded, len(device_names), number, device_counts)
+        device_names.append(number_name)
+    if device_counts is not None:
+        counts.update(zip(device_names, device_counts.get().tolist()))
     return {"lost_number_cells": counts,
             "rule": "0 < number < half of the number of the scheme's largest particle for the mass"}
 

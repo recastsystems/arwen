@@ -67,8 +67,8 @@ def apply(snapshots,request_path,*,valid_time,source_sha256):
     before,after,library=(path(n) for n in ('before','after','library'))
     for name,p in (('before',before/'frames.json'),('after',after/'frames.json'),('library',library)):
         if _hash(p)!=request[name+'_sha256']:raise ValueError(f'TC {name} identity changed')
-    transform=json.loads((after/'tc-transform.json').read_text());declaration=transform['declaration']
-    patch=json.loads((after/'tc-patch-receipt.json').read_text())
+    transform=json.loads((after/'tc-transform.json').read_text(encoding="utf-8"));declaration=transform['declaration']
+    patch=json.loads((after/'tc-patch-receipt.json').read_text(encoding="utf-8"))
     transform_digest=hashlib.sha256(json.dumps(declaration,sort_keys=True,allow_nan=False).encode()).hexdigest()
     if (declaration['mode']!='relocate' or declaration['valid_time']!=valid_time
         or declaration['background_manifest_sha256']!=request['before_sha256']

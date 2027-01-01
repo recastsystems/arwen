@@ -58,7 +58,7 @@ def attach(state, run_config, config: NudgingConfig, analyses, *,
     previous = {name: cp.empty_like(physical[name]) for name in ('temperature','geopotential')}
     heights = {name: cp.empty_like(a) for name,a in physical.items()}
     pbl = {name: cp.empty(a.shape[-2:], dtype=cp.float32) for name,a in physical.items()}
-    source = Path(__file__).with_name('forecast.cu').read_text()
+    source = Path(__file__).with_name('forecast.cu').read_text(encoding="utf-8")
     moist_theta = bool(getattr(state, "use_theta_m", 0))
     theta_args = (state.qv, cp.empty_like(state.qv)) if moist_theta else ()
     if moist_theta:

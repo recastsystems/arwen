@@ -17,7 +17,7 @@ def _kernels(device_id: int):
     from gpuwm import numerics
     from gpuwm.certify.kernel_manifest import record_module
 
-    source = (Path(__file__).parents[1] / "core/kernels/nextgen_terrain.cu").read_text()
+    source = (Path(__file__).parents[1] / "core/kernels/nextgen_terrain.cu").read_text(encoding="utf-8")
     options = numerics.effective_options(("--std=c++17", "--fmad=false",
                                           "--prec-div=true", "--prec-sqrt=true"))
     with cp.cuda.Device(device_id):

@@ -6,13 +6,13 @@ from conftest import requires_gpu
 pytestmark = [requires_gpu, pytest.mark.gpu]
 
 
-def _fields(nx, ny):
+def _fields(nx, ny, nz=49):
     import cupy as cp
     r = np.random.default_rng(nx)
-    shape = (49, ny, nx)
+    shape = (nz, ny, nx)
     surf = shape[1:]
-    k = np.arange(49, dtype=np.float32)[:, None, None]
-    h = np.arange(50, dtype=np.float32)[:, None, None]
+    k = np.arange(nz, dtype=np.float32)[:, None, None] * np.float32(49. / nz)
+    h = np.arange(nz + 1, dtype=np.float32)[:, None, None] * np.float32(49. / nz)
     ps = r.uniform(85000., 100500., surf)
     heights = h * (50. + 3.2 * h) * r.uniform(.83, 1.1, surf)
     ip = ps * np.exp(-heights / 8000.)
@@ -35,28 +35,33 @@ def _fields(nx, ny):
     return {key: cp.asarray(val, dtype=cp.float32, order="C") for key, val in args.items()}
 
 
+@pytest.mark.parametrize("form", ("one_pass_kernel", "kernel"))
 @pytest.mark.parametrize("generation", ("wrf_481", "wrf_480"))
-@pytest.mark.parametrize("nx,ny", [(57, 43), (221, 197)])
-def test_storm_column_words(nx, ny, generation, monkeypatch):
+@pytest.mark.parametrize("nx,ny,nz,resident", [
+    (57, 43, 49, True), (221, 197, 49, True), (129, 61, 20, False), (129, 61, 32, False), (129, 61, 40, False),
+    (129, 61, 48, True), (257, 131, 60, False), (129, 61, 64, False), (129, 61, 80, True), (65, 61, 128, False)])
+def test_storm_column_words(nx, ny, nz, resident, generation, form, monkeypatch):
     import cupy as cp
     from gpuwm.core import shinhong, shinhong_storm as fast
 
     monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
     monkeypatch.delenv("GPUWM_STORM_SHINHONG", raising=False)
-    if not fast.eligible(49, 1, None, object()):
+    monkeypatch.setenv("GPUWM_SHINHONG_ONE_PASS", str(int(form == "one_pass_kernel")))
+    if not fast.eligible(nz, 1, None):
         pytest.skip("requires the qualified SM120 compiler and fast mode")
-    orig = fast.kernel
+    orig = getattr(fast, form)
     hits = []
 
     def watch(version):
         hits.append(version)
         return orig(version)
 
-    monkeypatch.setattr(fast, "kernel", watch)
-    args = _fields(nx, ny)
-    slab = cp.empty((16, 49, ny, nx), dtype=cp.float32)
+    monkeypatch.setattr(fast, form, watch)
+    args = _fields(nx, ny, nz)
+    slab = cp.empty((16, nz, ny, nx), dtype=cp.float32) if resident else None
     for enabled in (0, 1):
-        slab.fill(cp.float32(np.nan))
+        if resident:
+            slab.fill(cp.float32(np.nan))
         monkeypatch.setenv("GPUWM_STORM_SHINHONG", str(enabled))
         out = shinhong.launch_shinhong_480(**args, dt=1.2, dx=300., _resident_slab=slab, generation=generation)
         assert hits == [generation] * enabled and len(out) == 16

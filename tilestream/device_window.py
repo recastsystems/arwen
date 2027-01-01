@@ -74,7 +74,7 @@ def choose(cfg, options, machine, fp, halo):
         budget = int(machine.vram_bytes if machine.vram_free_bytes is None else machine.vram_free_bytes)
         if machine.vram_beside_context_bytes is not None:
             budget = min(budget, int(machine.vram_beside_context_bytes))
-    band = max(1, autoplan.edge_band(cfg))
+    band = max(1, autoplan.edge_band(cfg, halo))
     limit = options.max_redundancy
     if limit is None:
         limit = autoplan.MAX_REDUNDANCY

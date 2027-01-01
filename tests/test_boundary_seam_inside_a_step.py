@@ -77,3 +77,21 @@ def test_a_child_made_from_a_history_takes_it_too(monkeypatch):
                                   output_steps=200)
     rows = _served(clock)
     np.testing.assert_allclose(rows[:, 1], rows[:, 0], rtol=0, atol=1e-3)
+
+
+def test_an_exact_parent_interval_makes_a_clock_on_python_3_11_too():
+    """A parent's strip hands its interval over as a Fraction, which Python before 3.12 cannot format with ``:g``."""
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    from gpuwm.offline_child_run import _child_boundary_clock
+
+    class Exact(Fraction):
+        def __format__(self, spec):
+            if spec:
+                raise TypeError("unsupported format string passed to Fraction.__format__")
+            return str(self)
+
+    cfg = SimpleNamespace(dt=5.0, grid_id=2)
+    clock = _child_boundary_clock(cfg, lbc_interval_seconds=Exact(15), steps=12, output_steps=6)
+    assert Fraction(clock.spec.step_ticks, clock.tick_den) == 5

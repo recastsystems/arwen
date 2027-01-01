@@ -87,17 +87,10 @@ def _load(path: Path):
 
 def _stamp(target, source, plan) -> int:
     """Overlap copy of one (…, ny, nx) field; returns the cells stamped."""
-    window = plan.window(source.shape)
-    if window is None:
-        return 0
-    (dst_j, src_j), (dst_i, src_i) = window
-    chunk = np.ascontiguousarray(source[..., src_j, src_i])
-    if hasattr(target, "__cuda_array_interface__"):
-        import cupy as cp
+    from gpuwm.core.nest_relocation import stamp_overlap
 
-        chunk = cp.asarray(chunk)
-    target[..., dst_j, dst_i] = chunk
-    return int((dst_j.stop - dst_j.start) * (dst_i.stop - dst_i.start))
+    window = plan.window(source.shape)
+    return 0 if window is None else stamp_overlap(target, source, window)
 
 
 def carry_ground(fields, stored, plan, names, own, checkpoint) -> dict:

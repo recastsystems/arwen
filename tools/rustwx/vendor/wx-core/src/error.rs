@@ -14,6 +14,10 @@ pub enum RustmetError {
     #[error("HTTP error: {0}")]
     Http(String),
 
+    /// The origin ignored Range and sent a complete HTTP 200 response.
+    #[error("HTTP error: {0}")]
+    RangeIgnored(String),
+
     /// A transfer the network ended: a connection that failed, reset or
     /// timed out, a body that broke off or came up short, or a 429 or 5xx
     /// that outlived every retry.  It renders exactly like `Http` so no

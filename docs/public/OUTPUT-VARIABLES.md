@@ -296,5 +296,5 @@ Hail diameter diagnostics: `HAIL_MAXK1`, `HAIL_MAX2D`, `HAIL_MAXK1_RUN` and
 `HAILCAST_DHAIL5` are in millimetres. See [maximum hail diameter](HAIL-DIAMETER.md)
 for the PSD criterion, supported distributions, history windows and verification.
 
-`enable_severe_diagnostics = true` adds thirteen fields of rotation, gust, lightning and hail:
+`enable_severe_diagnostics = true` adds fifteen fields of rotation, gust, lightning, hail and sea-level pressure:
 see [severe weather fields](SEVERE-WEATHER-FIELDS.md).

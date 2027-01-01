@@ -1944,6 +1944,7 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     # The boundary hydrometeor envelope (ARWEN item 10): read when the
     # forecast serves the root's ring, from the bound TOML; WRF has no key
     # for it, so the pair cannot spell it.
+    "nest_storm_start": "gpuwm/core/nest_startup.py, initialization at child activation",
     "lbc_hydrometeor_envelope_km": (
         "gpuwm/ingest/lateral_bc.py ring_cell_radius, the ring hold, and ring_motion_off_reason"),
     # The RUC snow energy closure (experimental): read by the forecast's land
@@ -2614,12 +2615,15 @@ def run_route_inputs(config_path, exp, *, raw, into=None, report=None):
 
     import tempfile
 
-    from gpuwm.companion_domains import renew_imported_wps
+    from gpuwm.companion_domains import grid_size_remedy, renew_imported_wps
     from gpuwm.fortran_namelist import read_namelist_text
 
     config_path = Path(config_path)
     renew_imported_wps(config_path)
     beside = route_input_paths(config_path)
+    remedy = grid_size_remedy(config_path, exp, beside["wps_namelist"])
+    if remedy:
+        raise HrrrRouteInputError(remedy)
     if all(path.is_file() for path in beside.values()):
         disagreeing = beside_root_disagreement(config_path, exp)
         if report is not None:

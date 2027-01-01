@@ -571,6 +571,9 @@ def log1pf(value, *, workers=None):
 # ------------------------------------------- the hydrometeor receipt (tools/grib1_bridge/src/real_receipts.rs)
 
 _ENTRIES.update({
+    "gpuwm_hrrr_labels_encode": [_P, _N, _P, _P],
+    "gpuwm_hrrr_labels_free": [_P, _N],
+    "gpuwm_hrrr_labels_decode": [ctypes.c_char_p, _N, _P, _N],
     "gpuwm_mask": [_U, _P, _U, _P, _U, ctypes.c_uint8, _P, _U, _N, _N],
     "gpuwm_mask_digest": [_U, _P, _U, _P, _U, ctypes.c_uint8, _N, _P, _P, _P, _N],
     "gpuwm_column_any_f32": [_P, _N, _N, _P, _N],
@@ -579,6 +582,34 @@ _ENTRIES.update({
     "gpuwm_real_hydrometeor_crosscheck": [_P] * 5 + [_N, _N, _P, _P, _N],
 })
 _TESTS = {"nonzero": 0, "equal": 1, "other": 2, "both": 3, "without": 4, "either": 5}
+
+
+def encode_hrrr_labels(labels) -> str:
+    """One C-order uint8 field as the canonical compressed text in the preparation receipt."""
+    if labels.dtype != np.uint8 or not labels.flags.c_contiguous:
+        raise ValueError("hydrometeor receipt labels require contiguous bytes")
+    text, size = _P(), _N()
+    _call("gpuwm_hrrr_labels_encode", labels.ctypes.data, labels.size, ctypes.byref(text), ctypes.byref(size),
+          allowed=())
+    try:
+        return ctypes.string_at(text, size.value).decode("ascii")
+    finally:
+        _call("gpuwm_hrrr_labels_free", text, size.value, allowed=())
+
+
+def decode_hrrr_labels(encoded: str, size: int):
+    """Only the declared number of label bytes may be written, even for a corrupt receipt."""
+    text = encoded.encode("utf-8")
+    out = np.empty(size, dtype=np.uint8)
+    code = _call("gpuwm_hrrr_labels_decode", text, len(text), out.ctypes.data, size, allowed=(2, 8, 9))
+    if code == 8:
+        raise ValueError("hydrometeor disposition label encoding is invalid")
+    if code == 9:
+        raise ValueError("hydrometeor disposition labels are not valid zlib data")
+    if code == 2:
+        raise ValueError("hydrometeor disposition label payload has the wrong length")
+    out.flags.writeable = False
+    return out
 
 
 def _mask_operands(test, first, second):
@@ -1996,6 +2027,7 @@ _ENTRIES.update({
     "gpuwm_copy_bytes": [_P, _P, _N, _N],
     "gpuwm_same_values": [_P, _P, _U, _N, _P, _N],
     "gpuwm_coordinate_span": [_P, _P, _P, _N, _P],
+    "gpuwm_grid_intersects_box": [_P, _P, _P, _N, _P, _P, _N],
 })
 
 
@@ -2071,6 +2103,17 @@ def same_values(a, b, *, workers=None) -> bool:
     _call("gpuwm_same_values", a.ctypes.data, b.ctypes.data, a.itemsize, a.size, ctypes.byref(same),
           _threads(workers, a.size))
     return bool(same.value)
+
+
+def grid_intersects_box(latitude, longitude, bounds, *, workers=None) -> bool:
+    """Whether any grid point lies in the closed (west, south, east, north) box."""
+    latitude, longitude = np.broadcast_arrays(latitude, longitude)
+    lat, lon = _ready(latitude), _ready(longitude)
+    west, south, east, north = bounds
+    hit = _U()
+    _call("gpuwm_grid_intersects_box", lat.ctypes.data, lon.ctypes.data, (_U * 2)(lat.itemsize, lon.itemsize),
+          lat.size, (_D * 4)(west, south, east, north), ctypes.byref(hit), _threads(workers, lat.size))
+    return bool(hit.value)
 
 
 def coordinate_span(latitude, longitude):
@@ -2153,6 +2196,9 @@ def minus(a, b):
 
 _ENTRIES.update({
     "gpuwm_nearest_donors": [_P, _N, _N, _P, _P],
+    "gpuwm_repair_category_seam": [_P, _P, _N, _P, _N, ctypes.c_int64, _P, _P],
+    "gpuwm_category_strip": [_P, ctypes.c_ssize_t, _N, _U, _U, _P, _N, _N, _U],
+    "gpuwm_repair_soil_void": [_P, _P, _N, _N, ctypes.c_int64, _N, _D, _P, _P, _N],
     "gpuwm_soil_columns_missing": [_P, _N, _N, _P, _N, _P, _N],
     "gpuwm_soil_columns_finish": [_P, _N, _N, _N, _P, _N, _P, _P, _P, _P, _N],
     "gpuwm_fraction_sums_off": [_P, _U, _N, _N, _P, _N],
@@ -2369,6 +2415,46 @@ def same_or_both_lost(one, other) -> bool:
     from gpuwm.ingest.field_formula import count
     return np.shape(one) == np.shape(other) and not count(
         "(one != other) & ((one == one) | (other == other))", one=np.asarray(one), other=np.asarray(other))
+
+
+def repair_category_seam(last, first, wet, water):
+    """The repaired land-use edge and the changed cells, in row and column order."""
+    last, first = (contiguous(field, np.int64) for field in (last, first))
+    if last.ndim != 2 or last.shape[1] != 2 or first.shape != (last.shape[0], 3):
+        raise ValueError("last must be (ny, 2) and first (ny, 3)")
+    last, first = duplicate(last), duplicate(first)
+    wet = np.asarray(sorted({int(v) for v in wet}), dtype=np.int64)
+    changes, count = np.empty((3 * len(last), 4), np.int64), _N()
+    _call("gpuwm_repair_category_seam", last.ctypes.data, first.ctypes.data, len(last),
+          wet.ctypes.data, wet.size, -1 if water is None else int(water), changes.ctypes.data, ctypes.byref(count),
+          allowed=())
+    names = ("nx", "1", "2")
+    return last, first, [(j, names[k], was, now) for j, k, was, now in changes[:count.value].tolist()]
+
+
+def category_strip(tile, strip, *, write=False):
+    """Transfer one tile edge to or from its int64 working array, preserving file byte order."""
+    if (tile.ndim != 2 or tile.shape != strip.shape or tile.dtype.kind not in "iu"
+            or tile.itemsize not in (1, 2, 4) or tile.strides[1] != tile.itemsize
+            or strip.dtype != np.int64 or not strip.flags.c_contiguous or not strip.flags.aligned
+            or not (tile if write else strip).flags.writeable or np.may_share_memory(tile, strip)):
+        raise ValueError("category strip needs separate integer tile rows and a matching int64 buffer")
+    _call("gpuwm_category_strip", tile.ctypes.data, tile.strides[0], tile.itemsize, tile.dtype.str[0] == ">",
+          tile.dtype.kind == "i", strip.ctypes.data, *strip.shape, int(write), allowed=())
+
+
+def repair_soil_void(west, east, water, min_rows, threshold, *, workers=None):
+    """Return owned strips and the soil repair counts at their shared date line."""
+    west, east = (contiguous(a, np.int64) for a in (west, east))
+    if west.ndim != 2 or east.shape != west.shape or west.shape[1] < 2:
+        raise ValueError("west and east must both be (ny, reach + 1)")
+    west, east = duplicate(west, workers=workers), duplicate(east, workers=workers)
+    counts, share = (_N * 3)(), _D()
+    _call("gpuwm_repair_soil_void", west.ctypes.data, east.ctypes.data, *west.shape,
+          int(water), min_rows, threshold, counts, ctypes.byref(share), _threads(workers, west.size))
+    nw, ne, filled = counts
+    info = None if not (nw or ne) else {"west": nw, "east": ne, "share": share.value, "filled": filled}
+    return west, east, info
 
 
 def soil_columns_missing(fractions, land, water, *, workers=None):

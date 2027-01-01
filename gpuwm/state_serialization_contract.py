@@ -29,6 +29,23 @@ def carried_wrf_muts(state):
     return state.existing_scratch(WRF_MUTS_SLOT)
 
 
+def strict_history_t(state):
+    """Strict mode: the T a domain's frame writes when it is not t_2, or ``None``.
+
+    WRF's history T is th_phy_m_t0, which only the input sets before the
+    first step; THM is t_2.  A WRF-file nest's adjust_tempqv and a parent's
+    initial feedback move t_2 but not th_phy_m_t0, so until the domain's
+    first step (no carried strict muts yet) T is the file's word
+    (gpuwm.ingest.wrfinput_nest_initial.finish_strict_nest_start).
+    """
+    start_t = getattr(state, "_wrf_start_history_t", None)
+    if start_t is not None and carried_wrf_muts(state) is None:
+        return start_t
+    # After the first step: th_phy_m_t0 where it parts from t_2, a
+    # parent's (gpuwm.core.nest_round_trip.th_phy_m_t0_after_step).
+    return getattr(state, "_wrf_th_phy_m_t0", None)
+
+
 def carried_wrf_mu_halo(state):
     """The produced boundary mass ring, excluding cold transport capacity."""
     if getattr(state, "_wrf_mass_carriers_cold", False):

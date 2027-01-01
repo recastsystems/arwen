@@ -224,9 +224,9 @@ def hrrr_start_decoder_extras(series, posting=None) -> tuple[str, ...]:
                 POSTING_SCHEDULE_NAME, read_replaced_json)
             record = read_replaced_json(Path(posting) / POSTING_SCHEDULE_NAME)
         else:
-            first = Path(series).read_text().splitlines()[0].split("\t")[1]
+            first = Path(series).read_text(encoding="utf-8").splitlines()[0].split("\t")[1]
             manifest = Path(first).parent / "fetch-manifest.json"
-            record = json.loads(manifest.read_text())
+            record = json.loads(manifest.read_text(encoding="utf-8"))
         fetched = record.get("native_extras") or ()
     except (OSError, IndexError, ValueError, AttributeError):
         pass

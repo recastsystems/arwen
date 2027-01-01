@@ -17,7 +17,7 @@ def _kernel(device_id):
     from gpuwm import numerics
     from gpuwm.certify.kernel_manifest import record_module
 
-    source = (Path(__file__).parents[1] / "core/kernels/nextgen_inundation.cu").read_text()
+    source = (Path(__file__).parents[1] / "core/kernels/nextgen_inundation.cu").read_text(encoding="utf-8")
     options = numerics.effective_options(("--std=c++17",))
     with cp.cuda.Device(device_id):
         module = cp.RawModule(code=source, options=options,

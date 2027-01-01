@@ -80,7 +80,7 @@ def main():
     args = parser.parse_args()
     receipt = build(args.source.resolve(), args.destination.resolve())
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
-    args.receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n')
+    args.receipt.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n', encoding="utf-8")
     print(json.dumps(receipt, indent=2, sort_keys=True))
 
 

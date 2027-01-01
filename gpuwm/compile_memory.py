@@ -190,7 +190,7 @@ def gate_pool(pool, workers: int, post, opened=None):
     waiting: collections.deque = collections.deque()      # (size, the caller's future, the call, compiled before?)
     returned: collections.deque = collections.deque()     # requests whose process died, until ``take_back``
     guard = threading.Lock()
-    state = {"closed": False, "dropped": False}
+    state = {"closed": False, "dropped": False, "draining": False}
     drained = threading.Event()
 
     def small_running() -> int:
@@ -248,6 +248,10 @@ def gate_pool(pool, workers: int, post, opened=None):
         except concurrent.futures.BrokenExecutor:
             if opened is None or state["dropped"] or main["reopened"] >= REOPENS:
                 raise
+            # Once the main pool changes, shutdown will only reach its replacement.
+            # Release the broken pool's manager now, while its weakref callback
+            # can still use multiprocessing (the module is gone at teardown).
+            main["shutdown"](wait=False)
             main["reopened"] += 1
             own = another(workers, f"pool {main['reopened']}")
             main.update(submit=own.submit, shutdown=own.shutdown, processes=apart[f"pool {main['reopened']}"][1])
@@ -314,12 +318,16 @@ def gate_pool(pool, workers: int, post, opened=None):
                 for job in [job for job in waiting if job[1].cancelled()]:
                     waiting.remove(job)
                 picked = next_job()
-                last = picked is None and state["closed"] and not waiting
+                last = picked is None and state["draining"] and not waiting
+                if last:
+                    state["draining"] = False  # later completions also post pumps
                 if picked is not None:
                     waiting.remove(picked)
             if last:   # not under ``guard``: closing takes the pool's lock, and a manager thread that holds it wants ``guard``
-                drained.set()
-                main["shutdown"](wait=False)
+                try:
+                    main["shutdown"](wait=False)
+                finally:
+                    drained.set()  # only now can the waiting caller enter shutdown(wait=True)
             if picked is None:
                 return
             size, outer, call, again = picked
@@ -364,6 +372,8 @@ def gate_pool(pool, workers: int, post, opened=None):
             if cancel_futures:
                 waiting.clear()
             left = bool(waiting)
+            if left:
+                state["draining"] = True
         for _, outer, _, again in dropped:
             if again:
                 outer.set_exception(concurrent.futures.BrokenExecutor("the compile's process died and the pool was closed"))

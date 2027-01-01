@@ -19,13 +19,13 @@ def run(config,forcing,outdir,*,proof=False,render=False,research_data_licence="
         coupler=prepare_coupler(cfg);grid,bathy=coupler.grid,coupler.bathymetry
     # A request points to one or more native extraction directories, allowing
     # wind reuse without duplicating a sibling's acquisition or editing it.
-    forcing=Path(forcing).resolve();request=json.loads(forcing.read_text())
+    forcing=Path(forcing).resolve();request=json.loads(forcing.read_text(encoding="utf-8"))
     licence=request.get('licence','')
     if licence not in ('CC0-1.0','public-domain') and (not licence or licence!=research_data_licence):raise ValueError('forcing data require --research-data-licence '+(licence or '<missing licence>'))
     streams=request.get('streams',[str(forcing.parent)])
     fields={};times=None;metadata=[]
     for stream in streams:
-        stream=(forcing.parent/stream).resolve();m=json.loads((stream/'manifest.json').read_text())
+        stream=(forcing.parent/stream).resolve();m=json.loads((stream/'manifest.json').read_text(encoding="utf-8"))
         if m['schema']!='gpuwm.ocean.forcing/v1':raise ValueError('forcing extraction schema mismatch')
         if times is None:times=m['times'];axes=(m['latitude'],m['longitude'])
         elif times!=m['times'] or axes!=(m['latitude'],m['longitude']):raise ValueError('forcing time/grid axes differ across streams')
@@ -96,7 +96,7 @@ def run(config,forcing,outdir,*,proof=False,render=False,research_data_licence="
         output_frames.append(frame);saved.append({'valid_time':utc(t),'statistics':stats})
         progress={'schema':'gpuwm.ocean.progress/v1','valid_time':utc(t),'coupling_steps':coupler.steps,
                   'wall_seconds':time.perf_counter()-start,'statistics':stats}
-        temporary=out/'progress.json.new';temporary.write_text(json.dumps(progress,indent=2))
+        temporary=out/'progress.json.new';temporary.write_text(json.dumps(progress,indent=2), encoding="utf-8")
         temporary.replace(out/'progress.json')
         print(json.dumps(progress),flush=True)
     diagnose(0,0.,times[0]);save(times[0],0)
@@ -116,7 +116,7 @@ def run(config,forcing,outdir,*,proof=False,render=False,research_data_licence="
         'source_label':request.get('source_label','Atmosphere-ocean coupling'),
         'nx':grid.nx,'ny':grid.ny,'latitude':str(Path(cfg['prepared'])/'latitude.bin'),'longitude':str(Path(cfg['prepared'])/'longitude.bin'),'wet':str(Path(cfg['prepared'])/'wet.bin'),
         'rows':str(Path(__file__).with_name('rows.json')),'frames':frames}
-    product_request=out/'products-request.json';product_request.write_text(json.dumps(products,indent=2))
+    product_request=out/'products-request.json';product_request.write_text(json.dumps(products,indent=2), encoding="utf-8")
     render_wall=0.
     if render:
         t=time.perf_counter();render_ocean(product_request);render_wall=time.perf_counter()-t
@@ -130,5 +130,5 @@ def run(config,forcing,outdir,*,proof=False,render=False,research_data_licence="
         'cuda_event_elapsed_seconds':cp.cuda.get_elapsed_time(device_start,device_end)/1000,
         'allocated_cuda_bytes':cp.get_default_memory_pool().total_bytes(),'frames':saved,'product_request':str(product_request),
         'source_manifests':[m['input_sha256'] for m in metadata]}
-    (out/'receipt.json').write_text(json.dumps(receipt,indent=2));print(json.dumps({k:v for k,v in receipt.items() if k!='frames'}))
+    (out/'receipt.json').write_text(json.dumps(receipt,indent=2), encoding="utf-8");print(json.dumps({k:v for k,v in receipt.items() if k!='frames'}))
     return out

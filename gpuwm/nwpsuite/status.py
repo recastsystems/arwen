@@ -32,9 +32,9 @@ def status_document(plan, root, *, now=None):
     root = Path(root)
     state = SuiteLedger(root).state()
     baseline_path = root / "baseline.json"
-    baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else {}
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else {}
     health_path = root / "box-health.json"
-    health = json.loads(health_path.read_text()) if health_path.exists() else {}
+    health = json.loads(health_path.read_text(encoding="utf-8")) if health_path.exists() else {}
     definitions = {row["id"]: row for row in plan["rows"]}
     def ancestors(row_id):
         found, pending = set(), [row_id]
@@ -60,7 +60,7 @@ def status_document(plan, root, *, now=None):
             out=str(Path(entry.get("work", "")) / "output"), work=entry.get("work", ""))
         from .bindings import resolve_context
         context = resolve_context(definition, dict(context, source=""))
-        return [json.loads(Path(p).read_text()) for p in expand(definition.get("score_files", []), context) if Path(p).is_file()]
+        return [json.loads(Path(p).read_text(encoding="utf-8")) for p in expand(definition.get("score_files", []), context) if Path(p).is_file()]
     rows = []
     behind_by_box = {}
     for row in plan["rows"]:
@@ -133,7 +133,7 @@ def status_document(plan, root, *, now=None):
             assigned = None
             marker = Path(entry.get("work", "")) / "admitted.txt"
             try:
-                assigned = json.loads(marker.read_text())["cards"]
+                assigned = json.loads(marker.read_text(encoding="utf-8"))["cards"]
             except (OSError, ValueError, KeyError):
                 pass
             occupancy.append({"row": entry["row"], "cycle": entry["cycle"], "cards": entry.get("cards", 0),
@@ -148,7 +148,7 @@ def status_document(plan, root, *, now=None):
     late = any((r["lag_seconds"] or 0) > 0 for r in rows)
     code = 2 if "halted" in phases else 1 if late or phases & {"source_behind", "skipped", "queued"} else 75 if "waiting" in phases else 0
     beat_path = root / "heartbeat.json"
-    beat = json.loads(beat_path.read_text()) if beat_path.exists() else {}
+    beat = json.loads(beat_path.read_text(encoding="utf-8")) if beat_path.exists() else {}
     stale = now - beat.get("updated_unix", 0) > 120
     if stale and code == 0:
         code = 1
@@ -161,7 +161,7 @@ def publish_status(plan, root, *, now=None):
     root = Path(root)
     document = status_document(plan, root, now=now)
     path = root / "status.json"
-    old = json.loads(path.read_text()) if path.exists() else {}
+    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     write_receipt_atomically(path, document)
     signature = lambda doc: (doc.get("state"), [(r["id"], r["state"]) for r in doc.get("rows", [])])
     if signature(old) != signature(document) and plan.get("on_state_change"):

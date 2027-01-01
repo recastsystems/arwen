@@ -68,7 +68,7 @@ class WaveModel:
         self.bounds = cp.zeros(self.nc, cp.float32)
         self.budgets = cp.zeros((self.ny, self.nx, self.nf, self.nd, 4), cp.float32)
         self.diagnostics = cp.empty((7, self.ny, self.nx), cp.float32)
-        source = Path(__file__).with_name("kernels.cu").read_text()
+        source = Path(__file__).with_name("kernels.cu").read_text(encoding="utf-8")
         from gpuwm.certify.kernel_manifest import record_module
         self.module = cp.RawModule(code=source, options=("--std=c++17", f"-DWAVES_DIRECTIONS={self.nd}"))
         record_module(f"gpuwm.ocean.waves:kernels:directions={self.nd}", source=source,

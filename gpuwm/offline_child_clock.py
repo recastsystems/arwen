@@ -129,7 +129,7 @@ class LiveSteps:
 
     def __init__(self, clock, child, cfg, stepper, *, unit: Fraction, dates=()):
         from gpuwm.core.adaptive_clock import AdaptiveClockDriver
-        from gpuwm.core.dycore import enable_wrf_cfl_recording, reset_wrf_cfl_recording, take_wrf_cfl
+        from gpuwm.core.dycore import enable_wrf_cfl_recording, reset_wrf_cfl_recording, take_adaptive_cfl
         from gpuwm.core.multihost import cfl_source
         from gpuwm.core.streaming import is_streaming
 
@@ -145,7 +145,7 @@ class LiveSteps:
             cfg=_Domain(int(cfg.grid_id), cfg), clock=clock, state=child, children=(), parent=None)
         tiles = stepper if is_streaming(stepper) else None
         self._driver = AdaptiveClockDriver(
-            SimpleNamespace(root=node, node=lambda grid_id: node), cfl_source=cfl_source(take_wrf_cfl),
+            SimpleNamespace(root=node, node=lambda grid_id: node), cfl_source=cfl_source(take_adaptive_cfl),
             tick_den=clock.tick_den,
             carrier_source=lambda grid_id: None if tiles is None else tiles.carrier_provenance(),
             map_factor_source=lambda grid_id: None if tiles is None else tiles.maximum_map_factor(),

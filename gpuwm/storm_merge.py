@@ -122,7 +122,7 @@ def _sha(path):
 
 
 def perturbation_row(table, row):
-    doc = json.loads(Path(table).read_text())
+    doc = json.loads(Path(table).read_text(encoding="utf-8"))
     if doc.get("schema") != PERTURBATION_SCHEMA:
         raise ValueError(f"{table}: not a {PERTURBATION_SCHEMA} table")
     rows = doc.get("rows") or {}
@@ -257,7 +257,7 @@ def run_merge(background, donor, output, *, valid_time, declaration, workers=Non
     if declaration.get("core_perturbation"):
         request["core_perturbation"] = perturbation_targets(declaration["core_perturbation"], valid_time)
     request_path = output.with_name(output.name + "-request.json")
-    request_path.write_text(json.dumps(request, indent=2) + "\n")
+    request_path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
     from gpuwm.ingest.preparation_workers import worker_environment
     completed = subprocess.run([str(binary), "--request", str(request_path)],
         env=worker_environment(workers), capture_output=True, text=True, encoding="utf-8", errors="replace")

@@ -149,12 +149,12 @@ def _ranked_causes(causes) -> tuple[list[str], int]:
     return shown, len(causes) - len(shown)
 
 
-def _hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def _image_hashes(paths):
+    """Hash one validated set of PNGs in file order, with fresh reads on each verification."""
+    if not paths:
+        return []
+    from gpuwm.io import files_ahead
+    return files_ahead.begin(paths).sums()[0]
 
 
 def _family(path: Path, root: Path, layout: str, families=None) -> str:
@@ -227,11 +227,11 @@ def publish_invocation(*, root: Path, engine: str, requested_spec: str,
     directory = root / ".render-receipts"
     directory.mkdir(parents=True, exist_ok=True)
     paths = list(dict.fromkeys(str(Path(fs_path(path, descend=True)).resolve()) for path in written))
+    images = [_output_path(root, name) for name in paths]
     rendered = []
-    for name in paths:
-        path = _output_path(root, name)
+    for path, digest in zip(images, _image_hashes(images), strict=True):
         rendered.append({"path": str(path), "family": _family(path, root, layout, families),
-                         "size_bytes": path.stat().st_size, "sha256": _hash(path)})
+                         "size_bytes": path.stat().st_size, "sha256": digest})
     invocation = {"schema": INVOCATION_SCHEMA, "id": uuid.uuid4().hex,
         "created_utc": datetime.now(timezone.utc).isoformat(), "output_root": str(root),
         "engine": engine, "requested_spec": str(requested_spec), "layout": layout,
@@ -413,6 +413,7 @@ def _summarize_documents(root: Path, documents, *, verify_images: bool) -> dict:
             if row not in section_fills:
                 section_fills.append(row)
     rendered = Counter()
+    images, expected = [], []
     for name, row in current.items():
         if verify_images:
             if _removed_since_published(row["path"]):
@@ -426,9 +427,13 @@ def _summarize_documents(root: Path, documents, *, verify_images: bool) -> dict:
                     "from disk; it is no longer counted"})
                 continue
             path = _output_path(root, row["path"])
-            if path.stat().st_size != row["size_bytes"] or _hash(path) != row["sha256"]:
+            if path.stat().st_size != row["size_bytes"]:
                 raise ValueError("A published PNG changed after its render receipt")
+            images.append(path)
+            expected.append(row["sha256"])
         rendered[row["family"]] += 1
+    if images and _image_hashes(images) != expected:
+        raise ValueError("A published PNG changed after its render receipt")
     # Whole products: a section's comma-separated level list is one family.
     from gpuwm.rustwx import product_spec_terms
     requested = list(dict.fromkeys(token for spec in specs for token in product_spec_terms(spec)))

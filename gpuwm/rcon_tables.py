@@ -95,7 +95,8 @@ def why_not_here() -> str | None:
     from gpuwm.thompson_density_tables import linux_build_gap
     # The source is downloaded for every build.  Breakage it closes: with a compiler here the refusal came from inside
     # the preparation, 76 s after the start, and not before it.
-    return linux_build_gap() or (f"a connection ({offline.ENV} is set)" if offline.on() else None)
+    # In particular, do not start WSL to look for a compiler for an offline build.
+    return f"a connection ({offline.ENV} is set)" if offline.on() else linux_build_gap()
 
 
 def join_shares(files: list[Path]) -> np.ndarray:

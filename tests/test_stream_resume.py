@@ -351,14 +351,25 @@ def _nested_metadata_source(base, *, name, workers=2, stamp="2026-10-04T00:00:00
     header_path = child / "prepared-cache/header.json"
     header = json.loads(header_path.read_text())
     header["created_utc"] = stamp
+    upgrade = (mutate or "").startswith("upgrade")
+    build = "d" if upgrade else "c"
+    backend = {"backend": "cpu", "bridge": {"sha256": build * 64, "abi_version": 2}}
+    header["metadata"]["user"]["mapping"] = {"preprocess_backend": backend}
+    if upgrade or mutate == "writer":
+        header["writer"]["gpuwm_version"] = "3.1.4+rebuilt"
+    if mutate == "upgrade-writer":
+        header["writer"]["format"] = "other"
     if mutate == "child-header":
         header["metadata"]["user"]["changed-science"] = True
+    from gpuwm.ingest.stream_resume import _digest
+    basis = {k: header[k] for k in ("schema", "identity", "metadata", "arrays", "payload_bytes")}
+    header["content_sha256"] = _digest(basis)
     header_path.write_text(json.dumps(header, sort_keys=True))
     static = write_native_static_cache(child / "native-static.npz", {"field": np.arange(4)})
     (child / "geometry-receipt.json").write_text(json.dumps({"cache": static, "geometry": {"nx": 2}}))
     child_receipt = {"schema": "gpuwm-native-domain-artifact-build-v1", "grid_id": 2,
         "parent_id": 1, "boundary_mode": "nested-parent-forced", "valid_time": "2026-10-04T00:00:00",
-        "artifacts": {"prepared_cache": {"content_sha256": receipt["content_sha256"],
+        "artifacts": {"prepared_cache": {"content_sha256": header["content_sha256"],
             "header_sha256": hashlib.sha256(header_path.read_bytes()).hexdigest()}, "static_cache": static},
         "input_preparation_seconds": float(workers)}
     child_receipt["preprocess_receipt"] = {
@@ -367,10 +378,18 @@ def _nested_metadata_source(base, *, name, workers=2, stamp="2026-10-04T00:00:00
             "bridge": {"sha256": "c" * 64}}}}
     if mutate == "child-receipt":
         child_receipt["undeclared-science"] = True
+    if mutate == "upgrade-child-content":
+        child_receipt["artifacts"]["prepared_cache"]["content_sha256"] = "0" * 64
+    if mutate == "upgrade-child-header":
+        child_receipt["artifacts"]["prepared_cache"]["header_sha256"] = "0" * 64
     if mutate == "child-implementation":
         child_receipt["preprocess_receipt"]["soil"]["preprocess_backend"]["bridge"]["sha256"] = "d" * 64
+    if mutate == "upgrade-child-name":
+        child_receipt["preprocess_receipt"]["soil"]["preprocess_backend"]["bridge"]["name"] = "other"
+    if upgrade:
+        child_receipt["preprocess_receipt"]["soil"]["preprocess_backend"]["bridge"]["sha256"] = "d" * 64
     (child / "receipt.json").write_text(json.dumps(child_receipt, sort_keys=True))
-    if mutate == "child-bytes":
+    if mutate in ("child-bytes", "upgrade-child-bytes"):
         payload = next((child / "prepared-cache").glob("*.npy"))
         payload.write_bytes(b"changed child payload")
     if mutate == "extra-payload":
@@ -381,27 +400,37 @@ def _nested_metadata_source(base, *, name, workers=2, stamp="2026-10-04T00:00:00
         "selection": {"backend": "cpu", "host_fit": {"available_bytes": workers * 1000}}}
     if mutate == "implementation":
         preprocessing["bridge"]["sha256"] = "b" * 64
+    if mutate == "upgrade-abi":
+        preprocessing["bridge"]["abi_version"] = 99
+    if upgrade or mutate == "bridge":
+        preprocessing["bridge"]["sha256"] = "b" * 64
+    if mutate == "upgrade-invalid-bridge":
+        preprocessing["bridge"]["sha256"] = "z" * 64
     proof_head = {**PROOF_HEAD, "preprocessing": preprocessing,
         "preprocessing_receipt_sha256": stream._canonical(preprocessing), "hierarchy_workers": workers}
     if mutate == "head-field":
         proof_head["undeclared-science"] = True
     proof_head["preprocessing_receipt_sha256"] = hashlib.sha256(
         proof_head["preprocessing_receipt_sha256"].encode()).hexdigest()
+    if mutate == "upgrade-root-digest":
+        proof_head["preprocessing_receipt_sha256"] = "0" * 64
     root_cache = "hierarchy-head/domains/d01/prepared-cache"
     writer = PreparedTreeWriter(staging=staging, output_root=base / name,
         identity={"source": "metadata-replay-test"}, cache_name=root_cache, chained=True)
     frames = StateBoundaryFrames(spec_bdy_width=5, spec_zone=1, relax_zone=4)
     frames.add_snapshot(snapshots[0], index=0)
     initial = _initial()
-    if mutate == "root-bytes":
+    if mutate in ("root-bytes", "upgrade-root-bytes"):
         initial.state.u += 1
     seconds = [0., 3600., 7200., 10800.]
     writer.write_head(initial_result=initial, met=_met(), forcing=frames,
+        metadata={"mapping_reports": {"f00": {"preprocess_backend": backend}}},
         lbc={"spec_bdy_width": 5, "spec_zone": 1, "relax_zone": 4,
              "schedule": list(map(list, zip(seconds, seconds[1:]))), "fields": frames.inventory},
         proof_head=proof_head, input_manifest_sha256="0" * 64,
         tree=domain_tree_head_fields(["d01", "d02"], root_cache=root_cache,
-            children_receipts={"d02": hashlib.sha256((child / "receipt.json").read_bytes()).hexdigest()}))
+            children_receipts={"d02": "0" * 64 if mutate == "upgrade-child-pin" else
+                               hashlib.sha256((child / "receipt.json").read_bytes()).hexdigest()}))
     for index in range(3):
         frames.add_snapshot(snapshots[index + 1], index=index + 1)
         writer.write_segment(index, frames.interval(index, _times(4)))
@@ -440,9 +469,36 @@ _nested_metadata_source(Path(sys.argv[1]),name="fresh",workers=8,stamp="2026-10-
     old._stop_heartbeat(final="stopped")
 
 
+@pytest.mark.parametrize("change", ["writer", "bridge", "upgrade"])
+def test_replay_after_upgrade_keeps_verified_prefix_and_records_fresh_bridge(tmp_path, monkeypatch, change):
+    old, original = _nested_metadata_source(tmp_path, name="original", stop_after=0)
+    prefix = tmp_path / "prefix"
+    try:
+        seal_prefix(original, 60, prefix)
+        monkeypatch.setenv(CONTINUATION_ENV, str(prefix))
+        monkeypatch.setenv("GPUWM_RESUME_UPGRADE", "1")
+        _, fresh = _nested_metadata_source(tmp_path, name="replay", mutate=change)
+        assert stream.read_head(fresh)["head_sha256"] == stream.read_head(prefix)["head_sha256"]
+        child = Path("hierarchy-head/domains/d02/prepared-cache/header.json")
+        assert (fresh / child).read_bytes() == (prefix / child).read_bytes()
+        receipt = json.loads((fresh / "boundary-stream/continuation-preparation.json").read_text())
+        expected = "a" if change == "writer" else "b"
+        assert receipt["fresh_producer"]["preprocessing"]["bridge"]["sha256"] == expected * 64
+        assert continue_prefix(prefix, fresh, poll_seconds=.01, timeout_seconds=60)["status"] == "PASS"
+        stream.verify_seal(prefix, head=stream.read_head(prefix))
+    finally:
+        old._stop_heartbeat(final="stopped")
+
+
 @pytest.mark.parametrize("mutation", ["child-header", "child-bytes", "child-receipt",
-    "child-implementation", "extra-payload", "head-field", "implementation", "root-bytes"])
+    "child-implementation", "extra-payload", "head-field", "implementation", "root-bytes",
+    "writer", "bridge", "upgrade", "upgrade-abi", "upgrade-child-name", "upgrade-writer",
+    "upgrade-child-bytes", "upgrade-root-bytes", "upgrade-invalid-bridge", "upgrade-child-pin",
+    "upgrade-root-digest", "upgrade-child-content", "upgrade-child-header"])
 def test_replay_metadata_never_hides_changed_scientific_data(tmp_path, monkeypatch, mutation):
+    monkeypatch.delenv("GPUWM_RESUME_UPGRADE", raising=False)
+    if mutation.startswith("upgrade-"):
+        monkeypatch.setenv("GPUWM_RESUME_UPGRADE", "1")
     old, original = _nested_metadata_source(tmp_path, name="original", stop_after=0)
     prefix = tmp_path / "prefix"
     seal_prefix(original, 60, prefix)

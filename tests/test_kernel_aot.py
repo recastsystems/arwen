@@ -41,6 +41,96 @@ def test_shipped_conditional_headers_bind_the_same_complete_trees_as_retained_im
         'hexcore.test', source, options, 'sm_120')[1] == 'header_tree_mismatch'
 
 
+def test_the_rows_of_two_cupy_releases_for_one_request_serve_both(tmp_path, monkeypatch):
+    """CuPy 14.1 and 14.2 ask in the same words over headers of their own: with the row of the first in front, every
+    install of the second compiled 42 kernels of the storm-scale roster at its first start."""
+    from gpuwm.kernel_dependencies import include_tree_dependencies
+    root = tmp_path / 'headers'
+    root.mkdir()
+    header, source, options = root / 'carray.h', '#include <carray.h>\n', ['-I' + str(root)]
+    rows = []
+    for release in (1, 2):
+        header.write_text(f'#define RELEASE {release}\n')
+        blob = b"\x7fELFrelease-%d" % release
+        rows.append(dict(row(), source=source, source_sha256=source_hash(source), options=options,
+                         include_trees=include_tree_dependencies(options, {}),
+                         cubin_base64=base64.b64encode(blob).decode(), cubin_sha256=hashlib.sha256(blob).hexdigest()))
+    pack(tmp_path, monkeypatch, rows)
+
+    def ask(release):
+        header.write_text(f'#define RELEASE {release}\n')
+        held = Pack(tmp_path / 'pack.json', identity={'compiler': 'test'})
+        found, reason = held.select('hexcore.test', source, options, 'sm_120')
+        return held.image(found) if found else reason
+
+    assert [ask(1), ask(2), ask(3)] == [b"\x7fELFrelease-1", b"\x7fELFrelease-2", 'header_tree_mismatch']
+
+
+@pytest.mark.parametrize("built_with, asked_with", [(b"\n", b"\r\n"), (b"\r\n", b"\n"), (b"\n", b"\n"),
+                                                    (b"\r\n", b"\r\n")], ids=["lf-crlf", "crlf-lf", "lf-lf", "crlf-crlf"])
+@pytest.mark.parametrize("row_sums", ["text", "as the files lie"])
+def test_the_same_headers_with_other_line_ends_serve_and_changed_ones_do_not(tmp_path, monkeypatch, built_with, asked_with,
+                                                                             row_sums):
+    """THE BREAKAGE (3.1.4): CuPy 14.2.0's Windows wheel holds its headers with CR LF, the Linux wheel with LF.  Every
+    image built over them was refused (header_tree_mismatch), and a Windows install compiled nearly all its kernels."""
+    from gpuwm.kernel_dependencies import include_tree_dependencies
+    root = tmp_path / 'headers'
+    (root / 'detail').mkdir(parents=True)
+    source, options = '#include <carray.h>\n', ['-I' + str(root)]
+
+    def lay(ends, value=b'1'):
+        for name, text in (('carray.h', b'#include "detail/value.h"\n#define TWO \\\n  2\n'),
+                           ('detail/value.h', b'#define VALUE ' + value + b'\n'), ('plain.h', b'#define PLAIN')):
+            (root / name).write_bytes(text.replace(b'\n', ends))
+
+    def reason():
+        return Pack(tmp_path / 'pack.json', identity={'compiler': 'test'}).select(
+            'hexcore.test', source, options, 'sm_120')[1]
+
+    lay(built_with)
+    trees = include_tree_dependencies(options, {}, source=source, equal_line_ends=row_sums == "text")
+    pack(tmp_path, monkeypatch, [dict(row(), source=source, source_sha256=source_hash(source), options=options,
+                                      include_trees=trees)])
+    lay(asked_with)
+    # A row summed as its files lay (up to 3.1.4) serves the same bytes, and the text with CR LF where it lay with LF.
+    served = row_sums == "text" or built_with == asked_with or built_with == b"\n"
+    assert reason() == (None if served else 'header_tree_mismatch')
+    lay(asked_with, value=b'2')
+    assert reason() == 'header_tree_mismatch'
+    lay(asked_with)
+    (root / 'added.h').write_bytes(b'#define ADDED 1' + asked_with)
+    assert reason() == 'header_tree_mismatch'
+
+
+def test_a_header_outside_the_folders_is_bound_by_its_text_too(tmp_path):
+    from gpuwm.kernel_dependencies import include_tree_dependencies
+    root, beside = tmp_path / 'headers', tmp_path / 'beside.h'
+    root.mkdir()
+    seen = {}
+    for ends, value in ((b"\n", b"1"), (b"\r\n", b"1"), (b"\r\n", b"2")):
+        (root / 'a.h').write_bytes(b'#include "../beside.h"' + ends)
+        beside.write_bytes(b'#define VALUE ' + value + ends)
+        seen[ends, value] = [include_tree_dependencies(['-I' + str(root)], {}, equal_line_ends=text) for text in (True, False)]
+    lf, crlf, changed = seen.values()
+    assert lf[0] == crlf[0] == lf[1] != changed[0]
+    assert len({str(one[1]) for one in seen.values()}) == 3
+
+
+def test_rows_summed_the_old_way_serve_the_windows_wheel_of_the_same_cupy():
+    """Rows up to 3.1.4 carry the sum of CuPy's main header folder as the Linux wheel's files lie."""
+    from gpuwm.kernel_pack import SAME_HEADERS, TEXT_SUMS, same_headers
+    windows, linux = next(iter(SAME_HEADERS.items()))
+    for old, text in TEXT_SUMS.items():
+        def trees(*sums):
+            return [{"tree_sha256": one} for one in sums]
+        for built in (trees(linux, old), trees(linux, text)):
+            assert same_headers(built, trees(windows, "as it lies"), trees(windows, text))
+            assert same_headers(built, trees(linux, text))
+            assert not same_headers(built, trees(windows, "as it lies"), trees(windows, "another text"))
+            assert not same_headers(built, trees(text)) and not same_headers(built, trees("another folder", text))
+        assert same_headers(trees(linux, old), trees(linux, old))
+
+
 def pack(tmp_path, monkeypatch, rows=None):
     write = pytest.importorskip("gpuwm.kernel_pack").write
     monkeypatch.delenv("GPUWM_AOT", raising=False)
@@ -240,7 +330,7 @@ def test_startup_companion_loads_exact_compiler_images(tmp_path, monkeypatch):
     assert held.select(extra['module_key'], 'changed', ['--fmad=false'], 'sm_120')[1] == 'source_hash_mismatch'
 
 
-def test_a_missing_windowed_pack_is_named_with_the_first_compiled_kernel_only(tmp_path, monkeypatch, capsys):
+def test_the_first_compiled_kernel_is_named_and_no_file_is_called_missing(tmp_path, monkeypatch, capsys):
     import sys
     from gpuwm import kernel_aot as aot
     from gpuwm.kernel_pack import write
@@ -258,7 +348,10 @@ def test_a_missing_windowed_pack_is_named_with_the_first_compiled_kernel_only(tm
     assert 'windowed' not in capsys.readouterr().err        # a run whose kernels are all there says nothing
     aot.count_compile('another source', 'kern.cu')
     said = capsys.readouterr().err
-    assert "no matching image for kernel 'kern.cu'" in said and 'no matching windowed kernel pack' in said
+    assert "kernel 'kern.cu'" in said and "has no ready image for this card" in said and "from the cache afterwards" in said
+    assert "missing" not in said and "windowed" not in said
+    aot.count_compile('a third source', 'kern.cu')
+    assert not capsys.readouterr().err
 
 
 def test_custom_pack_never_inherits_installed_startup_images(tmp_path, monkeypatch):

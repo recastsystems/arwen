@@ -358,7 +358,7 @@ def recover_analysis_publication(leg_root: str | Path, *, on_event=None) -> dict
     if not marker.exists() and not (leg / analysis_commit.COMMIT_NAME).exists():
         return None
     import json
-    payload = json.loads(marker.read_text()) if marker.is_file() else {}
+    payload = json.loads(marker.read_text(encoding="utf-8")) if marker.is_file() else {}
     if payload.get('schema') == PUBLICATION_MARKER_SCHEMA:
         raise ValueError(f'{marker}: this legacy publication lacks member byte identities and its method receipt. '
                          'Preserve the analyses and restore their original complete receipt before recovery.')

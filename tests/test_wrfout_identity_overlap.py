@@ -36,8 +36,30 @@ def _inventory(paths, writers):
     return runtime._frame_records(paths)
 
 
+@pytest.fixture
+def one_clock_tick(monkeypatch):
+    """A hard link or a rewrite can share ctime with the preceding write."""
+    from dataclasses import replace
+    from gpuwm import file_digest
+    revision = output_identity._revision
+    state = file_digest._state
+
+    def same_tick(handle):
+        return replace(revision(handle), changed_ns=1, stat_ctime_ns=1)
+
+    def same_ctime(path):
+        row = state(path)
+        return (*row[:4], 1, *row[5:])
+
+    monkeypatch.setattr(output_identity, "_revision", same_tick)
+    monkeypatch.setattr(file_digest, "_state", same_ctime)
+
+
+@pytest.mark.parametrize("coarse", [False, True])
 def test_native_completion_preserves_bytes_and_avoids_final_payload_read(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, request, coarse):
+    if coarse:
+        request.getfixturevalue("one_clock_tick")
     fields = {"T": np.full((1, 1, 1), 271.5, np.float32)}
     reference = tmp_path / "reference"
     with WrfoutWriter(reference, nx=1, ny=1, nz=1, dx=1., dy=1.,
@@ -283,8 +305,11 @@ def test_cancellation_after_hash_never_exposes_final_history(tmp_path, monkeypat
     assert set(tmp_path.iterdir()) == {tmp_path / ".quarantine"}
 
 
+@pytest.mark.parametrize("coarse", [False, True])
 def test_temp_mutation_after_hash_with_restored_mtime_never_publishes(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, request, coarse):
+    if coarse:
+        request.getfixturevalue("one_clock_tick")
     capture = output_identity.completed_file_record
     completed = []
     modified = []

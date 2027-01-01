@@ -14,7 +14,7 @@ class Host480Twin:
         self.call = self.library.urban480_host
         self.call.argtypes = [ctypes.c_void_p]*5+[ctypes.c_int]
         self.call.restype = None
-        self.schema = json.loads((Path(__file__).resolve().parents[1]/"data/urban/oracle/ucm480/schema.json").read_text())["arguments"]
+        self.schema = json.loads((Path(__file__).resolve().parents[1]/"data/urban/oracle/ucm480/schema.json").read_text(encoding="utf-8"))["arguments"]
 
     def run_columns(self,params,inputs,state,*,generation=None):
         params = water_balance_params(params,generation)

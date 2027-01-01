@@ -64,6 +64,10 @@ FORMS = {
                                    (STEP, *words(
                                        "test_fused_finish_layout_gpu.py::test_finish_grid_limits_match_separate_launches",
                                        "test_fused_finish_layout_gpu.py::test_dry_stage_with_or_without_physics"))),
+    "Joined launches in a flat world": Form(
+        ("GPUWM_FLAT_FAST",), "the launches without map factors in a world that has none", "asked", (),
+        "The mapped launches multiply by ones and round differently. Compared on 50 minutes of a storm, by its rain, cloud "
+        "and updraughts; no test holds that."),
     "ArWen+ mixing": Form(("core/arwen_plus_mixing.py", "ARWEN_PLUS_MIXING"),
                           "smag2d.cu's Smagorinsky mixing and diff6.cu's sixth-order filter, a launch an operator and a field",
                           "plain", (MIXING, *words("test_mix_scalars_shared_gpu.py::test_shared_words",
@@ -133,10 +137,18 @@ FORMS = {
                          "plain", (MICRO, ("columns", "test_tempo_gfs_trace_rain.py::"
                                            "test_arwen_plus_columns_keep_the_fall_speed_of_an_emptied_evaporating_level"))),
     "FAST_SBM in parts": Form(
-        ("core/fast_sbm_condense.py", "core/kernels/fast_sbm_cells.cuh", "core/kernels/fast_sbm_condense.cuh",
+        ("core/fast_sbm_condense.py", "core/fast_sbm_room.py", "core/kernels/fast_sbm_cells.cuh", "core/kernels/fast_sbm_condense.cuh",
          "core/kernels/fast_sbm_condense_fast.cuh", "core/kernels/fast_sbm_nucl_fast.cuh", "core/kernels/fast_sbm_sure.cuh"),
         "fast_sbm_driver.cuh's walk over whole columns, with its binary64 collisions, nucleation and condensation", "scheme",
         words("test_fast_sbm_cells.py::test_every_word_is_the_one_of_the_walk_over_columns")),
+    "FAST_SBM in 32 bits": Form(
+        ("core/kernels/fast_sbm_coll_short.cuh", "core/kernels/fast_sbm_cond_short.cuh", "core/kernels/fast_sbm_nucl_short.cuh"),
+        "the binary64 collisions, condensation and activation of the parts", "plain",
+        (("columns", "test_fast_sbm_short.py::test_the_32_bit_forms_do_what_one_bit_in_the_start_does"),)),
+    "FAST_SBM transport in groups": Form(
+        ("core/fast_sbm_groups.py", "core/fast_sbm_transport.py", "core/kernels/fast_sbm_transport.cu"),
+        "the bins in the joined scalar launches, stage after stage", "scheme",
+        words("test_fast_sbm_transport.py::test_a_step_ends_in_the_words_of_the_ordinary_route")),
     "Sparse NSSL launches": Form(
         ("core/nssl2_fast.py",),
         "ordinary gather, fallout, GS, condensation, radius calculation and scatter", "plain",
@@ -151,6 +163,7 @@ FORMS = {
                      (("columns", "test_small_fast_forms_gpu.py::test_the_hailstones"),
                       *words("test_hail_diagnostic.py::test_one_stone_a_thread_gives_the_ordinary_launchs_bits"))),
     # -- land, boundary layer, convection --------------------------------------------------------------------------
+    # The same test holds the column in a few passes (core/kernels/shinhong_480_one_pass.cu) to the ordinary words.
     "Resident Shin-Hong 4.8 sweep": Form(
         ("core/kernels/fast/shinhong_480.cu.diff",), "shinhong.cu and shinhong_480.cu", "scheme",
         words("test_shinhong_storm_gpu.py::test_storm_column_words")),
@@ -275,8 +288,11 @@ UNEXPLAINED = {
     "core/ruc_fused.py": 1, "core/tempo_fast.py": 26, "core/thompson_f32.py": 1,
     # Fast SBM: the storm columns of its own tests, counted when its parts came in.
     "core/kernels/fast_sbm_cells.cuh": 21,
-    "core/kernels/fast_sbm_condense.cuh": 16,
+    "core/kernels/fast_sbm_condense.cuh": 9,
+    # Its 32-bit forms: numbers that are not finite, hail left out, and cells both forms hand to the 64-bit routine.
+    "core/kernels/fast_sbm_coll_short.cuh": 18, "core/kernels/fast_sbm_cond_short.cuh": 36, "core/kernels/fast_sbm_nucl_short.cuh": 12,
     "core/kernels/fast_sbm_condense_fast.cuh": 64,
     "core/kernels/fast_sbm_nucl_fast.cuh": 38,
     "core/kernels/fast_sbm_sure.cuh": 37,
+    "core/kernels/fast_sbm_transport.cu": 6,
 }

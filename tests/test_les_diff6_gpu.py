@@ -107,10 +107,13 @@ def test_les_diff6_words(monkeypatch, nz, ny, nx, count, km, slope, form):
     np.testing.assert_array_equal(src.get().view("u4"), signed)
 
 
-@pytest.mark.parametrize("nz,ny,nx", [(64, 7, 7), (64, 15, 36), (64, 51, 130), (80, 27, 65), (128, 15, 36), (320, 15, 36)])
+@pytest.mark.parametrize("nz,ny,nx,km", [
+    (64, 7, 7, 2), (64, 15, 36, 2), (64, 51, 130, 2), (80, 27, 65, 2), (128, 15, 36, 2), (320, 15, 36, 2),
+    # beside a boundary-layer scheme (km_opt = 4): any depth, and no turbulence energy
+    (30, 27, 65, 4), (40, 51, 130, 4), (60, 15, 36, 4), (64, 51, 130, 4)])
 @pytest.mark.parametrize("form", ["wrf_461", "noaa_wrf39"])
 @pytest.mark.parametrize("slope", [0, 1])
-def test_joined_rows_words(monkeypatch, nz, ny, nx, slope, form):
+def test_joined_rows_words(monkeypatch, nz, ny, nx, km, slope, form):
     """Wind, theta and TKE in one launch leave the words of the five general launches, high faces included."""
     import cupy as cp
     from gpuwm import numerics
@@ -124,11 +127,13 @@ def test_joined_rows_words(monkeypatch, nz, ny, nx, slope, form):
     monkeypatch.setattr(dycore, "WRF_EXACT", False)
     monkeypatch.setattr(dycore, "BIGSTEP_ENABLED", False)
     cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=100., dy=100., dt=.4, ztop=20000., run_seconds=4.,
-                    mp_physics=18, moist=True, use_theta_m=1, diff_opt=2, km_opt=2, bl_pbl_physics=0, specified=True,
+                    mp_physics=18 if km == 2 else 8, moist=True, use_theta_m=1, diff_opt=2 if km == 2 else 1, km_opt=km,
+                    bl_pbl_physics=0 if km == 2 else 11, specified=True,
                     spec_zone=1, diff_6th_opt=2, diff_6th_slopeopt=slope, diff_6th_factor=.12,
                     diff_6th_form=form, diff_6th_factor2=.04 if form == "noaa_wrf39" else None)
     if not les_fast.wide_filter():
         pytest.skip("the five rows were not compared in one launch on this card and compiler")
+    monkeypatch.setattr(dycore, "DomainState", SimpleNamespace)
     padded = {} if form == "noaa_wrf39" else None
     ground = _terrain(nz, ny, nx, 100.)
     if nx >= 36:
@@ -144,7 +149,8 @@ def test_joined_rows_words(monkeypatch, nz, ny, nx, slope, form):
                         msfv=on_card(rng.uniform(.62, 1.38, (ny + 1, nx))), phb=on_card(ground))
     mu = on_card(rng.uniform(7.2e4, 9.5e4, (ny, nx)))
     kinds = (("smag_ru", "x", (nz, ny, nx + 1)), ("smag_rv", "y", (nz, ny + 1, nx)), ("smag_rw", "z", (nz + 1, ny, nx)),
-             ("smag_rth", "", (nz, ny, nx)), ("smag_rtke", "", (nz, ny, nx)))
+             ("smag_rth", "", (nz, ny, nx)), ("smag_rtke", "", (nz, ny, nx)))[:5 if km == 2 else 4]
+    assert les_diff6.beside_a_boundary_layer(s, cfg) is (km == 4)
     for tiny in (False, True):
         rows, expected, before = [], {}, {}
         for i, (slot, stag, dims) in enumerate(kinds):

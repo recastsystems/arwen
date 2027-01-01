@@ -449,6 +449,37 @@ def test_worker_gate_uses_the_battery_python_without_shell_expansion(monkeypatch
     assert result.verdict == "PASSED"
 
 
+@pytest.mark.parametrize("build_status", [0, 101])
+def test_tui_gate_provides_its_own_static_fields_library(monkeypatch, tmp_path, build_status):
+    runner = _runner()
+    entry = next(e for e in _entries() if e.package == "arwen-tui")
+    calls = []
+    target = tmp_path / "native tests"
+    monkeypatch.setenv("GPUWM_STATIC_BRIDGE", "stale-library")
+
+    def invoke(argv, *, cwd, env, **kwargs):
+        calls.append((argv, cwd, env))
+        if argv[1] == "build":
+            return subprocess.CompletedProcess(argv, build_status, "static-fields build log")
+        return subprocess.CompletedProcess(argv, 0, "test result: ok. 18 passed; 0 failed; 0 ignored\n")
+
+    monkeypatch.setattr(runner.subprocess, "run", invoke)
+    result = runner.run_entry(entry, target_dir=target, cargo="cargo")
+    args, cwd, env = calls[0]
+    assert args == ["cargo", "build", "--locked", "--offline", "-p", "static-fields", "--lib"]
+    assert cwd == REPOSITORY_ROOT / "tools/rustwx"
+    if build_status:
+        assert len(calls) == 1 and result.verdict == "FAILED"
+        assert "static-fields build log" in result.output
+        return
+    test, _, test_env = calls[1]
+    assert test[1] == "test" and result.verdict == "PASSED"
+    build = Path(env["CARGO_TARGET_DIR"])
+    assert target in build.parents and build != Path(test_env["CARGO_TARGET_DIR"])
+    from gpuwm.static.rust_bridge import library_names
+    assert Path(test_env["GPUWM_STATIC_BRIDGE"]) == build / "debug" / library_names()[0]
+
+
 def test_a_failed_entry_names_its_failing_tests_and_keeps_the_full_output(
         monkeypatch, tmp_path):
     """A failed gate that cannot name its failing tests is a defect.
@@ -894,9 +925,12 @@ def test_overlapping_rows_of_different_workspaces_never_share_a_target_folder(tm
     ("can't find crate for rayon"). Overlapping rows get one folder per workspace; serial shards keep one."""
     from types import SimpleNamespace
     runner = _runner()
-    seen = []
+    seen, bridges = [], []
     def invoke(argv, **kwargs):
-        seen.append((kwargs['cwd'], kwargs['env']['CARGO_TARGET_DIR']))
+        # The CLI's static-fields build runs concurrently with the Rustwx
+        # test rows too. It must have a target of its own on both systems.
+        calls = bridges if argv[1] == 'build' else seen
+        calls.append((kwargs['cwd'], kwargs['env']['CARGO_TARGET_DIR']))
         return SimpleNamespace(returncode=0, stdout='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;\n')
     monkeypatch.setattr(runner.subprocess, 'run', invoke)
     entries = [e for e in _entries() if e.shard == runner.BATTERY_SHARD]
@@ -909,6 +943,8 @@ def test_overlapping_rows_of_different_workspaces_never_share_a_target_folder(tm
         assert Path(folder).parent == tmp_path / 'target' / 'ws'
     assert all(len(cwds) == 1 for cwds in folders.values()), 'two workspaces share one overlapping target folder'
     assert len(folders) == len({cwd for cwd, _ in seen}) > 1
+    assert bridges == [(REPOSITORY_ROOT / 'tools/rustwx', str(tmp_path / 'target' / 'ws' / 'tui-static'))]
+    assert bridges[0][1] not in folders
     seen.clear()
     runner.run_entry(entries[0], target_dir=tmp_path / 'target', cargo='cargo')
     assert seen == [(REPOSITORY_ROOT / entries[0].workspace, str(tmp_path / 'target'))]

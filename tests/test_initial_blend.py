@@ -13,6 +13,7 @@ import pytest
 from gpuwm.initial_blend import (BlendRefusal, blend_row, blend_weights, check_domain, clamped_grid, edge_factor,
                                  inside_distance_km, lid_factor, smoothstep)
 from gpuwm.initial_source import boundary_fetch_request, initial_fetch_request, initial_source_inside
+from conftest import requires_cupy
 
 ROW = blend_row("hrrr-gfs")
 WIDTH = 5
@@ -255,6 +256,7 @@ def test_arrays_that_share_memory_are_blended_one_after_another(monkeypatch):
     assert shared.tobytes() == twice.tobytes()      # b read what a wrote, as the one-by-one loop does
 
 
+@requires_cupy
 def test_a_nested_run_with_a_separate_start_is_refused_by_name_at_both_doors(tmp_path, monkeypatch, capsys):
     """Breakage: `gpuwm domain --initial-source hrrr-gfs` with a nest was written without a word, and the run then
     stopped with "MAPPED SOURCE single-domain adapter received 2 domains; use validate_native_lambert_contracts"."""

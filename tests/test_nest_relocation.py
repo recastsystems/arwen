@@ -180,6 +180,31 @@ def test_moved_transplant_is_bitwise_on_the_overlap_and_untouched_outside():
                               cold[name][..., keep:].view(np.uint32)), name
 
 
+def test_host_relocation_copies_moist_theta_and_staggered_fields_by_native_rows(monkeypatch):
+    from gpuwm.ingest import host_arrays
+
+    old, new = _ramp_state(), _ramp_state(offset=1000.)
+    old.thp0, new.thp0 = old.thp.copy(), new.thp.copy()
+    old.use_theta_m = new.use_theta_m = 1
+    old.thp0.view("u4")[:, 1, 7:9] = [0x80000000, 0x7fc00012]
+    names = (*_ATTRS, "thp0")
+    expected = {name: getattr(new, name).copy() for name in names}
+    for name in names:
+        expected[name][..., 3:, :-6] = getattr(old, name)[..., :-3, 6:]
+    copied = []
+    carry = host_arrays.carry_window
+
+    def record(target, source, window):
+        copied.append(id(target))
+        return carry(target, source, window)
+
+    monkeypatch.setattr(host_arrays, "carry_window", record)
+    transplant_overlap(source_state=old, target_state=new, plan=_plan(di=2, dj=-1))
+    assert set(copied) == {id(getattr(new, name)) for name in names}
+    for name in names:
+        assert getattr(new, name).tobytes() == expected[name].tobytes()
+
+
 def test_the_overlap_check_fails_under_a_wrong_shift():
     """The instrument's negative control: a shift of the wrong sign must
     NOT satisfy the same equality the correct one does."""

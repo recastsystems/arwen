@@ -99,7 +99,7 @@ def test_no_matching_windowed_pack_keeps_other_images(monkeypatch, locations, ca
     assert compiler.compile_using_nvrtc(SOURCE, OPTIONS, filename="window.cu") == (b"compiled", None)
     assert aot.bridge_counts() == {"aot": 1, "jit": 1}
     lines = capsys.readouterr().err.splitlines()
-    assert len(lines) == 1 and IDENTITY["nvrtc_package"] in lines[0] and locations[0].name in lines[0]
+    assert len(lines) == 1 and IDENTITY["nvrtc_package"] in lines[0] and "missing" not in lines[0]
     assert "compile through NVRTC on first use" in lines[0]
 
 

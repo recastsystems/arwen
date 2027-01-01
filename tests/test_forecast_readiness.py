@@ -1,5 +1,5 @@
 """Cold proof reuse must not hide changed headers or failed execution."""
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import json
 import sys
@@ -65,6 +65,28 @@ def test_damaged_image_requires_cold_compile(monkeypatch, tmp_path):
         result = ready.run("probe", root=tmp_path)
     assert result["readiness_cache"] == "bound-cold"
     assert calls[0] != calls[1]
+
+
+def test_windows_inventory_replaces_the_old_proof_once(monkeypatch, tmp_path):
+    _, calls = _setup(monkeypatch)
+    relative_to = Path.relative_to
+
+    def windows_relative(path, *args, **kwargs):
+        relative = relative_to(path, *args, **kwargs)
+        return PureWindowsPath(relative) if path.suffix == ".cubin" else relative
+
+    monkeypatch.setattr(Path, "relative_to", windows_relative)
+    first = ready.run("probe", root=tmp_path)
+    marker = tmp_path / "readiness" / first["readiness_key"] / "ready.json"
+    row = json.loads(marker.read_text(encoding="utf-8"))
+    assert list(row["files"]) == ["cupy/image.cubin"]
+    # A proof written before the separator fix must earn reuse from a cold run.
+    row["files"] = {r"cupy\image.cubin": row["files"]["cupy/image.cubin"]}
+    marker.write_text(json.dumps(row), encoding="utf-8")
+    with pytest.warns(RuntimeWarning, match="rejected"):
+        assert ready.run("probe", root=tmp_path)["readiness_cache"] == "bound-cold"
+    assert ready.run("probe", root=tmp_path)["readiness_cache"] == "bound-warm"
+    assert calls[0] != calls[1] == calls[2]
 
 
 def test_failed_run_does_not_publish_readiness(monkeypatch, tmp_path):

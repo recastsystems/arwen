@@ -303,18 +303,11 @@ def test_ice_on_land_of_an_older_checkpoint_is_said_once(monkeypatch, tmp_path, 
     assert capfd.readouterr().err == ""
 
 
-def test_a_ground_an_older_filter_took_back_is_kept_unless_told():
-    assert nest_ground.OLDER_FILTERS_GROUND == "kept"
-
-
-@pytest.mark.parametrize("does", ["kept", "given"])
 @pytest.mark.parametrize("filtered, taken_back", [(True, True), (True, False), (False, True)])
-def test_a_ground_an_older_filter_took_back_is_named_and_given_again_when_told(
-        integrator, tmp_path, capfd, monkeypatch, filtered, taken_back, does):  # noqa: F811
+def test_a_ground_an_older_filter_took_back_is_named_and_given_again(
+        integrator, tmp_path, capfd, monkeypatch, filtered, taken_back):  # noqa: F811
     """Before, nothing was said, and height and base of the outer domain stayed apart for the rest of the forecast."""
-    monkeypatch.setattr(nest_ground, "OLDER_FILTERS_GROUND", does)
-    named = filtered and taken_back
-    again = named and does == "given"
+    again = filtered and taken_back
     dexp = _experiment()
     model, runner = _tree(dexp)
     own = {name: value.copy() for name, value in model.node(1).state._setup_feedback_base.items()}
@@ -339,9 +332,8 @@ def test_a_ground_an_older_filter_took_back_is_named_and_given_again_when_told(
     model, runner = _carry_on(dexp, path)
     said = capfd.readouterr().err
     assert (model.node(2).coupler._wrf_base_fed_back is None) is again
-    assert said.count("the ground of d01 under d02 is off by up to") == int(named)
+    assert said.count("the ground of d01 under d02 is off by up to") == int(again)
     assert said.count("d02 sets it right with the first step") == int(again)
-    assert said.count("a new start gives the right ground") == int(named and not again)
     assert (apart(model.node(1).state) > nest_ground.GROUNDS_APART) is taken_back
     model.node(2).coupler.give_ground(model.node(2))            # what the next feedback does first
     assert (apart(model.node(1).state) > nest_ground.GROUNDS_APART) is (taken_back and not again)

@@ -10,6 +10,7 @@ use std::time::Instant;
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 
 use crate::gpu::GpuPost;
+use crate::tiles::{BYTES, Tile};
 
 use super::{ColumnState, NPLANES, SevereFields};
 
@@ -65,19 +66,29 @@ impl<'g> SevereGpu<'g> {
         self.g.memory().map_err(err("memory info"))
     }
 
-    /// Device bytes one frame needs (inputs, outputs and the f64 keep planes).
+    fn words(nz: usize) -> usize {
+        6 * nz + 2 * (nz + 1) + 7 + NPLANES + 2 * KEEP_PLANES
+    }
+
+    /// Device working set of one strip, including f64 keep planes.
     pub fn bytes_needed(state: &ColumnState<'_>) -> usize {
-        let n = state.ncell;
-        let nz = state.nz;
-        4 * (6 * nz * n + 2 * (nz + 1) * n + 7 * n + NPLANES * n) + 8 * KEEP_PLANES * n
+        (4 * state.ncell * Self::words(state.nz)).min(BYTES)
     }
 
     pub fn compute(&self, state: &ColumnState<'_>) -> Result<(SevereFields, GpuTiming), GpuError> {
         state.validate().map_err(|e| GpuError(e.0))?;
+        let mut timing = GpuTiming::default();
+        let planes = Tile::map(state.ncell, Self::words(state.nz), |tile| {
+            self.compute_tile(state, tile, &mut timing)
+        })?;
+        Ok((SevereFields { ncell: state.ncell, planes }, timing))
+    }
+
+    fn compute_tile(&self, state: &ColumnState<'_>, tile: Tile, timing: &mut GpuTiming) -> Result<Vec<f32>, GpuError> {
         let s = self.g.stream();
-        let n = state.ncell;
+        let n = tile.cells;
         let t0 = Instant::now();
-        let up = |v: &[f32], what: &'static str| s.clone_htod(v).map_err(err(what));
+        let up = |v: &[f32], what: &'static str| s.clone_htod(tile.pack(v).as_ref()).map_err(err(what));
         let p = up(state.p, "upload p")?;
         let tk = up(state.tk, "upload tk")?;
         let r = up(state.r, "upload r")?;
@@ -133,13 +144,9 @@ impl<'g> SevereGpu<'g> {
         let planes = s.clone_dtoh(&out).map_err(err("download outputs"))?;
         s.synchronize().map_err(err("synchronize after download"))?;
         let t3 = Instant::now();
-        Ok((
-            SevereFields { ncell: n, planes },
-            GpuTiming {
-                upload: (t1 - t0).as_secs_f64(),
-                kernels: (t2_ - t1).as_secs_f64(),
-                download: (t3 - t2_).as_secs_f64(),
-            },
-        ))
+        timing.upload += (t1 - t0).as_secs_f64();
+        timing.kernels += (t2_ - t1).as_secs_f64();
+        timing.download += (t3 - t2_).as_secs_f64();
+        Ok(planes)
     }
 }

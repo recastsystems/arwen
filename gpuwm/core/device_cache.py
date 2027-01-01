@@ -4,6 +4,8 @@ from contextvars import copy_context
 from functools import lru_cache, wraps
 from threading import RLock, Thread, local
 
+from gpuwm.numerics import peek as _numerics_mode
+
 
 @lru_cache(maxsize=1)
 def _install_prebuilt_images():
@@ -102,7 +104,7 @@ def _beside_the_recording(cp, read):
 
 
 def cuda_cache(*, maxsize=None, stream=False, ready=False):
-    """Add the current device, and optionally stream, to a factory's key.
+    """Key kernels and their tables by device and numerics, scratch by device and stream.
 
     Factories execute under a lock so first-use callers cannot publish two
     owners. The lock never covers kernel launches by consumers. CuPy is
@@ -133,8 +135,12 @@ def cuda_cache(*, maxsize=None, stream=False, ready=False):
         def call(*args, **kwargs):
             import cupy as cp
             _install_prebuilt_images()
+            # A process normally keeps one mode. Mixed-mode tests can switch it
+            # between two calls with identical arguments. MSKF's fast aerosol
+            # kernel takes an extra pointer that the strict launch omits.
+            # Tables can belong to a compiled module's constant memory.
             owner = (int(cp.cuda.Device().id),
-                     int(cp.cuda.get_current_stream().ptr) if stream else None)
+                     int(cp.cuda.get_current_stream().ptr) if stream else _numerics_mode())
             keywords = tuple(kwargs.items())
             key = (owner, args, keywords)
             if ready:

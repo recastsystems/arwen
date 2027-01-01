@@ -391,7 +391,7 @@ class Writer:
                         "output_snapshot_ms": snapshot_ms, "checkpoint": checkpoint,
                         "products": products, "output_total_ms": (time.perf_counter()-start)*1000,
                         "output_scope": "GPU capture launches per step; D2H and Rust I/O only at finish"})
-        (self.outdir / "receipt.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
+        (self.outdir / "receipt.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         return receipt
 
 

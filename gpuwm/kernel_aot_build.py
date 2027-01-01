@@ -93,9 +93,10 @@ def compile_entry(row, arch):
     from gpuwm.kernel_dependencies import include_roots, include_tree_dependencies
     if include_roots(options):
         # What this compile can open (the source and the headers it may name),
-        # so the image also applies beside unnamed CUDA library headers.
+        # so the image also applies beside unnamed CUDA library headers, by its text,
+        # so it applies to the same headers with the line ends of a Windows wheel.
         shipped["include_trees"] = include_tree_dependencies(options, _HEADER_SNAPSHOTS,
-                                                             source=row["source"])
+                                                             source=row["source"], equal_line_ends=True)
     return {**shipped, "arch": arch, "cubin_sha256": hashlib.sha256(blob).hexdigest(),
             "cubin_xz_base64": base64.b64encode(lzma.compress(blob)).decode("ascii"),
             "name_mapping": mapping, "nvrtc_banner": nvrtc_banner(),

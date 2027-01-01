@@ -623,6 +623,8 @@ def _install(plan_dir: str | Path | None, tag_text: str | None) -> bool:
                     mark("aot", row["module_key"], time.perf_counter() - started)
                     mapping = row.get("name_mapping")
                     shipped = (blob, dict(mapping) if isinstance(mapping, dict) else mapping)
+            if shipped is None:
+                _announce_compile(_state.get("replay"))
             if shipped is not None:
                 result = shipped
             elif process_compile:
@@ -1023,6 +1025,35 @@ def _submit_and_wait(arguments, arch, record):
 _capture = threading.local()
 
 
+class _Turns:
+    """``with``: at most ``width`` threads inside; nobody waits where Python runs its threads side by side.
+
+    THE COST THIS REMOVES.  A start sends some 85 jobs to a pool as wide as the machine.  Each forms a kernel's text and
+    looks for its image, which is Python's own work: with one interpreter lock the jobs are no faster on 64 threads than
+    on two, and the thread that starts the forecast waited behind all of them each time it opened a file.  A compile
+    runs in a process of its own and is waited for outside."""
+
+    def __init__(self, width):
+        import sys
+        one_lock = getattr(sys, "_is_gil_enabled", lambda: True)()
+        self._slots = threading.BoundedSemaphore(width) if one_lock else None
+        self._mine = threading.local()
+
+    def __enter__(self):
+        depth = self._mine.depth = getattr(self._mine, "depth", 0) + 1
+        if depth == 1 and self._slots is not None:
+            self._slots.acquire()
+
+    def __exit__(self, *_):
+        self._mine.depth -= 1
+        if self._mine.depth == 0 and self._slots is not None:
+            self._slots.release()
+
+
+#: The part of :func:`ahead` that is Python's own work.
+_turns = _Turns(2)
+
+
 class _Captured(BaseException):
     """A capturing thread's request, raised by the funnel instead of compiling it.
 
@@ -1056,6 +1087,18 @@ def refuse_while_capturing() -> None:
         raise _Captured()
 
 
+def _announce_compile(record):
+    """Say it just before the first cache miss goes to the compiler, once across workers."""
+    if not record or not record.get("vertical_levels"):
+        return
+    with _lock:
+        if record.get("compile_announced"):
+            return
+        record["compile_announced"] = True
+    from gpuwm.kernel_images import announce_compile
+    announce_compile(record["vertical_levels"])
+
+
 def ahead(call, *args: Any, **kwargs: Any) -> str:
     """Compile, on this thread, the NVRTC request ``call(*args, **kwargs)`` would make.
 
@@ -1086,7 +1129,8 @@ def ahead(call, *args: Any, **kwargs: Any) -> str:
     _capture.on = True
     captured = None
     try:
-        call(*args, **kwargs)
+        with _turns:
+            call(*args, **kwargs)
     except _Captured as request:
         captured = request
     except Exception:
@@ -1109,7 +1153,8 @@ def ahead(call, *args: Any, **kwargs: Any) -> str:
                 record["static_skipped_aot"] = record.get("static_skipped_aot", 0) + 1
         return "cached"  # the foreground loader still verifies the complete image contract
     images = _warm_images()
-    result = None if images is None else images.get(arguments)
+    with _turns:
+        result = None if images is None else images.get(arguments)
     if result is not None:
         future = concurrent.futures.Future()
         future.set_result(result)
@@ -1126,6 +1171,7 @@ def ahead(call, *args: Any, **kwargs: Any) -> str:
         owner = concurrent.futures.Future()
         owner.set_running_or_notify_cancel()
         _flight[key] = owner
+    _announce_compile(record)
     started = time.perf_counter()
     try:
         target = arch if arguments["arch"] == "device" else arguments["arch"]
@@ -1173,7 +1219,24 @@ def submit(job, *args: Any) -> concurrent.futures.Future | None:
                 if _state["replay"] is not None:
                     _state["replay"]["last_done"] = time.monotonic()
 
-    return pool.submit(run)
+    future = pool.submit(run)
+    with _lock:
+        _submitted.append(future)
+    return future
+
+
+#: The jobs :func:`submit` was given in this process, for :func:`jobs_done`.
+_submitted: list[concurrent.futures.Future] = []
+
+
+def jobs_done() -> tuple[int, int]:
+    """How many of this process's compile jobs are finished, and how many there are so far.
+
+    A job may bring another one with it (a capture that finds a text to compile), so the second number can still grow
+    while the first is smaller; once they are equal nothing is left to grow."""
+    with _lock:
+        jobs = list({id(job): job for job in (*_submitted, *_flight.values())}.values())
+    return sum(job.done() for job in jobs), len(jobs)
 
 
 #: The thread every compile worker is spawned from (:func:`compiler_pool`), per process.
@@ -1229,13 +1292,11 @@ def compiler_pool(workers: int) -> concurrent.futures.ProcessPoolExecutor:
     A request starts once its measured size fits the compiles' host-memory budget, and a large one gets a process of its
     own, opened and dropped like the pool's (:func:`gpuwm.compile_memory.gate_pool`).
     """
-    import multiprocessing
-    from gpuwm.kernel_compile_worker import bind_to_parent
+    from gpuwm.kernel_compile_worker import WorkerContext, bind_to_parent
 
     def opened(width):
         return concurrent.futures.ProcessPoolExecutor(
-            int(width), mp_context=multiprocessing.get_context("spawn"),
-            initializer=bind_to_parent, initargs=(os.getpid(),))
+            int(width), mp_context=WorkerContext(), initializer=bind_to_parent, initargs=(os.getpid(),))
 
     pool = opened(workers)
     compile_memory.gate_pool(pool, workers, functools.partial(_on_spawner, wait=False), opened)
@@ -1428,4 +1489,4 @@ def receipt() -> dict[str, Any]:
 
 
 __all__ = ["CUPY_ROUTE", "SCHEMA", "ahead", "cache_entry", "close", "compiler_identity", "default_tag_text", "enabled",
-           "install", "load_plan", "rebind", "receipt", "refuse_while_capturing", "save", "start", "submit"]
+           "install", "jobs_done", "load_plan", "rebind", "receipt", "refuse_while_capturing", "save", "start", "submit"]

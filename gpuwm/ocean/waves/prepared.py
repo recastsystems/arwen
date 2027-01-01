@@ -43,7 +43,7 @@ def shared_bathymetry(options):
         return options
     from importlib.resources import files
     from gpuwm.ocean.automatic import _lock
-    row = json.loads(files("gpuwm.ocean.waves.data").joinpath("public_sources.v1.json").read_text())["bathymetry"]
+    row = json.loads(files("gpuwm.ocean.waves.data").joinpath("public_sources.v1.json").read_text(encoding="utf-8"))["bathymetry"]
     key = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:20]
     folder = _input_cache_root() / "bathymetry" / key
     target = folder / row["path"]
@@ -54,9 +54,9 @@ def shared_bathymetry(options):
         if not (target.is_file() and acquired.is_file() and receipt.is_file()):
             return False
         expected = row.get("expected_bytes")
-        return (json.loads(acquired.read_text()).get("status") == "complete"
+        return (json.loads(acquired.read_text(encoding="utf-8")).get("status") == "complete"
                 and (expected is None or target.stat().st_size == int(expected))
-                and json.loads(receipt.read_text()).get("sha256") == _sha256(target))
+                and json.loads(receipt.read_text(encoding="utf-8")).get("sha256") == _sha256(target))
 
     folder.parent.mkdir(parents=True, exist_ok=True)
     with _lock(folder.parent / f"{key}.lock"):
@@ -67,7 +67,7 @@ def shared_bathymetry(options):
             request = folder / "stage-request.json"
             request.write_text(json.dumps({"operation": "stage", "output": str(folder), "start": "2000-01-01T00:00:00Z",
                                            "end": "2000-01-01T00:00:00Z", "stations": [], "sources": [row]},
-                                          indent=2) + "\n")
+                                          indent=2) + "\n", encoding="utf-8")
             invoke(request, operation="stage")
             if not verified():
                 raise RuntimeError(f"wave bathymetry acquisition into {folder} did not complete; see its ACQUIRED.json")
@@ -104,14 +104,14 @@ def prepare_grid(*, grid, start_time, end_time, output_root, options=None):
     request["output"] = str(out)
     recipe = out / "request.json"
     if (out / "manifest.json").exists():
-        if not recipe.exists() or json.loads(recipe.read_text()) != request:
+        if not recipe.exists() or json.loads(recipe.read_text(encoding="utf-8")) != request:
             raise ValueError("existing wave preparation request differs")
-        manifest = json.loads((out / "manifest.json").read_text())
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         if manifest.get("status") != "complete":
             raise ValueError("existing wave preparation is incomplete")
         return out
     out.mkdir(parents=True, exist_ok=True)
-    recipe.write_text(json.dumps(request, indent=2) + "\n")
+    recipe.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
     return invoke(recipe, operation=request["operation"])
 
 def prepare_mesh(*, mesh, grid_path, start_time, end_time, output_root, options=None):

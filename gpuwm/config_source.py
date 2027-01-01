@@ -97,7 +97,7 @@ def fetch_table_for(experiment, source: str, *, out: str | None = None) -> dict:
     if experiment.projection is None or not experiment.vertical.p_top:
         raise SourceRefusal(
             "this configuration has no map projection and model top, so no model's files can start it.")
-    if name == "era5" or not source_has_fetch_front_door(name):
+    if not source_has_fetch_front_door(name):
         raise SourceRefusal(
             f"{adapter.display_title} is not a source this command can write in: its files are named "
             "in the configuration one by one. Next: gpuwm domain --source " + name + " --help, or take "
@@ -117,6 +117,8 @@ def fetch_table_for(experiment, source: str, *, out: str | None = None) -> dict:
     if source_fetch_takes_a_crop_box(name):
         table["area"] = fetch_area_hint(_projection(experiment), int(root.nx), int(root.ny), source=name,
                                         root_dx_m=float(root.dx), target_option="the domain")
+    if name == "era5":
+        table["era5_provider"] = "arco"
     if out is not None:
         table["out"] = out
     if cadence is not None:
@@ -127,22 +129,64 @@ def fetch_table_for(experiment, source: str, *, out: str | None = None) -> dict:
     return table
 
 
-def with_source(text: str, source: str, *, label: str, out: str | None = None) -> str:
-    """Configuration TEXT with the ``[fetch]`` table of SOURCE at its end; unchanged otherwise."""
+def with_source(text: str, source: str, *, label: str, out: str | None = None,
+                target: Path | None = None) -> str:
+    """Append the fetch table and, for ERA5, the matching local file declarations."""
 
     import tomllib
 
     from gpuwm.domain_wizard import experiment_from_text
+    from gpuwm.toml_document import emit_experiment_toml
 
     if names_a_source(tomllib.loads(text)):
         raise SourceRefusal(f"{label} names its source already.")
     table = fetch_table_for(experiment_from_text(text, source=label), source, out=out)
-    rows = [f'{key} = "{value}"' if isinstance(value, str) else f"{key} = {value}"
-            for key, value in table.items()]
+
+    tables = {"fetch": table}
+    if table["source"] == "era5":
+        from gpuwm.domain_wizard import _PACKAGED_VTABLE
+        from gpuwm.fetch import era5_combined_name
+
+        config = target or Path(label)
+        root = Path(table.setdefault("out", f"data/{config.stem}"))
+        tables["case_data"] = {
+            "forcing": [(root / era5_combined_name(table["era5_provider"])).as_posix()],
+            "forcing_interval_s": table["cadence"] * 3600,
+            "vtable": _PACKAGED_VTABLE.name,
+            "wps_namelist": f"{config.stem}.namelist.wps",
+            "geog_root": "${GPUWM_CASE_DATA_ROOT}/WPS_GEOG",
+            "sfcp_to_sfcp": True,
+            "output_domain": 1,
+            "output_title": f"gpuwm {config.stem}",
+        }
     text = (text.rstrip("\n") + "\n\n# Where the weather comes from: the newest run of this model at the start above.\n"
-            "[fetch]\n" + "\n".join(rows) + "\n")
+            + emit_experiment_toml(tables))
     experiment_from_text(text, source=label)
     return text
+
+
+def write_era5_inputs(config: Path, text: str) -> None:
+    """Supply the two companions named by an imported ERA5 configuration.
+
+    The ordinary import only writes WPS for a nondefault geography. ERA5
+    also reads the file on default grids. Keep user files in either case.
+    """
+    from gpuwm.companion_domains import imported_wps_text
+    from gpuwm.domain_wizard import _PACKAGED_VTABLE
+    from gpuwm.explain import warn
+
+    vtable = config.with_name(_PACKAGED_VTABLE.name)
+    if vtable.exists():
+        if vtable.read_bytes() != _PACKAGED_VTABLE.read_bytes():
+            warn(f"kept your existing {vtable} (it differs from the packaged {_PACKAGED_VTABLE.name})")
+    else:
+        with vtable.open("xb") as stream:
+            stream.write(_PACKAGED_VTABLE.read_bytes())
+    wps = config.with_suffix(".namelist.wps")
+    if not wps.exists():
+        rendered = imported_wps_text(text, config, config, None)
+        with wps.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(rendered)
 
 
 def suggested_source(experiment) -> str:
@@ -172,7 +216,7 @@ def go_config_with_source(args, config: Path) -> Path:
 
     source = str(args.source)
     out = config.with_name(f"{config.stem}-{source}{config.suffix}")
-    text = with_source(read_config_text(config), source, label=str(config))
+    text = with_source(read_config_text(config), source, label=str(config), target=out)
     if out.is_file():
         if out.read_text(encoding="utf-8") != text:
             raise SourceRefusal(
@@ -195,6 +239,8 @@ def go_config_with_source(args, config: Path) -> Path:
                               encoding="utf-8", newline="\n")
         else:
             copied.write_bytes(companion.read_bytes())
+    if source.strip().lower() == "era5":
+        write_era5_inputs(out, text)
     return out
 
 

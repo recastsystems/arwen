@@ -26,6 +26,8 @@ EXPERIMENTAL_ROWS = ("snow_nbm_window", "snowfall_10to1_24h", "snowfall_kuchera_
 SEVERE_ROWS = ("storm_uh_2to5km", "storm_uh_0to3km", "storm_uh_2to5km_anticyclonic", "storm_uh_0to3km_anticyclonic",
                "storm_uh_0to2km_anticyclonic", "storm_gust_10m", "storm_gust_10m_max", "lightning_potential_index",
                "lightning_rate", "lightning_rate_max", "lightning_jump", "storm_hail_size", "storm_hail_size_max")
+#: The maps of a moving nest (``gpuwm hunt``): drawn when named, so ``all`` draws the set it made.
+NEST_ROWS = ("lowest_level_vorticity", "lowest_level_wind", "nest_sea_level_pressure", "nest_reflectivity", "nest_2m_temperature")
 #: gpuwm 3.0.14's plot recipe slugs (ae1e73b498 rustwx-models/src/lib.rs): their count and the sha256 of the sorted
 #: slugs joined by newlines.
 RECIPES_3014 = (323, "16fd9021489aff168f1dfcd0ae2889d1c279d23bbde677f479e75009007d2533")
@@ -55,7 +57,10 @@ def test_renderer_all_draws_the_3014_recipes_and_experimental_adds_exactly_the_n
         assert new in slugs and old not in slugs, (new, old)
         assert f'"{old}" => "{new}".to_string(),' in models, f"{old} still asks for {new}"
     assert set(SEVERE_ROWS) <= slugs, "each severe weather row is a recipe"
-    older = sorted(RENAMED_SINCE_3014.get(slug, slug) for slug in slugs - set(EXPERIMENTAL_ROWS) - set(SEVERE_ROWS))
+    named = re.search(r"NAMED_ONLY_ROWS: &\[&str\] = &\[(.*?)\];", _rust("rustwx-products/src/plot_design.rs"), re.S).group(1)
+    assert set(NEST_ROWS) <= slugs & set(re.findall(r'"([a-z0-9_]+)"', named)), "the maps of a nest are drawn when named"
+    older = sorted(RENAMED_SINCE_3014.get(slug, slug)
+                   for slug in slugs - set(EXPERIMENTAL_ROWS) - set(SEVERE_ROWS) - set(NEST_ROWS))
     assert (len(older), hashlib.sha256("\n".join(older).encode()).hexdigest()) == RECIPES_3014
 
 

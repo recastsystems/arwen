@@ -16,8 +16,9 @@ Windows refuses a command line longer than 32,767 characters (CreateProcess),
 and the selected list is longer than that: the public Windows CPU job of 3.0.8
 and 3.0.9 stopped with ``[WinError 206] The filename or extension is too long``
 before pytest started, so it ran no test at all and reported only the launch
-failure. A list whose command line would pass COMMAND_LINE_BUDGET characters is
-written to a file and collected by folder: pytest gets the folders that hold
+failure. A list of more than FILES_BY_NAME files, or one whose command line would
+pass COMMAND_LINE_BUDGET characters, is written to a file and collected by folder:
+pytest gets the folders that hold
 the files, and the plugin tools/battery/stage1_select.py ignores every test
 module the list does not name and stops the run if a named one was not
 collected. On Windows the tests named in KNOWN_WINDOWS, each with the reason it fails there, run as strict
@@ -76,6 +77,8 @@ SECONDS = "tools/battery/stage1_file_seconds.json"
 PER_FILE_SECONDS = 1.0
 MANIFEST = "tools/battery/stage1_files.txt"
 NATIVE_MANIFEST = "tools/battery/stage1_native_files.txt"
+#: Begins the reason of a file there that the Windows leg leaves out: what it needs cannot be had on Windows.
+LINUX_ONLY = "[linux only]"
 # These controls keep the public job coupled to the maintained release list.
 CONTRACT_FILES = ("tests/test_ci_workflow.py", "tests/test_public_ci_contract.py",
                   # CPU-only SASE budgeting must never import the CuPy launcher.
@@ -84,6 +87,10 @@ CONTRACT_FILES = ("tests/test_ci_workflow.py", "tests/test_public_ci_contract.py
 #: argument file. Windows caps a whole command line at 32,767; this leaves room
 #: for the interpreter path and the passthrough options.
 COMMAND_LINE_BUDGET = 30_000
+#: Files pytest is given by name; a longer list is collected by folder. For every file it is given, pytest walks that
+#: file's folder again: 40 names cost 164,330 visits of test modules, 640 (a fifth of the selection) 2.6 million, in
+#: each worker. By folder it is one walk.
+FILES_BY_NAME = 64
 
 
 def listed_files(root: pathlib.Path = ROOT, manifest: str = MANIFEST) -> list[str]:
@@ -272,7 +279,8 @@ def selected_files(root: pathlib.Path = ROOT, manifest: str = MANIFEST,
                          + ", ".join(sorted(outside)))
     if platform not in ("linux", "windows"):
         raise ValueError("unknown Stage 1 platform: " + platform)
-    selected = stage1 if platform == "linux" else [name for name in stage1 if name not in native]
+    selected = stage1 if platform == "linux" else [
+        name for name in stage1 if not native.get(name, "").startswith(LINUX_ONLY)]
     return list(dict.fromkeys([*selected, *publication_files(root), *CONTRACT_FILES]))
 
 
@@ -398,10 +406,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(root: pathlib.Path, files: list[str], passthrough: list[str], plugin: list[str],
          environment: dict[str, str]) -> int:
-    """One pytest process over ``files``, by argument or, past the command-line budget, by folder."""
+    """One pytest process over ``files``: by name for a short list, by folder for a long one."""
     environment = dict(environment)
     command = [sys.executable, "-m", "pytest", *plugin, *passthrough, *files]
-    if len(subprocess.list2cmdline(command)) <= COMMAND_LINE_BUDGET:
+    if len(files) <= FILES_BY_NAME and len(subprocess.list2cmdline(command)) <= COMMAND_LINE_BUDGET:
         if plugin:
             return subprocess.call(command, cwd=root, env=environment)
         return subprocess.call(command, cwd=root)
@@ -409,8 +417,8 @@ def _run(root: pathlib.Path, files: list[str], passthrough: list[str], plugin: l
     with tempfile.TemporaryDirectory(prefix="stage1-files-") as folder:
         listing = pathlib.Path(folder) / "stage1-files.txt"
         listing.write_text("".join(name + "\n" for name in files), encoding="utf-8")
-        print(f"Stage 1: the {len(files)} selected paths are collected from {', '.join(folders)} through {listing} "
-              f"(as arguments the command line would pass {COMMAND_LINE_BUDGET:,} characters)", flush=True)
+        print(f"Stage 1: the {len(files)} selected paths are collected from {', '.join(folders)} through {listing}",
+              flush=True)
         environment.update({stage1_select.LIST_VARIABLE: str(listing),
                             stage1_select.ROOT_VARIABLE: str(pathlib.Path(root).resolve())})
         return subprocess.call([sys.executable, "-m", "pytest", "-p", stage1_select.PLUGIN, *passthrough, *folders],

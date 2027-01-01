@@ -195,7 +195,7 @@ class HorizontalBank:
         while not data.exists():
             leader = None
             try:
-                leader = int(claim.read_text() or 0)
+                leader = int(claim.read_text(encoding="utf-8") or 0)
             except (OSError, ValueError):
                 pass
             gone = leader is not None and leader > 0 and not _alive(leader)

@@ -1,8 +1,8 @@
 # Severe weather fields
 
-`enable_severe_diagnostics = true` in `[shared]` makes a run write rotation, gust, lightning and hail
-size on the GPU at every step. The maxima catch what happens between two history frames. The forecast
-itself keeps every bit.
+`enable_severe_diagnostics = true` in `[shared]` makes a run write rotation, gust, lightning, hail size
+and the extremes of sea-level pressure on the GPU at every step. The extremes catch what happens between
+two history frames. The forecast itself keeps every bit.
 
 ```toml
 [shared]
@@ -29,6 +29,8 @@ gpuwm render RUN/wrfout/wrfout_d02_2024-05-21_20_00_00 --products storm_gust_10m
 | `LTG_JUMP` | 1 | largest lightning jump since the last frame, in standard deviations of the storm's own trend | `lightning_jump` |
 | `HAIL_DIAM_2D` | mm | size of the largest hail anywhere in the column, this step | `storm_hail_size` |
 | `HAIL_DIAM_MAX` | mm | its maximum since the last frame | `storm_hail_size_max` |
+| `MSLP_MIN` | Pa | lowest sea-level pressure of all steps since the last frame | `var:wrf_mslp_min` |
+| `MSLP_MAX` | Pa | highest sea-level pressure of all steps since the last frame | `var:wrf_mslp_max` |
 
 In `namelist.input` the switches are `enable_severe_diagnostics = .true.` and `uh_layers = 1` in
 `&time_control`.
@@ -45,6 +47,24 @@ meaning and work together with this switch.
   layers, and the minima are the same with the sign turned.
 - **Both hemispheres.** Helicity is positive for cyclonic rotation north and south of the equator, so
   the maxima hold cyclonic updrafts and the minima anticyclonic ones.
+- **Pressure between the frames.** A low that crosses a cell between two frames is in `MSLP_MIN` of that
+  cell. The reduction to sea level is that of the maps: the virtual temperature 100 hPa above the lowest
+  level, brought down at 6.5 K per kilometre. So the sea-level pressure of a frame lies between its own
+  `MSLP_MIN` and `MSLP_MAX`.
+- **Not the `slp` of wrf-python.** This is WRF's usual reduction, with the plain interpolation in the
+  logarithm of pressure. wrf-python multiplies two logarithms where the interpolation divides them, and
+  makes the heights with 9.81 for gravity instead of 9.80665. Its `slp` differs over high ground, on one
+  real file by up to 5 Pa below 500 m, 29 Pa at 500 to 1000 m, 69 Pa at 1000 to 2000 m and 94 Pa at 2000
+  to 3000 m, so there it can lie outside the two.
+- **High ground.** There the reduced pressure swings with the temperature of the ground, without any
+  change of the weather. It also jumps from one step to the next where the formula's sea-level temperature
+  passes 290.66 K: by about 0.4 hPa at 2000 m, by 3 hPa at 4000 m and by more above. Do not read a minimum
+  over mountains as a storm.
+- **Two-way nests.** A domain with a two-way nest counts its own pressure of the step and the one after the
+  nest's feedback. An extreme under a nest can therefore be one that no file shows.
+- **0 is no pressure.** `MSLP_MIN` and `MSLP_MAX` are 0 where no step has counted yet: in the file at the
+  start, until `severe_diagnostics_start_minutes` have passed, and on ground a moving nest has just reached.
+  Leave those cells out: `gpuwm render` would draw them as 0 hPa.
 - **The start.** The graupel an analysis brings falls out in the first quarter of an hour and would read
   as hail. The maxima begin after `severe_diagnostics_start_minutes` (15 by default); 0 counts from the
   first step. Until then they read 0, and `MAX_GUST10` the gust of the moment. The files carry the value as

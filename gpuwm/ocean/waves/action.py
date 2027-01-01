@@ -15,7 +15,7 @@ import numpy as np
 from .model import SpectralGrid
 
 PACKAGE=Path(__file__).parent
-CONTRACT=json.loads((PACKAGE/"spectral_contract.json").read_text())
+CONTRACT=json.loads((PACKAGE/"spectral_contract.json").read_text(encoding="utf-8"))
 PRODUCTS=tuple(CONTRACT["products"])+tuple(CONTRACT["extra_device_outputs"])
 
 
@@ -27,7 +27,7 @@ class ActionSolver:
         self.spectral=SpectralGrid(**config.get("spectral",{}))
         self.nf,self.nd=self.spectral.frequencies,self.spectral.directions
         self.source_pack=config.get("source_pack","st4")
-        packs=json.loads((PACKAGE/"source_packs.json").read_text())
+        packs=json.loads((PACKAGE/"source_packs.json").read_text(encoding="utf-8"))
         if self.source_pack not in ("st4","janssen"):
             raise ValueError("source_pack must be st4 or janssen")
         self.pack_id=0 if self.source_pack=="st4" else 1
@@ -110,7 +110,7 @@ class ActionSolver:
         self.device_clock=cp.asarray([self.time_seconds],dtype=cp.float64)
         self.device_steps=cp.zeros(1,cp.int64)
         shapes=PACKAGE/"partition_shapes.v1.json"
-        default_shape_hash=(hashlib.sha256(json.dumps(json.loads(shapes.read_text()),sort_keys=True,
+        default_shape_hash=(hashlib.sha256(json.dumps(json.loads(shapes.read_text(encoding="utf-8")),sort_keys=True,
             separators=(",",":")).encode()).hexdigest() if shapes.is_file() else "none")
         self.partition_shapes_sha256=config.get("partition_shapes_sha256",default_shape_hash)
         self._required_shape_hash=config.get("partition_shapes_sha256")
@@ -119,7 +119,7 @@ class ActionSolver:
         self.device_timing=cp.zeros((4,2),cp.uint64)
         # All source comes from this repository. Compile and register the full
         # module including the inherited conservative DIA and implicit turning.
-        source="\n".join((PACKAGE/name).read_text() for name in ("kernels.cu","physics.cu","diagnostics.cu","budget.cu"))
+        source="\n".join((PACKAGE/name).read_text(encoding="utf-8") for name in ("kernels.cu","physics.cu","diagnostics.cu","budget.cu"))
         options=("--std=c++17","--use_fast_math",f"-DNF={self.nf}",f"-DND={self.nd}",
                  f"-DWAVES_BACKEND_HANDLES_TURN={int(bool(getattr(b,'turning_handled',False)))}",
                  f"-DWAVES_DIRECTIONS={self.nd}",f"-DDIA_COEFFICIENT={packs[self.source_pack]['dia_coefficient']}f")

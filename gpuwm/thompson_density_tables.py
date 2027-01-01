@@ -239,29 +239,58 @@ def splice_table_shares(share_files: list[Path], output: Path) -> None:
             handle.close()
 
 
+def _linux_builder() -> tuple[list[str], str | None]:
+    """Find the actual table builder before any build inputs are fetched."""
+    if os.name == "nt":
+        # Windows ships wsl.exe even when no distribution is installed.
+        # Keep the historical choice first, but a working default is enough
+        # unless the operator explicitly named a distribution.
+        selected = os.environ.get("GPUWM_THOMPSON_FORK_WSL_DISTRO", "").strip()
+        choices = [selected] if selected else ["Ubuntu-24.04", None]
+        if shutil.which("wsl.exe"):
+            for distro in choices:
+                prefix = ["wsl.exe", "-d", distro, "--"] if distro else ["wsl.exe", "--"]
+                probe = ('test "$(uname -m)" = x86_64 && command -v gfortran'
+                         ' && command -v dpkg-deb && command -v wslpath')
+                try:
+                    done = subprocess.run([*prefix, "bash", "-c", probe], timeout=15,
+                                          stdin=subprocess.DEVNULL, capture_output=True)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if done.returncode == 0:
+                    return prefix, None
+        where = repr(selected) if selected else "(Ubuntu-24.04 or the default distribution)"
+        return [], f"WSL {where} with Linux x86_64, gfortran and dpkg-deb"
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        return [], "Linux x86_64 with gfortran and dpkg-deb"
+    if shutil.which("gfortran") is None or shutil.which("dpkg-deb") is None:
+        return [], "GNU Fortran (gfortran) and dpkg-deb"
+    return [], None
+
+
 def linux_build_gap() -> str | None:
     """What this machine lacks for a Fortran table build, or None."""
-    if os.name == "nt":
-        return None if shutil.which("wsl.exe") else "WSL Ubuntu with gfortran and dpkg-deb"
-    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
-        return "Linux x86_64 with gfortran and dpkg-deb"
-    if shutil.which("gfortran") is None or shutil.which("dpkg-deb") is None:
-        return "GNU Fortran (gfortran) and dpkg-deb"
-    return None
+    return _linux_builder()[1]
 
 
 def linux_build_command(script: Path, work: Path, workers: int, what: str,
                         otherwise: str = "") -> list[str]:
     """The command that runs a table build here: bash, or bash in WSL on Windows."""
-    gap = linux_build_gap()
+    prefix, gap = _linux_builder()
     if gap is not None:
         raise FileNotFoundError(f"{what} needs {gap}{otherwise}")
-    if os.name != "nt":
+    if not prefix:
         return ["bash", str(script), str(work), str(workers)]
-    prefix = ["wsl.exe", "-d", os.environ.get("GPUWM_THOMPSON_FORK_WSL_DISTRO", "Ubuntu-24.04"), "--"]
-    convert = lambda path: subprocess.check_output(  # noqa: E731
-        [*prefix, "wslpath", "-a", "-u", str(path.resolve()).replace("\\", "/")], text=True).strip()
-    return [*prefix, "bash", convert(script), convert(work), str(workers)]
+
+    def convert(path):
+        source = str(path.resolve()).replace("\\", "/")
+        return subprocess.check_output([*prefix, "wslpath", "-a", "-u", source],
+                                       text=True, stderr=subprocess.DEVNULL, timeout=15).strip()
+
+    try:
+        return [*prefix, "bash", convert(script), convert(work), str(workers)]
+    except (OSError, subprocess.SubprocessError) as error:
+        raise FileNotFoundError(f"{what} needs WSL access to {work}{otherwise}") from error
 
 
 def _command(script: Path, work: Path, workers: int) -> list[str]:

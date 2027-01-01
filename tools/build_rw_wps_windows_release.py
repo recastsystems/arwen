@@ -24,6 +24,7 @@ from tools.build_rw_wps_release import (  # noqa: E402
     _cargo_release_environment,
     _run,
     _stage_rw_wps_python_project,
+    _verify_staged_wheel,
 )
 from gpuwm.native_wrf_distribution import (  # noqa: E402
     BRIDGE_WORKSPACES,
@@ -84,6 +85,8 @@ def build_windows_release(args: argparse.Namespace) -> dict[str, object]:
         if len(wheels) != 1:
             raise RuntimeError(
                 f"wheel build produced {len(wheels)} RW-WPS wheels: {wheels}")
+
+        _verify_staged_wheel(wheels[0], python_project, python_inventory["files"])
 
         cargo_target = temporary / "cargo-target"
         environment = _cargo_release_environment(

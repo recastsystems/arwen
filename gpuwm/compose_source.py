@@ -43,7 +43,7 @@ def main(args):
     ], check=False)
     if result.returncode or args.prepare is None:
         return result.returncode
-    receipt = json.loads((args.out / "composition.json").read_text())
+    receipt = json.loads((args.out / "composition.json").read_text(encoding="utf-8"))
     command = [sys.executable, "-m", "gpuwm", "prep",
                "--input-list", str((args.out / "inputs.txt").resolve())]
     for binding in receipt["supplements"]:

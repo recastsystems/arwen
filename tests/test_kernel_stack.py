@@ -25,7 +25,7 @@ def _run(levels, scheme):
 @pytest.fixture
 def card(monkeypatch):
     """A card that holds ``room`` bytes of stack a thread, and ``room_after`` once the pool gave its blocks back."""
-    seen = SimpleNamespace(limits=[1024], freed=0, room=1 << 20, room_after=1 << 20, device=0, on=[])
+    seen = SimpleNamespace(limits=[1024], freed=0, room=1 << 20, room_after=1 << 20, device=0, on=[], waited=[])
 
     def set_limit(which, value):
         assert which == 0
@@ -47,6 +47,7 @@ def card(monkeypatch):
         seen.freed += 1
     runtime = SimpleNamespace(is_hip=False, CUDARuntimeError=CudaError, errorMemoryAllocation=2,
                               deviceGetLimit=lambda which: seen.limits[-1], deviceSetLimit=set_limit,
+                              deviceSynchronize=lambda: seen.waited.append(seen.limits[-1]),
                               getDevice=lambda: seen.device)
     seen.runtime = runtime
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
@@ -141,6 +142,64 @@ def test_the_stack_is_lent_to_the_process_that_records_a_step(monkeypatch, card)
     assert source.count("step_record.make(cfg, decision.budget_bytes)") == 1
     assert "with lent():            # the recording is a process of its own, with a stack of its own\n" \
            "                    row, why = step_record.make(cfg, decision.budget_bytes)" in source
+
+
+def test_every_change_waits_for_the_work_on_the_card(monkeypatch, card):
+    monkeypatch.setattr(kernel_stack, "widest_frame", lambda cfgs, profile: max(cfgs))
+    with streaming.tile_pool_scope():
+        streaming.place_kernel_stack((9000,))
+        with kernel_stack.lent():
+            pass
+    assert card.limits == [1024, 9000, 1024, 9000, 1024] and card.waited == card.limits[:-1]
+
+
+def test_members_that_step_side_by_side_never_touch_the_stack(monkeypatch, card):
+    """Each member set its own at its start and took it off at its end, under the kernels of the others."""
+    from gpuwm.ensemble import member_stream
+    from gpuwm.core import card_room, gfl_873b414
+    heap = []
+    monkeypatch.setattr(kernel_stack, "widest_frame", lambda cfgs, profile: max(cfgs))
+    monkeypatch.setattr(card_room, "spill_heap_bytes", lambda cfgs: 7216 in cfgs)
+    monkeypatch.setattr(gfl_873b414, "_spill_heap", lambda: heap.append(card.limits[-1]))
+    with kernel_stack.for_all((0,), (1000,)):
+        assert card.limits == [1024] and not heap
+    with kernel_stack.for_all((0, 0), (4528, 9232, 7216)):
+        assert heap == [9232]
+        assert card.limits == [1024, 9232] and kernel_stack._FOR_ALL == {0: 1}
+        for own in (4528, 9232, 9999):
+            with streaming.tile_pool_scope():
+                assert streaming.place_kernel_stack((own,)) == 0
+                with kernel_stack.lent():               # a member that records a step keeps the stack of the others
+                    assert card.limits == [1024, 9232]
+        assert card.limits == [1024, 9232]
+    assert card.limits == [1024, 9232, 1024] and not any(kernel_stack._FOR_ALL.values())
+
+    # members of a route that sets nothing for them all: the driver grows the stack
+    monkeypatch.setitem(member_stream._RUNNING, 0, [object()])
+    with streaming.tile_pool_scope():
+        assert streaming.place_kernel_stack((9000,)) == 0
+    assert card.limits == [1024, 9232, 1024]
+
+
+def test_a_run_that_ends_beside_members_leaves_them_the_stack(monkeypatch, card):
+    from gpuwm.ensemble import member_stream
+    monkeypatch.setattr(kernel_stack, "widest_frame", lambda cfgs, profile: max(cfgs))
+    with streaming.tile_pool_scope():
+        streaming.place_kernel_stack((9000,))
+        monkeypatch.setitem(member_stream._RUNNING, 0, [object()])
+    assert card.limits == [1024, 9000]
+
+
+def test_an_ensemble_sets_the_stack_of_all_its_members_before_the_first(card):
+    from gpuwm.ensemble import les_batch, production
+    source = inspect.getsource(production.PreparedEnsembleSession._run_prepared)
+    placed = source.index("held.enter_context(for_all(")
+    assert source.index("arwen_plus.settle_members(") < placed < source.index("first_result = automatic(")
+    assert placed < source.index("execute_member_packing, packing, execute")
+    source = inspect.getsource(les_batch.run_batch)
+    assert source.index("with for_all((device_id,)") < source.index("pool.submit(")
+    with kernel_stack.for_all((), (9000,)), kernel_stack.for_all((0,), ()), kernel_stack.for_all((0,), (1,), array_module=object()):
+        assert card.limits == [1024]
 
 
 def test_without_a_card_nothing_is_asked(monkeypatch, card):

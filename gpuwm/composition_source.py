@@ -134,7 +134,7 @@ def import_files(row, paths, cache, *, licence=None, workers=8):
                 raise BoundaryRemapError("composition input or decoder changed while decoding")
             payloads = {p.name: dict(bytes=p.stat().st_size, sha256=_hash(p))
                         for p in staged.iterdir() if p.is_file()}
-            (staged / "authority.json").write_text(_canonical(dict(identity=identity, payloads=payloads)))
+            (staged / "authority.json").write_text(_canonical(dict(identity=identity, payloads=payloads)), encoding="utf-8")
             try:
                 os.replace(staged, decoded)
             except OSError:
@@ -155,7 +155,7 @@ def import_files(row, paths, cache, *, licence=None, workers=8):
 
 
 def _read(row, directory, identity):
-    authority = json.loads((directory / "authority.json").read_text())
+    authority = json.loads((directory / "authority.json").read_text(encoding="utf-8"))
     if authority["identity"] != identity:
         raise BoundaryRemapError("composition decode authority differs from current files or source table")
     def validate_payload(item):
@@ -167,7 +167,7 @@ def _read(row, directory, identity):
             raise BoundaryRemapError(f"composition decode payload changed: {path}")
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(validate_payload, authority["payloads"].items()))
-    stack = json.loads((directory / "stack.json").read_text())
+    stack = json.loads((directory / "stack.json").read_text(encoding="utf-8"))
     if stack["schema"] != "gpuwm-composition-stack-v1":
         raise BoundaryRemapError("unknown composition stack schema")
     lat = np.asarray(stack["latitude"], dtype=np.float64)
@@ -193,7 +193,7 @@ def _read(row, directory, identity):
 def registered_frames(row, cache):
     root = Path(cache) / "composition" / row.name
     try:
-        receipt = json.loads((root / "import.json").read_text())
+        receipt = json.loads((root / "import.json").read_text(encoding="utf-8"))
         directory = root / receipt["directory"]
         if directory.parent != root or directory.name != receipt["directory"]:
             raise BoundaryRemapError("composition registration escapes cache")

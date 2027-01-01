@@ -341,18 +341,18 @@ def preparation_profile(args, adapter):
         # Noise-member handoffs bind the shared batch receipt explicitly.
         handoff_path = listing.parent / "prep-arguments.json"
         if handoff_path.is_file():
-            handoff = json.loads(handoff_path.read_text())
+            handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
             if handoff.get("member_identity") == "earth2-noise-seed-v1":
                 candidates.insert(0, Path(handoff["parent_receipt"]))
         if listing.is_file():
             candidates += [Path(path).parent / RECEIPT
-                           for path in listing.read_text().splitlines() if path.strip()]
+                           for path in listing.read_text(encoding="utf-8").splitlines() if path.strip()]
     candidates += [Path(path).parent / RECEIPT
                    for path in (getattr(args, "mapped_inputs", None) or ())]
     receipt = next((path for path in candidates if path.is_file()), None)
     if receipt is None:
         return adapter.packaged_profile
-    report = json.loads(receipt.read_text())
+    report = json.loads(receipt.read_text(encoding="utf-8"))
     if report.get("schema") == "gpuwm-earth2-fetch-v1":
         # Legacy single-trajectory receipts bind only the model's base profile.
         # They have no generated source/donor fields and remain immutable.
@@ -407,7 +407,7 @@ def donor_supplements(analysis, profile, base=None):
     handoff = folder / "prep-arguments.json"
     if not handoff.is_file():
         raise ValueError(f"{profile} binds {', '.join(wanted)}; the donor folder {folder} has no fetch handoff naming it")
-    argv = json.loads(handoff.read_text())["argv"]
+    argv = json.loads(handoff.read_text(encoding="utf-8"))["argv"]
     recorded = Path(argv[argv.index("--input-list") + 1]).parent
     named = dict(argv[index + 1].split("=", 1) for index, token in enumerate(argv) if token == "--supplement")
     for role in wanted:
@@ -449,7 +449,7 @@ def publish_handoffs(receipt, out):
 
 def producer_attributes(mapping):
     """Carry profile-declared field and lead-coordinate units to the writer."""
-    document = json.loads(Path(mapping).read_text())
+    document = json.loads(Path(mapping).read_text(encoding="utf-8"))
     attributes = document.get("producer_attributes", {})
     lead = document.get("coordinates", {}).get("time", {}).get("lead", {})
     for name in lead.get("selector", {}).get("name", []):
@@ -472,7 +472,7 @@ def reuse_completed(*, root, out, model_id, row, cycle, hours, crop,
     if not path.is_file():
         return None
     started = time.perf_counter()
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding="utf-8"))
     def utc(value):
         value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return (value.replace(tzinfo=timezone.utc) if value.tzinfo is None
@@ -499,7 +499,7 @@ def reuse_completed(*, root, out, model_id, row, cycle, hours, crop,
     if "area" in saved:
         available = saved["area"]
     elif request_path.is_file():
-        available = json.loads(request_path.read_text())["area"]
+        available = json.loads(request_path.read_text(encoding="utf-8"))["area"]
     else:
         return None  # unknown coverage is not evidence of a matching area
     from gpuwm.earth2_fetch_cache import covers_area
@@ -551,8 +551,8 @@ def reuse_completed(*, root, out, model_id, row, cycle, hours, crop,
                           "parallelism": "up to four hash threads; serial HDF5 metadata"})
     out.mkdir(parents=True, exist_ok=True)
     if not same_root:
-        (out / RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n")
-        (out / "fetch-manifest.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (out / RECEIPT).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        (out / "fetch-manifest.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     publish_handoffs(receipt, out)
     return receipt
 
@@ -660,7 +660,7 @@ def run_model(*, model: str | None, cycle: datetime, hours: int, area, out: Path
                                    str(request_path)], stdout=stream, stderr=subprocess.STDOUT)
     if completed.returncode:
         raise RuntimeError(f"Earth2 runtime exited {completed.returncode}; see {log}")
-    report = json.loads(log.read_text(encoding="utf-8").strip().splitlines()[-1])
+    report = json.loads(log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1])
     if prepare_only:
         donor_start = time.perf_counter()
         donor = _donor(table=table, row=row, cycle=cycle, area=crop, out=out, force=force)
@@ -669,7 +669,7 @@ def run_model(*, model: str | None, cycle: datetime, hours: int, area, out: Path
             {"stage": "donor", "seconds": round(time.perf_counter() - donor_start, 3),
              "parallelism": donor.get("parallelism", "native threads / network; see donor receipt")}]
         report["wall_seconds"] = round(time.perf_counter() - started, 3)
-        (out / "earth2-loader-preparation.json").write_text(json.dumps(report, indent=2) + "\n")
+        (out / "earth2-loader-preparation.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         return report
     donor_start = time.perf_counter()
     donor = _donor(table=table, row=row, cycle=cycle, area=crop, out=out, force=force)
@@ -842,14 +842,14 @@ def verify_handoff(hints, handoff, *, out):
     if arguments.count("--input-list") != 1:
         raise MemberIdentityRefusal("Generated forcing needs exactly one bound input-list")
     listing = Path(arguments[arguments.index("--input-list") + 1]).resolve(strict=True)
-    fetched = json.loads((listing.parent / RECEIPT).read_text())
+    fetched = json.loads((listing.parent / RECEIPT).read_text(encoding="utf-8"))
     if (fetched["source"] != source or
             parse_cycle(datetime.fromisoformat(str(fetched["cycle"])).strftime("%Y-%m-%dT%H"), "era5")
             != parse_cycle(hints["cycle"], "era5")):
         raise MemberIdentityRefusal("Generated receipt source/cycle differs from the request")
     expected = [item for item in fetched["runner"]["files"]
                 if item["member"] == member and item["lead_hours"] >= fetched["forecast_start_hour"]]
-    paths = [str(Path(line).resolve(strict=True)) for line in listing.read_text().splitlines() if line.strip()]
+    paths = [str(Path(line).resolve(strict=True)) for line in listing.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not paths or paths != [str(Path(item["path"]).resolve()) for item in expected] or len(set(paths)) != len(paths):
         raise MemberIdentityRefusal("Generated input-list differs from the member's recorded trajectory")
     def check(item):
@@ -881,11 +881,11 @@ def verify_handoff(hints, handoff, *, out):
     target = out / f"member-inputs-{key}.txt"
     text = "".join(path + "\n" for path in paths)
     try:
-        with target.open("x") as stream:
+        with target.open("x", encoding="utf-8") as stream:
             stream.write(text)
     except FileExistsError:
-        if target.read_text() != text:
+        if target.read_text(encoding="utf-8") != text:
             raise MemberIdentityRefusal("Verified generated-member input-list is corrupt")
     receipt["input_list"] = str(target.resolve())
-    (out / f"member-verification-{key}.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    (out / f"member-verification-{key}.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt

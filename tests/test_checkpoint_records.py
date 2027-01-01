@@ -21,6 +21,7 @@ from test_restart import _cfg, _fill_setup
 HELPERS = {"strict_mass_header": tiled_header.strict_mass_header, "driver_restart_header": tiled_header.driver_restart_header,
            "strict_theta_header": restart.strict_theta_header, "_fire_header": restart._fire_header,
            "header_defaults": restart.restart_continuation.header_defaults,
+           "header_widths": restart.restart_continuation.header_widths,
            "maxima_header": importlib.import_module("gpuwm.core.uh_diag").maxima_header}
 #: Named by both writers in a loop over one list, or a copy of what the caller or the state gives.
 OPAQUE = {"written", "dict"}

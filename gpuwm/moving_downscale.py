@@ -69,6 +69,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -707,34 +708,6 @@ def _segment_geometry(segment: Segment) -> tuple[dict, dict, np.ndarray | None]:
     return reference, disagreement, nested
 
 
-def _taken_as_it_is(change) -> bool:
-    """Whether later frames over ground that changed by ``change`` (m) are read as before parents with nests were taken."""
-    from gpuwm import nest_ground
-
-    return (nest_ground.SMALL_CHANGE_UNDER_A_FOLLOWING_CHILD == "as-it-is"
-            and float(np.max(change)) <= _GEOMETRY_TOLERANCE["HGT"])
-
-
-def _rows_without_own_ground(place, footprints, configured: int) -> int:
-    """The edge rows of a parent that moves whose ground is not its own (:func:`gpuwm.moving_ground.blended_rows`).
-
-    Counted beside the parent's own nests; as before those were known, where every segment ``place`` plans with that
-    count is taken as it is.
-    """
-    if not parent_moves(footprints):
-        return 0
-    from gpuwm.nest_ground import nest_places
-
-    rows = blended_rows(footprints, configured)
-    if not _taken_as_it_is(0.0) or not nest_places(footprints):
-        return rows
-    before = blended_rows(footprints, configured, beside_nests=False)
-    try:
-        return before if all(_segment_geometry(segment)[2] is None for segment in place(before)) else rows
-    except MovingDownscaleRefusal:
-        return rows
-
-
 def _under_nests(segment: Segment, reference, readings, own) -> np.ndarray | None:
     """``(frame, j, i)``: where a two-way nest inside the parent gave a frame another ground than ``reference``'s.
 
@@ -750,7 +723,7 @@ def _under_nests(segment: Segment, reference, readings, own) -> np.ndarray | Non
     if own is not None:
         apart = np.where(own, apart, 0.0)
     nested = apart > SAME_GROUND_M
-    if not nested.any() or _taken_as_it_is(apart):
+    if not nested.any():
         return None
     try:
         # The whole parent is asked, not the window alone: frames of two runs differ everywhere.
@@ -1248,7 +1221,7 @@ def draw_window_starts(out: Path, closing, render_products, *, segments,
             with render_inputs_file() as inputs:
                 command = render_command(plan, [frame], context_frames=context,
                                          inputs_file=inputs)
-                completed = subprocess.run(command, capture_output=True, text=True)
+                completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
             draw = {"frame": frame.name, "products": plan["render_products"],
                     "rc": completed.returncode}
             if completed.returncode != 0:
@@ -1458,7 +1431,7 @@ NOT_FOR_A_CHAIN["parent_strip"] = NOT_FOR_A_CHAIN["until_strip_end"]
 
 #: The targets of ``--follow target`` that read each option.
 TARGET_OPTIONS = {
-    "follow_path": ("path",), "follow_segment": ("low", "cape-shear", "boundary", "object"),
+    "follow_path": ("path",), "follow_path_again": ("path",), "follow_segment": ("low", "cape-shear", "boundary", "object"),
     "follow_boundary_field": ("boundary",), "follow_field": ("object",),
     "follow_threshold": ("low", "cape-shear", "boundary", "object"),
 }
@@ -1931,7 +1904,7 @@ def draw_run_windows(out: Path, closing, render_products) -> dict:
     with render_inputs_file() as inputs:
         command = render_command(plan, closing, context_frames=context,
                                  inputs_file=inputs)
-        completed = subprocess.run(command, capture_output=True, text=True)
+        completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
     record["seconds"] = round(time.perf_counter() - started, 1)
     record["rc"] = completed.returncode
     record["maps"] = sum(
@@ -2026,7 +1999,8 @@ def _moving_edge_record(segments):
 #: whether it runs whole or in tiles.  The path, the parent and its checkpoint are compared by what they give;
 #: everything else word for word.
 CARRY_ON_MAY_DIFFER = frozenset((
-    "out", "hours", "carry_on", "func", "command", "parent", "parent_restart", "follow_path", "vram_gib", "auto_vram",
+    "out", "hours", "carry_on", "func", "command", "parent", "parent_restart", "follow_path", "follow_path_again",
+    "vram_gib", "auto_vram",
     "tiles", "tiles_vram_gib", "card", "devices", "no_memory_gate", "dry_run", "explain", "interactive", "help_all",
     "highres_cache", "health_interval_seconds"))
 
@@ -2242,6 +2216,65 @@ def _as_begun(old: dict, segments, place) -> list[Segment]:
                 plans[rows] = place(rows)
             begun[index] = plans[rows][index]
     return begun
+
+
+def _where_it_went(old: dict, segments) -> list[Segment]:
+    """``segments``, the finished ones of ``old`` where they ran (``--follow-path-again``): the path that placed them has
+    been corrected since."""
+    went = list(segments)
+    for index, (kept, segment) in enumerate(zip(
+            [row for row in old["segments"] if row.get("result") == "PASS"], segments)):
+        (child_i, child_j), (window_i, window_j) = kept["child_lattice_start"], kept["window_lattice_start"]
+        went[index] = replace(segment, child_i=child_i, child_j=child_j, window_i=window_i, window_j=window_j,
+                              clamped=bool(kept["clamped_to_parent"]), target=tuple(kept["track_target_lattice"]))
+    return went
+
+
+class _PathAgain:
+    """``--follow-path-again``: the file of the path is read again as each segment begins.
+
+    Whoever watches the run writes a corrected path beside the old file and
+    renames it.  The segments that have not begun are placed anew by the rule
+    that placed them first; what was prepared ahead for another place is not
+    used (:meth:`gpuwm.moving_window._Window.take`).  A file that cannot be
+    read leaves the path as it was: that is no reason to end a run.
+    """
+
+    def __init__(self, path: Path, footprints, grid, track, place):
+        self.path, self.footprints, self.grid, self.place = Path(path), footprints, grid, place
+        self.track, self.sum = track, None
+        try:
+            rows, now = self._read()
+            if rows == list(track):     # else it was written anew since: the first segment reads that
+                self.sum = now
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def _read(self):
+        """``(rows, checksum)`` of one and the same version of the file."""
+        from gpuwm.setup_targets import read_path
+
+        while True:
+            before = zlib.crc32(self.path.read_bytes())
+            rows = read_path(self.path)
+            if zlib.crc32(self.path.read_bytes()) == before:
+                return rows, before
+
+    def begins(self, segments, index: int) -> bool:
+        """Before segment ``index``: whether ``segments[index:]`` stand anew.  Says one line either way."""
+        changed = False
+        try:
+            rows, now = self._read()
+            if now != self.sum:
+                targets, _ = child_targets(self.footprints, self.grid, mode="storm", point=None, track=rows)
+                segments[index:] = self.place(targets)[index:]
+                self.track, self.sum, changed = rows, now, True
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"gpuwm downscale --follow: {self.path} could not be read again before segment {index + 1} ({error}); "
+                  "the child goes on along the path it has", file=sys.stderr, flush=True)
+        print(json.dumps({"event": "path_read", "segment": index + 1, "changed": changed,
+                          "child_ij": [segments[index].child_i, segments[index].child_j], "path_crc32": self.sum}), flush=True)
+        return changed
 
 
 def _same_parent(out: Path, segment: Segment) -> None:
@@ -2570,15 +2603,19 @@ def _moving_downscale(args, held) -> int:
         targets, basis = child_targets(footprints, grid, mode=mode,
                                        point=point, track=track)
 
-    def place(rows):
+    def place(rows, targets=targets):
         return plan_segments(
             footprints, targets, span_i=span_i, span_j=span_j, start=start, seconds=seconds, every=every, edge=edge,
             blend=Blend(rows) if rows else None, cuts=cuts,
             hypsometric_opt=int(parent_config.get("hypsometric_opt", 2)))
 
-    segments = place(_rows_without_own_ground(
-        place, footprints,
-        int(parent_config.get("spec_bdy_width", 5)) + int(header.get("blend_width", WRF_BLEND_WIDTH))))
+    blended = blended_rows(
+        footprints, int(parent_config.get("spec_bdy_width", 5)) + int(header.get("blend_width", WRF_BLEND_WIDTH)))
+    segments = place(blended)
+    again = None
+    if getattr(args, "follow_path_again", False):
+        again = _PathAgain(args.follow_path, footprints, grid, target_track,
+                           lambda corrected: place(blended, corrected))
     older = _noted_no_call(old)
     whole = old["child"].get("seam") == "whole" if older else goes_on_whole(args)
     own_sha256 = None
@@ -2631,6 +2668,8 @@ def _moving_downscale(args, held) -> int:
                 "not a following child's folder.  Nothing was changed; run the call without --carry-on into a new "
                 "--out")
         begun_at = _as_begun(old, segments, place)
+        if again is not None:
+            begun_at = _where_it_went(old, begun_at)
         finished = _finished_segments(out, old, record, begun_at)
         segments = [*begun_at[:len(finished)], *segments[len(finished):]]
         if len(finished) < len(segments):
@@ -2735,8 +2774,15 @@ def _moving_downscale(args, held) -> int:
         from gpuwm.moving_compile import read_packs_ahead
         read_packs_ahead()
     already = len(runs)
-    places = functools.partial(path_places, segments[already:], grid, ratio=ratio)
-    for segment in segments[already:]:
+
+    def places():
+        return path_places(segments[already:], grid, ratio=ratio)
+
+    for index in range(already, len(segments)):
+        if again is not None and again.begins(segments, index):
+            from gpuwm.setup_targets import write_track_csv
+            write_track_csv(track_path, again.track)
+        segment = segments[index]
         seg_started = time.perf_counter()
         name = f"s{segment.index:02d}"
         crop_dir = out / SEGMENTS_DIR / f"{name}-parent"
@@ -2785,6 +2831,9 @@ def _moving_downscale(args, held) -> int:
             turn.prepare(warm["warm_from"])
         elif runs:          # the door prices this segment on the card's free memory
             card_release.free_between_runs()
+            if index > already:
+                from gpuwm.downscale_pricing import ran_here
+                ran_here()
         # A resident follower hands over its live arrays instead (moving_resident).
         after = Closing() if whole and following is not None and turn is None else None
         seg_args._seam = Seam(before, after)

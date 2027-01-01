@@ -26,7 +26,7 @@ def replay():
     from gpuwm.core.fp32_ulp import fp32_ulp_distance
     from gpuwm.numerics import mode
 
-    capture = json.loads(data_assets.require_verify_oracle(CAPTURE).read_text())
+    capture = json.loads(data_assets.require_verify_oracle(CAPTURE).read_text(encoding="utf-8"))
     records = []
     for rec in capture["records"]:
         nz = rec["nz"]
@@ -65,6 +65,6 @@ if __name__ == "__main__":
     result = replay()
     text = json.dumps(result, indent=2) + "\n"
     if len(sys.argv) > 1:
-        Path(sys.argv[1]).write_text(text)
+        Path(sys.argv[1]).write_text(text, encoding="utf-8")
     print(text, end="")
     raise SystemExit(bool(result["differing_words"]))

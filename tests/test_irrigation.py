@@ -132,3 +132,55 @@ def test_calendar_matches_the_public_wrf_date_leaf_fixture():
         _,start,_,elapsed=line.split()
         got.append(irrigation_calendar_scalars(datetime.strptime(start,'%Y-%m-%d_%H:%M:%S.%f'),float(elapsed)))
     assert np.array_equal(np.asarray(got,np.float32).view(np.uint32),ref.view(np.uint32))
+
+
+@pytest.mark.parametrize("land, scheme, method", [
+    (2, 1, "_run_noah"), (2, 2, "_run_noah"), (2, 2, "_run_noah_mosaic"),
+    (3, 2, "_run_ruc"), (4, 2, "_run_noahmp"),
+])
+@pytest.mark.parametrize("mode, bldt, held, interval, expected", [
+    ("fast", 0., 1, 10., 10.),
+    ("fast", 1., 1, 60., 60.),
+    ("fast", 0., 3, 27., 27.),  # Unequal steps of 8, 9 and 10 seconds.
+    ("strict", 1., 1, 60., 10.),
+])
+def test_surface_irrigation_interval(monkeypatch, land, scheme, method, mode,
+                                     bldt, held, interval, expected):
+    """Capture the seconds multiplying the irrigation rate at each land surface."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from gpuwm import numerics, wrf_exact
+    from gpuwm.core import kernels
+    from gpuwm.core.physics import PhysicsDriver
+
+    if mode == "fast" and wrf_exact.ENABLED:
+        pytest.skip("Exact mode keeps the native time step")
+    monkeypatch.setattr(numerics, "_mode", mode)
+    monkeypatch.setenv("GPUWM_MULTIRATE_PHYSICS", str(int(held > 1)))
+    monkeypatch.setenv("GPUWM_MULTIRATE_PBL_STEPS", str(held))
+    cfg = config(sf_surface_physics=land, sf_surf_irr_scheme=scheme,
+                 irr_num_hours=24, irr_daily_amount=25., bldt=bldt)
+    driver = object.__new__(PhysicsDriver)
+    driver.state = SimpleNamespace(elapsed_seconds=60.)
+    driver.irrigation_start_time = datetime(2024, 6, 1)
+    driver.bldt_seconds = interval
+    driver.mp_physics = cfg.mp_physics
+    plane = np.zeros((cfg.ny, cfg.nx), np.float32)
+    driver._pending_rainbl = plane.copy()
+    driver.microphysics = SimpleNamespace(sr=plane)
+    names = ("tsk br sfcprs sfctmp qv1 dz8w1 rib sr rainbl irrigation "
+             "irr_ph_field irrigation_channel")
+    driver.fields = {name: plane.copy() for name in names.split()}
+    atmosphere = {name: np.stack((plane, plane)) for name in
+                  ("temperature", "qv", "dz", "p_interface")}
+
+    class Launched(Exception):
+        pass
+
+    def capture(grid, block, args):
+        assert args[-6] == expected  # dt precedes nx, ny, x0, y0 and ring.
+        raise Launched
+
+    monkeypatch.setattr(kernels, "get_kernel", lambda unit, name: capture)
+    with pytest.raises(Launched):
+        getattr(driver, method)(atmosphere, cfg, 6)

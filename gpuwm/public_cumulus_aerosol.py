@@ -37,7 +37,7 @@ def binary(name, variable):
 
 def public_asset(source_directory):
     """Default on-demand public replacement; never open the uncleared table."""
-    source = json.loads(SOURCE.read_text())
+    source = json.loads(SOURCE.read_text(encoding="utf-8"))
     root = Path(os.environ.get("GPUWM_PUBLIC_AEROSOL_CACHE", Path.home() / ".gpuwm/aerosol"))
     override = os.environ.get("GPUWM_PUBLIC_AEROSOL")
     candidates = [Path(override)] if override else [Path(source_directory) / FILENAME, root / FILENAME]

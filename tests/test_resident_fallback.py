@@ -27,6 +27,7 @@ import pytest
 from gpuwm.core import resident_admission as ra
 from gpuwm.core.resident_admission import MEMORY_GATE_OVERRIDE_ENV
 from gpuwm.ingest.memory_refusal import ResidentMemoryRefused
+from conftest import requires_cupy
 
 GIB = 1024 ** 3
 #: Spelled out, so each test (not the module's collection) is what fails on a source without the switch.
@@ -307,6 +308,7 @@ def test_the_wrfinput_door_says_it_left_the_resident_road(tmp_path, monkeypatch,
     assert slept == [] and "try 1 of" not in said
 
 
+@requires_cupy
 def test_the_wrfinput_door_waits_for_a_shared_card_and_stays_resident(tmp_path, monkeypatch, capsys):
     """``--allow-shared-gpu``: short twice, then free; the run is admitted resident on its third try.
 
@@ -338,6 +340,7 @@ def test_the_wrfinput_door_gives_up_a_card_that_stays_short_loudly(tmp_path, mon
     assert sum(line.startswith("WARNING: this forecast left the resident") for line in said.splitlines()) == 1
 
 
+@requires_cupy
 def test_a_run_that_fits_prints_nothing_new(tmp_path, monkeypatch, capsys):
     """The default road: one card reading, admitted, no retry line and no warning."""
     from test_resident_admission import _ConstructorReached

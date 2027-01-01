@@ -161,3 +161,36 @@ def test_the_receipt_names_which_engine_produced_the_fields(dataset):
         assert symbol in receipt["engine_detail"], (
             "the receipt must name the entries that produced the numbers; "
             "a receipt that only says 'rust' cannot be audited")
+
+
+def test_only_bracketing_months_are_mapped_and_reused(dataset, monkeypatch):
+    clim = wif.load_wif_climatology(dataset)
+    lat, lon, pb, phb = _equiv.model_grid(7, 9, 12)
+    dates = ("2024-12-15", "2024-12-16", "2025-01-14", "2025-01-16", "2024-02-29")
+    mapper = wif.four_pt_bilinear_rust
+    held = {name: mapper(getattr(clim, name), *clim.axis_parameters(), lat, lon)
+            for name in ("pressure", "qnwfa", "qnifa")}
+    calls = []
+
+    def counted(field, *args):
+        calls.append(field.shape[0])
+        return mapper(field, *args)
+
+    monkeypatch.setattr(wif, "four_pt_bilinear_rust", counted)
+    monkeypatch.setattr(wif, "_HORIZONTAL", {})
+    for date in dates:
+        actual, receipt = wif.wif_fields_for_grid(clim, lat, lon, date, pb, phb)
+        now = {key: wif.monthly_interp_to_date(value, date) for key, value in held.items()}
+        pressure, (water, ice) = wif.orient_bottom_up(now["pressure"], now["qnwfa"], now["qnifa"])
+        expected = {"nwfa": wif.vert_interp_wif_column_grid_rust(water, pressure, pb),
+                    "nifa": wif.vert_interp_wif_column_grid_rust(ice, pressure, pb)}
+        expected["nwfa2d"], expected["nifa2d"] = wif.wif_surface_emission(water[0], phb)
+        assert receipt["temporal"]["month1"] == wif.monthly_interp_weights(date)[0]
+        for name in expected:
+            assert actual[name].tobytes() == expected[name].tobytes(), (date, name)
+    assert calls == [2] * 12  # four distinct pairs, three fields each
+    bottom = np.argmax(clim.pressure[0, :, 0, 0])
+    expected = wif.monthly_interp_to_date(held["qnwfa"], dates[1])[bottom]
+    actual = wif.wif_lowest_number_for_grid(clim, lat, lon, dates[1])
+    assert actual.tobytes() == expected.tobytes()
+    assert calls[-1] == 2

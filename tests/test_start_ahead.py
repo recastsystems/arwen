@@ -97,8 +97,8 @@ raise SystemExit(2)
 """], capture_output=True, text=True, timeout=120)
     assert done.returncode == 2, done.stderr
     pid, cache = done.stdout.split()
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid), 0)
+    from gpuwm.hydro.retention import _alive
+    assert not _alive(int(pid))
     assert not os.path.exists(cache)
 
 
@@ -182,8 +182,17 @@ def test_the_next_call_reads_for_itself_the_same_tables(tables):
     tables.runtime.read_ahead(tables.root)
     first = tables.runtime._host_tables(tables.root, "wrf_461")
     again = tables.runtime._host_tables(tables.root, "wrf_461")
-    assert same(tables, first) and same(tables, again) and sorted(tables.read) == sorted(tables.names)
-    assert dict(again.array_sha256) == {}
+    assert same(tables, first) and same(tables, again)
+    if files_ahead._library() is None:
+        assert sorted(tables.read) == sorted(tables.names)
+        assert dict(again.array_sha256) == {}
+    else:
+        assert tables.read == []
+        assert again.array_sha256 == first.array_sha256
+    assert all(again.arrays[name] is not first.arrays[name] for name in tables.arrays)
+    damage(tables.root / tables.names[0], 5)
+    with pytest.raises(ValueError, match=tables.names[0]):
+        tables.runtime._host_tables(tables.root, "wrf_461")
 
 
 def damage(path, at, byte=0x55):
@@ -210,7 +219,11 @@ def test_a_table_damaged_before_or_after_it_was_read_ahead_is_refused_by_name(ta
         breaks()
     tables.runtime.read_ahead(tables.root)
     if not before:
-        breaks()
+        try:
+            breaks()
+        except PermissionError:      # Windows lets nobody take a file away that is being read
+            assert breakage == "gone" and os.name == "nt"
+            return
     with pytest.raises((ValueError, FileNotFoundError), match=tables.names[-1]):
         tables.runtime._host_tables(tables.root, "wrf_461")
 

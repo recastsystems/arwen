@@ -1,7 +1,7 @@
 """severe_diagnostics.cu compiled as C++, and a state of plain columns, for its tests.
 
-The kernels use nothing of CUDA but the thread index, so the same text compiles with g++; two
-loops over the index stand in for the launches.
+The kernels use nothing of CUDA but the thread index, so the same text compiles with g++; a loop
+over the index stands in for each launch.
 """
 from __future__ import annotations
 
@@ -45,10 +45,11 @@ def compiler():
 
 
 def build(folder: Path):
-    """Both kernels with the call shape of a cupy kernel, by name, from the unit's own text."""
+    """The kernels with the call shape of a cupy kernel, by name, from the unit's own text."""
     text = SOURCE.read_text(encoding="utf-8")
     loops = {"severe_helicity_columns": "for (int x = 0; x < nx * ny; ++x) { blockIdx.x = x;",
              "severe_helicity_maxima": "for (int x = 0; x < nx * ny; ++x) { blockIdx.x = x;",
+             "severe_sea_level_pressure": "for (int x = 0; x < nx * ny; ++x) { blockIdx.x = x;",
              "severe_diagnostics_step": "for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) { blockIdx.x = x; blockIdx.y = y;"}
     found = {}
     unit = SHIM + "".join(SOURCE.with_name(name).read_text(encoding="utf-8").replace("#pragma once", "")

@@ -21,8 +21,9 @@ SCHEMES = ("thompson", "thompson_classic", "thompson_fork", "mynn_pbl", "cldfra3
 
 def _mode(monkeypatch, strict=False):
     from gpuwm import numerics
-    for name in ("GPUWM_NUMERICS", "GPUWM_WRF_EXACT", "GPUWM_BINARY32"):
+    for name in ("GPUWM_NUMERICS", "GPUWM_WRF_EXACT", "GPUWM_BINARY32", cold.ENV):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(fp32, "_HELD", [])      # an adjoint run by an earlier test of this process holds the native words
     for name, word in PLAIN.items():
         monkeypatch.setenv(name, word)
     monkeypatch.setattr(numerics, "_mode", "strict" if strict else "fast")

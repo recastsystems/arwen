@@ -49,7 +49,8 @@ def test_the_forecast_program_has_the_launched_entries_only(monkeypatch, parts):
     entries = lambda text: set(re.findall(r'^extern "C" __global__ (?:__maxnreg__\(\d+\) )?void (\w+)\(', text, re.MULTILINE))
     whole, kept = sbm.module_source(oracle=True), sbm.module_source()
     launched = LAUNCHED - {"fsbm_columns_f32", "fsbm_prepare_columns_f32"} | PARTS if parts else LAUNCHED
-    assert entries(kept) == launched and len(entries(whole)) == 10
+    short = {"fsbm_short_fill_f32", "fsbm_collide_short_f32", "fsbm_collide_left_f32"} if sbm.in_32_bits() else set()
+    assert entries(kept) == launched | short and len(entries(whole)) == 10
     for name in launched - PARTS:      # what is launched keeps its text
         body = re.search(r'^extern "C" __global__ void ' + name + r'\(.*?^\}\n', whole, re.S | re.M)[0]
         assert body in kept

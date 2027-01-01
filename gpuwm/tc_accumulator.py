@@ -28,7 +28,7 @@ def load_request(path, config):
     from gpuwm.go_cli import GoRefusal
     path = Path(path).resolve()
     try:
-        request = json.loads(path.read_text())
+        request = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise GoRefusal(f"--cyclone-products cannot read {path}: {error}; no cyclone diagnostics can be bound") from None
     if not isinstance(request, dict):
@@ -132,7 +132,7 @@ def go_scope(function):
         from gpuwm.prep_output import why_it_stopped
         try:
             probe = subprocess.run([str(renderer), '--tc-accumulator-abi'], capture_output=True,
-                                   text=True, timeout=15, env=rustwx.renderer_env())
+                                   text=True, timeout=15, env=rustwx.renderer_env(), encoding="utf-8", errors="replace")
             compatible = probe.returncode == 0 and probe.stdout.strip() == 'gpuwm.tc-accumulator.v1'
             why = why_it_stopped(probe, renderer)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -162,6 +162,17 @@ class Capture:
         self.common = None
         self.fixes = []
         self.diagnostic_seconds = 0.
+
+    def member_mark(self, member_id, seconds):
+        """The swaths are running maxima on the card, which no checkpoint holds: only the run's own start can be gone back to."""
+        return {} if self.common is None else None
+
+    def member_take_back(self, member_id, held):
+        """The run begins again on shorter steps, and with it every swath (gpuwm.stability_retry)."""
+        self.model = self.common = None
+        self.native_key = None
+        self.fixes.clear()
+        return []
 
     def initialize(self, *, model=None, **kwargs):
         if model is not None:
@@ -198,7 +209,7 @@ class Capture:
         from gpuwm.core.ground_planes import ground_of
         ground = ground_of(node.state)
         common.observe(node=node, model=model, ground=ground)
-        gust, pressure = diagnose(ground)
+        gust, pressure = diagnose(ground, node.cfg.run.dx)
         sampled_gust, sampled_pressure = common.sample(gust), common.sample(pressure)
         gust_valid = common.inside & cp.isfinite(sampled_gust)
         pressure_valid = common.inside & cp.isfinite(sampled_pressure)
@@ -247,17 +258,17 @@ class Capture:
             gust_method="rw-post surface-layer similarity (Panofsky/IFS), CUDA; diagnostic gust, not a resolved three-second observation",
             pressure_method="raw sea-level surface-pressure minimum over water; no smoothing; wind within 150 km of the field centre")
         path = self.root/'receipt.json'
-        path.write_text(json.dumps(receipt, indent=2)+'\n')
+        path.write_text(json.dumps(receipt, indent=2)+'\n', encoding="utf-8")
         started = time.perf_counter()
         receipt['render'] = rustwx.run_cyclone_product_renderer(rustwx.find_renderer(), path)
         receipt['render_seconds'] = time.perf_counter()-started
         receipt['status'] = 'completed'
-        path.write_text(json.dumps(receipt, indent=2)+'\n')
+        path.write_text(json.dumps(receipt, indent=2)+'\n', encoding="utf-8")
         print(f"go: every-step cyclone receipt: {path}")
 
 
-def diagnose(state):
-    """The rw-post similarity gust and the sea-level pressure, from ground planes alone (a state or ground_planes' view)."""
+def diagnose(state, dx):
+    """The rw-post similarity gust and the sea-level pressure, from ground planes (a state or ground_planes' view)."""
     import cupy as cp
     import numpy as np
     fields = state.physics.fields
@@ -281,7 +292,7 @@ def diagnose(state):
     kernel(((nx*ny+255)//256,), (256,), (column, column, column, column, *ground,
         np.int32(nx*ny), np.int32(1), gust, unused))
     from gpuwm.tc.intensity import surface_pressure_hpa
-    return gust, surface_pressure_hpa(state)
+    return gust, surface_pressure_hpa(state, dx)
 
 
 # Seeded from this tree's rw-post group_e/column.rs (similarity gust) and

@@ -138,9 +138,9 @@ FIELD_INDEX = MappingProxyType({name: i for i, name in enumerate(FIELD_NAMES)})
 def _cfe_source():
     """The committed unit with its libm header spliced in, as compiled."""
     path = Path(__file__).parents[1] / "core" / "kernels" / "nextgen_cfe.cu"
-    return path, path.read_text().replace(
+    return path, path.read_text(encoding="utf-8").replace(
         '#include "glibc_flt64.cuh"',
-        (path.parent / "glibc_flt64.cuh").read_text())
+        (path.parent / "glibc_flt64.cuh").read_text(encoding="utf-8"))
 
 
 def frame_module():
@@ -360,7 +360,7 @@ def load_prepared(manifest_path, raw_library=None, *, payload_root=None, strict=
     """
     import cupy as cp
 
-    manifest = json.loads(Path(manifest_path).read_text())
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     if (manifest["schema"] not in ("cfe.capture.pack/v1", "cfe.initial.pack/v1")
             or tuple(manifest["field_names"]) != FIELD_NAMES
             or tuple(manifest["option_names"]) != OPTION_NAMES
@@ -448,7 +448,7 @@ def prepare(*, settings, options, state, physics, device_id, mode, components):
     if not binding or not binding.get("catchment_ids") or not binding.get("time_origin"):
         raise ValueError("CFE preparation requires catchment order and time origin identity")
     expected_ids = binding["catchment_ids"]
-    packet = json.loads(Path(options["manifest"]).read_text())
+    packet = json.loads(Path(options["manifest"]).read_text(encoding="utf-8"))
     if packet["schema"] == "cfe.initial.pack/v1":
         if (packet["catchments"] != list(expected_ids)
                 or packet["time_origin"] != binding["time_origin"]):

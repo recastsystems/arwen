@@ -64,7 +64,7 @@ pub const Q_TVGROUND: usize = 1;
 pub const Q_MAPS_RAW: usize = 2;
 pub const N64_EXTRA: usize = 3;
 
-/// The largest level count the CUDA column kernel holds per thread.
+/// The largest supported level count for the CUDA column kernel.
 pub const GPU_NZ_MAX: usize = 160;
 
 #[derive(Debug, Clone)]
@@ -786,13 +786,20 @@ mod tests {
         let levels: Vec<f64> = (0..37).map(|i| 10000.0 + 2500.0 * i as f64).collect();
         let cpu = compute_cpu(&f, &levels).unwrap();
         let g = crate::gpu::GpuPost::open_with(0, crate::gpu::test_image()).expect("an NVIDIA GPU");
-        let gpu = crate::plev::gpu::compute(&f, &levels, &g).expect("GPU path");
-        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
-        assert!(same(&cpu.plev, &gpu.plev), "pressure levels differ");
-        assert!(same(&cpu.pwat, &gpu.pwat));
-        assert!(same(&cpu.mslp, &gpu.mslp));
-        assert!(same(&cpu.maps_mslp, &gpu.maps_mslp));
-        assert!(same(&cpu.membrane_slp, &gpu.membrane_slp));
+        let same = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+        };
+        // The smaller budget forces multiple column strips and complete
+        // pressure-level batches on this small grid. Compare every word.
+        for budget in [crate::tiles::BYTES, 512 << 10] {
+            let gpu = crate::plev::gpu::compute_with_budget(&f, &levels, &g, budget).expect("GPU path");
+            assert!(same(&cpu.plev, &gpu.plev), "pressure levels differ");
+            assert!(same(&cpu.pwat, &gpu.pwat));
+            assert!(same(&cpu.mslp, &gpu.mslp));
+            assert!(same(&cpu.maps_mslp, &gpu.maps_mslp));
+            assert!(same(&cpu.membrane_slp, &gpu.membrane_slp));
+            assert!(same(&cpu.t700, &gpu.t700));
+        }
         assert!(cpu.membrane_active_levels > 0);
     }
 

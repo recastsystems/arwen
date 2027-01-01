@@ -163,12 +163,19 @@ def test_existing_progress_timer_boundaries(tmp_path, monkeypatch):
     relay.start()
     log = StepLog(start_time=datetime(2026, 1, 1), run_seconds=3600,
                   text_stream=None, jsonl_path=tmp_path / "progress.jsonl")
+    # Preflight has finished before the runner can open the log.
+    end = int(time.time() * 1000) - 4200
+    log.phase("preflight_verify", 1.7, measured_end_unix_ms=end)
     log.domain_step(grid_id=1, step_count=1, model_seconds=10, step_wall_seconds=0.05)
     time.sleep(0.06)
     log.domain_step(grid_id=1, step_count=2, model_seconds=20, step_wall_seconds=0.04)
     log.close()
     relay.finish()
     rows = _records(path)
+    preflight = [row for row in rows if row["stage"] == "boot.forecast.preflight_verify"]
+    assert [r["phase"] for r in preflight] == ["begin", "end"]
+    assert datetime.fromisoformat(preflight[1]["t_utc"].replace("Z", "+00:00")).timestamp() == end / 1000
+    assert preflight[1]["t_mono"] - preflight[0]["t_mono"] == pytest.approx(1.7, abs=0.001)
     first = [row for row in rows if row["stage"] == "forecast.first_step"]
     integration = [row for row in rows if row["stage"] == "forecast.integrate"]
     assert [row["phase"] for row in first] == ["begin", "end"]

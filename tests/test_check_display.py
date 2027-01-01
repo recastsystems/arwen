@@ -5,7 +5,7 @@ import json
 import pytest
 
 from gpuwm import cli, domain_wizard
-from gpuwm.core import preflight as pf
+from gpuwm.core import preflight as pf, streaming
 from test_check_host_memory import _fetch_only_config, _era5_case_config, _stub_the_decoded_inputs
 from test_check_nested_mixed_road import _nested_auto_tiles
 
@@ -15,6 +15,7 @@ def config(tmp_path, monkeypatch):
     monkeypatch.setenv("GPUWM_NO_LOCAL_GPU", "1")
     monkeypatch.setattr(pf, "device_physical_total_bytes", lambda **_: None)
     monkeypatch.setattr(pf, "host_available_bytes", lambda: 128 * pf.GIB)
+    monkeypatch.setattr(streaming, "_host_total_bytes", lambda: 128 * pf.GIB)
     return _fetch_only_config(tmp_path)
 
 

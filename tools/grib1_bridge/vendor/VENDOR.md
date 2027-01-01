@@ -188,9 +188,13 @@ auditable local deltas required by the native GFS bridge:
   behaviour (tools/grib1_bridge/VENDOR.md, "Native WPS GRIB2 arithmetic").
   2026-12-22 every unpack refuses a statistical record with zero time
   ranges by discipline, category, number, level and template.
+  2026-12-31 adds `try_unpack_dense_rect` for constant simple fields
+  and dense second-order Template 5.3. It reconstructs every integer,
+  scales the requested rectangle and the two source extrema, and sends
+  unsupported or malformed cases back to the full decoder.
   Patched-file SHA-256 values are respectively
   `22254047da83fafcc06816170b7687127cb9f64bc7e82e4de2d239861c149547`
-  and `cf9216828cb2f5a98c7062e2198b9ca83b302cd920fde3e2e453fed6b54633b3`.
+  and `0dd8706786b5105c6909fbc3c9e7540a159f6ca8fb38b52f33ba55433bb2e176`.
 - `src/grib2/grid.rs` fails closed on a grid-definition template it has no
   point placement for: `grid_latlon` returns `crate::Result` and refuses
   naming the template number (and that supporting it needs the template's

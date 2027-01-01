@@ -25,7 +25,7 @@ def source_profile(source):
 
 
 def _module(cp, *, scalar="float"):
-    source = (Path(__file__).with_suffix(".cu")).read_text()
+    source = (Path(__file__).with_suffix(".cu")).read_text(encoding="utf-8")
     from gpuwm import numerics
     from gpuwm.certify.kernel_manifest import record_module
     options = numerics.effective_options(("--std=c++17", "--fmad=false", f"-DSERIES_TYPE={scalar}"))

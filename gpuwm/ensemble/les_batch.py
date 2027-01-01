@@ -479,7 +479,8 @@ def _write_history(state, cfg, member, outdir, seconds, frame=None):
              "CEN_LAT": np.float32(member.lat), "CEN_LON": np.float32(member.lon),
              **wrf_physics_selector_attrs(cfg)}
     soil = soil_layer_count(cfg) if getattr(cfg, "sf_surface_physics", 0) else None
-    path = Path(outdir) / f"wrfout_d01_{valid}"
+    from gpuwm.filesystem_paths import time_in_name
+    path = Path(outdir) / f"wrfout_d01_{time_in_name(valid)}"
     # The device copy above runs on the member's own stream; the file write
     # is one at a time per process: the writer's publication check reopens
     # the file through netCDF4/HDF5, which is not safe from two threads at
@@ -695,7 +696,7 @@ class MemberRun:
 
     def release(self):
         self.state = None
-        (self.member_dir / "member-receipt.json").write_text(json.dumps(self.receipt, indent=2) + "\n")
+        (self.member_dir / "member-receipt.json").write_text(json.dumps(self.receipt, indent=2) + "\n", encoding="utf-8")
 
 
 def run_member(shape, member, outdir, *, gate=None, log=print, fail_at_step=None):
@@ -859,7 +860,7 @@ def run_alone(plan, member_id, outdir, *, log=print):
     for item in manifest["members"]:
         item.pop("_t", None)
     (outdir / f"les-batch-manifest-alone-{member_id:04d}.json").write_text(
-        json.dumps(manifest, indent=2, default=str) + "\n")
+        json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -904,7 +905,9 @@ def run_batch(plan, outdir, *, member_ids=None, device_id=0, log=print, fail_mem
 
     t_start = time.perf_counter()
     if scheduler == "threads":
-        with ThreadPoolExecutor(max_workers=len(members), thread_name_prefix="les-member") as pool:
+        from gpuwm.core.kernel_stack import for_all
+        with for_all((device_id,), (stepped_config(plan.shape, member) for member in members)), \
+                ThreadPoolExecutor(max_workers=len(members), thread_name_prefix="les-member") as pool:
             futures = [pool.submit(copy_context().run, work, member) for member in members]
             results = [future.result() for future in futures]
         opened = gate.opened_at
@@ -938,7 +941,7 @@ def run_batch(plan, outdir, *, member_ids=None, device_id=0, log=print, fail_mem
                 "execution": "ordinary members, one CUDA stream and pool each, one process, one card",
                 "environment": _environment(), "plan": plan.receipt(), "memory_price": price, "summary": summary,
                 "members": results}
-    (outdir / "les-batch-manifest.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+    (outdir / "les-batch-manifest.json").write_text(json.dumps(manifest, indent=2, default=str) + "\n", encoding="utf-8")
     return manifest
 
 
@@ -1030,7 +1033,7 @@ def _cmd_compare(args):
     verdict = bool(rows) and all(row["identical"] for row in rows)
     print(f"les-batch compare: {len(rows)} members, {'all identical' if verdict else 'NOT identical'}", flush=True)
     if args.json:
-        Path(args.json).write_text(json.dumps({"identical": verdict, "members": rows}, indent=2) + "\n")
+        Path(args.json).write_text(json.dumps({"identical": verdict, "members": rows}, indent=2) + "\n", encoding="utf-8")
     return 0 if verdict else 1
 
 

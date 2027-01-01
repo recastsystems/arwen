@@ -28,6 +28,7 @@ import textwrap
 import pytest
 
 from gpuwm import cli
+from gpuwm.core import preflight, streaming
 
 
 GIB = 1024 ** 3
@@ -164,6 +165,26 @@ def _plan_rows(out):
             if stripped.startswith("d0"):
                 rows.append(stripped)
     return rows
+
+
+@pytest.fixture(autouse=True)
+def host_memory(monkeypatch):
+    """Price the specified card with enough host RAM to stream its child."""
+    monkeypatch.setattr(streaming, "_host_total_bytes", lambda: 128 * GIB)
+    monkeypatch.setattr(preflight, "host_available_bytes", lambda: 128 * GIB)
+
+
+def test_a_host_too_small_for_the_child_still_refuses(tmp_path, capsys, monkeypatch):
+    limit = 4650 * 1024 ** 2
+    monkeypatch.setattr(streaming, "_host_total_bytes", lambda: limit)
+    monkeypatch.setattr(preflight, "host_available_bytes", lambda: limit)
+    config = _nested_auto_tiles(tmp_path)
+    code, out = _check(capsys, config, "--json", "--budget-gib", _FITS_MIXED_ROAD_GIB)
+    plan = json.loads(out)["tree_road"]
+    assert code == 1
+    assert "streamed host storage" in plan["refusal"]
+    assert "host allowance" in plan["refusal"]
+    assert plan["replaces_forecast_term"] is False
 
 
 def test_a_tree_that_only_fits_the_mixed_road_is_admitted(tmp_path, capsys):

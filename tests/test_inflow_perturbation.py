@@ -694,6 +694,44 @@ def _force_pair(cp, faces_mode, nz=8, ny=24, nx=24):
     return generator, node, _tables(cp, nz, ny, nx, 5)
 
 
+def test_a_nest_that_moved_reads_its_new_place_and_its_new_ground():
+    """Both stayed those of the nest's birth, so a nest that followed a storm perturbed by the air it had left."""
+    import types
+
+    from gpuwm.core.nest import NestCoupler
+
+    parent = _CfgNode(_nested_cfg(bl_pbl_physics=1, km_opt=4), grid_id=2, parent_id=1)
+    child = _CfgNode(_nested_cfg(inflow_perturbation=True), parent=parent)
+    generator = ip.build_inflow_perturbation(child)
+    birth, size = generator._footprint[:2], generator._footprint[2:]
+    assert birth == (2, 2)
+    generator._z_half_agl = np.array([250.0, 750.0])
+
+    coupler = object.__new__(NestCoupler)          # the edge itself stands in other tests
+    coupler.child_node, coupler.inflow_perturbation = child, generator
+    coupler.registrations, coupler.placement_generation, coupler.relocation_count = {}, 0, 0
+    for name, result in (("_build_registrations", {}), ("invalidate", None), ("_join_sea", None)):
+        setattr(coupler, name, types.MethodType(lambda self, result=result: result, coupler))
+    child.cfg.i_parent_start, child.cfg.j_parent_start = 9, 6
+    coupler.relocate()
+    assert generator._footprint == (5, 8, *size)
+    # Counted again at the next force, from the ground the nest has then.
+    assert generator._z_half_agl is None
+    coupler.inflow_perturbation = None
+    assert coupler.relocate()["relocation_count"] == 2
+
+
+def test_the_levels_perturbed_after_a_move_are_those_of_the_new_ground():
+    cp = pytest.importorskip("cupy")
+    generator, node, fields = _force_pair(cp, "inflow")
+    generator.apply_at_force(node, fields)
+    assert {row["levels"] for row in generator.injection_receipt()["last_force"].values()} == {2}
+    node.state.phb = node.state.phb * 0.5          # half levels at 125, 375, 625, 875 m
+    generator.relocate()
+    generator.apply_at_force(node, fields)
+    assert {row["levels"] for row in generator.injection_receipt()["last_force"].values()} == {4}
+
+
 def test_the_force_hook_reports_what_it_injected():
     """The receipt carries amplitude, face length and level count."""
     cp = pytest.importorskip("cupy")

@@ -77,7 +77,7 @@ def fetch_asos(networks, lattice, start, end, cache: Path, data=ASOS_SURFACE_DAT
         body = grib.get(url, timeout=300).decode()
         lines = body.splitlines()
         text += lines if not text else lines[1:]
-    out.write_text("\n".join(text) + "\n")
+    out.write_text("\n".join(text) + "\n", encoding="utf-8")
     return [out]
 
 
@@ -87,7 +87,7 @@ def read_asos(files, valids, match_minutes):
     best = {}
     stations = {}
     for f in files:
-        with open(f, newline="") as fh:
+        with open(f, newline="", encoding="utf-8") as fh:
             for r in csv.DictReader(fh):
                 try:
                     t = datetime.strptime(r["valid"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
@@ -124,8 +124,8 @@ def raob_sites(given, cache: Path) -> dict:
         return {str(k).upper(): (float(v[0]), float(v[1])) for k, v in given.items()}
     path = cache / "raob-sites.json"
     if not path.exists():
-        path.write_text(json.dumps({s["id"]: [s["lat"], s["lon"]] for s in iem_stations([RAOB_NETWORK]) if s["id"]}))
-    return {k: (float(v[0]), float(v[1])) for k, v in json.loads(path.read_text()).items()}
+        path.write_text(json.dumps({s["id"]: [s["lat"], s["lon"]] for s in iem_stations([RAOB_NETWORK]) if s["id"]}), encoding="utf-8")
+    return {k: (float(v[0]), float(v[1])) for k, v in json.loads(path.read_text(encoding="utf-8")).items()}
 
 
 def fetch_raob(sites, start, end, cache: Path):
@@ -147,7 +147,7 @@ def read_raob(files, valids, sites):
     unknown = set()
     vset = set(valids)
     for f in files:
-        with open(f, newline="") as fh:
+        with open(f, newline="", encoding="utf-8") as fh:
             for r in csv.DictReader(fh):
                 sid = r.get("station", "")
                 try:
@@ -183,7 +183,7 @@ def read_raob(files, valids, sites):
 # ------------------------------------------------------------------------------------------------ buoys
 def ndbc_locations(table: Path):
     loc = {}
-    for line in table.read_text(errors="replace").splitlines():
+    for line in table.read_text(errors="replace", encoding="utf-8").splitlines():
         parts = line.split("|")
         if len(parts) < 7 or line.startswith("#"):
             continue
@@ -198,7 +198,7 @@ def ndbc_locations(table: Path):
 def ndbc_heights(given=None) -> dict:
     """{station id: height in m}: OBS.json's ``ndbc.heights`` (a table or the path of one) over the table shipped here."""
     if isinstance(given, (str, Path)):
-        given = json.loads(Path(given).read_text())
+        given = json.loads(Path(given).read_text(encoding="utf-8"))
     return {**HEIGHTS_M, **{str(k).upper(): float(v) for k, v in (given or {}).items()}}
 
 
@@ -393,7 +393,7 @@ def glm(lattice, valids, satellite, work: Path):
             rows += [f"{n}\t{a:.5f}\t{b:.5f}" for a, b in zip(la[keep], lo[keep])]
             hours[n]["flashes_in_box"] += int(keep.sum())
     pts = work / "glm-flashes.tsv"
-    pts.write_text("\n".join(rows) + ("\n" if rows else ""))
+    pts.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
     grid = work / "glm-counts.f32"
     info = json.loads(native.run("bin", lattice.lat_path, lattice.lon_path, lattice.ny, lattice.nx, len(valids), pts,
                                  grid, lattice.dx_km))

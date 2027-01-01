@@ -4,6 +4,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 
 use crate::{ERR_DIMENSION, ERR_NONFINITE, ERR_NULL, ERR_PANIC, OK};
@@ -87,6 +88,33 @@ pub unsafe extern "C" fn gpuwm_mask(op: u32, a: *const u8, kind: u32, b: *const 
     })
 }
 
+/// Pack the same byte predicates as `test`. SSE2 compares each lane to zero or
+/// the label, and movemask places lane zero in bit zero, the receipt's order.
+///
+/// # Safety
+/// Each byte operand used by `op` holds sixteen cells starting at `i`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+unsafe fn byte_mask16(op: u32, a: Values, b: Values, code: u8, i: usize) -> u16 {
+    use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    let equal = |v, label: u8| _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8(label as i8))) as u16;
+    let x = _mm_loadu_si128(a.bytes.0.add(i).cast());
+    match op {
+        0 => !equal(x, 0),
+        1 => equal(x, code),
+        2 => !(equal(x, 0) | equal(x, code)),
+        _ => {
+            let y = _mm_loadu_si128(b.bytes.0.add(i).cast());
+            let (left, right) = (!equal(x, 0), !equal(y, 0));
+            match op {
+                3 => left & right,
+                4 => left & !right,
+                _ => left | right,
+            }
+        }
+    }
+}
+
 /// SHA-256 of a mask packed eight cells a byte (first cell in the lowest bit), its count and its first true cells.
 ///
 /// # Safety
@@ -110,7 +138,30 @@ pub unsafe extern "C" fn gpuwm_mask_digest(op: u32, a: *const u8, kind: u32, b: 
             let stop = (at + packed.len() * 8).min(length);
             let bytes = (stop - at).div_ceil(8);
             packed[..bytes].fill(0);
-            for i in at..stop {
+            let tail = at;
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let tail = if kind == 1 && (op < 3 || other == 1) {
+                let mut i = at;
+                while stop - i >= 16 {
+                    let bits = byte_mask16(op, a, b, code, i);
+                    let offset = (i - at) / 8;
+                    packed[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+                    // Enumerate only as many examples as the caller requested.
+                    let mut slot = total as usize;
+                    let mut remaining = bits;
+                    while slot < limit && remaining != 0 {
+                        *first.add(slot) = (i + remaining.trailing_zeros() as usize) as u64;
+                        remaining &= remaining - 1;
+                        slot += 1;
+                    }
+                    total += u64::from(bits.count_ones());
+                    i += 16;
+                }
+                i
+            } else {
+                tail
+            };
+            for i in tail..stop {
                 if test(op, a, b, code, i) {
                     packed[(i - at) / 8] |= 1 << ((i - at) % 8);
                     if (total as usize) < limit { *first.add(total as usize) = i as u64; }
@@ -323,4 +374,122 @@ pub unsafe extern "C" fn gpuwm_real_hydrometeor_crosscheck(
         for (i, total) in totals.iter().enumerate() { *counts.add(i) = total.load(Ordering::Relaxed); }
         if unknown.load(Ordering::Relaxed) != 0 { ERR_NONFINITE } else { OK }
     })
+}
+
+/// Encode the source-order labels or packed support as the text bound into the receipt.
+///
+/// # Safety
+/// `src` holds `n` bytes, `out` and `size` are writable. On success, pass the returned
+/// pair exactly once to `gpuwm_hrrr_labels_free`; the caller owns no other storage.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_hrrr_labels_encode(
+    src: *const u8, n: usize, out: *mut *mut u8, size: *mut usize) -> i32 {
+    guarded(|| {
+        if src.is_null() || out.is_null() || size.is_null() { return ERR_NULL; }
+        if n > isize::MAX as usize { return ERR_DIMENSION; }
+        let data = std::slice::from_raw_parts(src, n);
+        let text = STANDARD.encode(crate::receipt_deflate::encode(data)).into_bytes().into_boxed_slice();
+        *size = text.len();
+        *out = Box::into_raw(text) as *mut u8;
+        OK
+    })
+}
+
+/// # Safety
+/// The buffer must be the live result of `gpuwm_hrrr_labels_encode`, of length `size`.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_hrrr_labels_free(out: *mut u8, size: usize) -> i32 {
+    if out.is_null() { return ERR_NULL; }
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(out, size)));
+    OK
+}
+
+/// Inflate exactly one stream. Extra bytes, a short stream or a second member fail the length check.
+///
+/// # Safety
+/// `text` holds `len` bytes. `out` holds `n` writable bytes separate from the input.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_hrrr_labels_decode(
+    text: *const u8, len: usize, out: *mut u8, n: usize) -> i32 {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags::*, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+    const BAD_BASE64: i32 = 8;
+    const BAD_ZLIB: i32 = 9;
+    guarded(|| {
+        if text.is_null() || out.is_null() { return ERR_NULL; }
+        if n > isize::MAX as usize || len > isize::MAX as usize { return ERR_DIMENSION; }
+        let Ok(input) = STANDARD.decode(std::slice::from_raw_parts(text, len)) else { return BAD_BASE64; };
+        let mut state = DecompressorOxide::new();
+        let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        let (status, read, written) = decompress(&mut state, &input, std::slice::from_raw_parts_mut(out, n), 0, flags);
+        match status {
+            TINFLStatus::Done if written == n && read == input.len() => OK,
+            TINFLStatus::Failed | TINFLStatus::Adler32Mismatch => BAD_ZLIB,
+            _ => ERR_DIMENSION,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scalar predicate, including its first-true order and zero padding,
+    /// is the byte contract for every size of vector and SHA input block.
+    fn check_digest(op: u32, a: &[u8], b: *const u8, other: u32, code: u8, limit: usize) {
+        let left = Values { bytes: At::of(a.as_ptr()), kind: 1 };
+        let right = Values { bytes: At::of(b), kind: other };
+        let mut expected = vec![0u8; a.len().div_ceil(8)];
+        let mut indices = vec![u64::MAX; limit + 1];
+        let mut matches = 0;
+        for i in 0..a.len() {
+            if test(op, left, right, code, i) {
+                expected[i / 8] |= 1 << (i % 8);
+                if matches < limit { indices[matches] = i as u64; }
+                matches += 1;
+            }
+        }
+        let mut digest = [0u8; 32];
+        let mut total = 0;
+        let mut found = vec![u64::MAX; limit + 1];
+        let first = if limit == 0 { std::ptr::null_mut() } else { found.as_mut_ptr() };
+        let status = unsafe {
+            gpuwm_mask_digest(op, a.as_ptr(), 1, b, other, code, a.len(),
+                              digest.as_mut_ptr(), &mut total, first, limit)
+        };
+        assert_eq!(status, OK);
+        assert_eq!(digest.as_slice(), Sha256::digest(&expected).as_slice());
+        assert_eq!(total as usize, matches);
+        assert_eq!(found, indices);
+    }
+
+    #[test]
+    fn byte_digest_matches_scalar_across_lanes_blocks_and_tails() {
+        let a: Vec<u8> = (0..66_000).map(|i| [0, 1, 0, 255, 2, 128, 6][i % 7]).collect();
+        let b: Vec<u8> = (0..66_000).map(|i| [1, 0, 0, 4, 127][i % 5]).collect();
+        for n in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 65535, 65536, 65537, 65579] {
+            for limit in [0, 1, 19] {
+                for op in 0..=5 {
+                    // Unaligned sources, with no second input on unary operations.
+                    let rhs = if op < 3 { std::ptr::null() } else { b[3..].as_ptr() };
+                    check_digest(op, &a[1..1 + n], rhs, 1, 255, limit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn byte_digest_keeps_sparse_examples_and_mixed_input_fallback() {
+        let mut a = vec![0; 65585];
+        for i in [4, 65535, 65536, 65553, 65584] { a[i] = 6; }
+        for code in [0, 1, 6] {
+            for op in [1, 2] {
+                check_digest(op, &a, std::ptr::null(), 0, code, 8);
+            }
+        }
+        let b: Vec<f32> = (0..a.len()).map(|i| [0.0, 1.0, -0.0, -2.0][i % 4]).collect();
+        for op in 3..=5 {
+            check_digest(op, &a, b.as_ptr().cast(), 4, 0, 9);
+        }
+    }
 }

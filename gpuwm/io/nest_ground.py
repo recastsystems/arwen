@@ -29,9 +29,6 @@ FIELDS = FEEDBACK_TERRAIN_ATTRS + FEEDBACK_BASE_ATTRS + ("thb",)
 RESIDUAL = "dphb_resid"
 #: A terrain height and a base state further apart than this, metres, are not the same ground: rounding is under 0.01.
 GROUNDS_APART = 0.1
-#: What a carry-on does with a ground that a digital filter up to 3.1.3 took back from the outer domain: "kept" as the
-#: checkpoint holds it, as before, or "given" again by the nest.  "given" changes the numbers of such a carry-on.
-OLDER_FILTERS_GROUND = "kept"
 
 
 def _fed(state) -> bool:
@@ -242,9 +239,9 @@ def given(node, header, position):
 
     THE BREAKAGE THIS PREVENTS (up to 3.1.3): the digital filter put the outer domain's own base state back under a
     two-way nest, the terrain height stayed the nest's, and the checkpoint says the ground is given.  Carried on, the two
-    stayed apart, up to 73 m on a 12 km domain, and with them its pressure and heights over the nest.  OLDER_FILTERS_GROUND
-    says what is done; with None the nest gives its ground again at its next feedback, as it does at a new place.  Only
-    behind a filter, and only where height and base are two different grounds.
+    stayed apart, up to 73 m on a 12 km domain, and with them its pressure and heights over the nest.  With None the nest
+    gives its ground again at its next feedback, as it does at a new place.  Only behind a filter, and only where height
+    and base are two different grounds.
     """
     if (header.get("driver") or {}).get("dfi_physics_epoch") is None:
         return list(position)
@@ -255,12 +252,11 @@ def given(node, header, position):
     if not apart > GROUNDS_APART:
         return list(position)
     parent, nest = (f"d{int(domain.cfg.grid_id):02d}" for domain in (node.parent, node))
-    again = OLDER_FILTERS_GROUND == "given"
     print(f"the ground of {parent} under {nest} is off by up to {apart:.0f} m in this checkpoint: {nest}'s terrain height with "
           f"{parent}'s own base state, as the digital filter left it up to gpuwm 3.1.3. "
-          + (f"{nest} sets it right with the first step, so pressure and height on {parent}'s model levels change there once."
-             if again else "It stays so in this run; a new start gives the right ground."), file=sys.stderr, flush=True)
-    return None if again else list(position)
+          f"{nest} sets it right with the first step, so pressure and height on {parent}'s model levels change there once.",
+          file=sys.stderr, flush=True)
+    return None
 
 
 def say_ice_on_land(nodes, paths) -> None:

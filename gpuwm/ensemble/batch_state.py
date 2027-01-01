@@ -50,6 +50,20 @@ _BATCH_ATTRIBUTES = frozenset({
     "scratch_member_view", "from_prepared",
 })
 _SCRATCH_PREFIX = "scratch:"
+#: Switches of output fields that the ordinary step makes at its end. The packed step has a form of none of them. THE
+#: BREAKAGE THIS PREVENTS: with enable_severe_diagnostics on, an ensemble of one domain was packed and every severe field
+#: of every member stayed 0, without a word.
+_ORDINARY_STEP_DIAGNOSTICS = (
+    "enable_severe_diagnostics", "uh_layers", "gsd_diagnostics", "lightning_option", "prec_acc_dt",
+    "prec_acc_dt1", "bucket_mm", "bucket_j", "output_diagnostics", "mean_diag", "diurnal_diag", "solar_diagnostics",
+    "afwa_diag_opt", "acc_phy_tend", "diag_print", "p_lev_diags", "z_lev_diags", "do_avgflx_em",
+    "madwrf_opt",
+)
+
+
+def ordinary_step_diagnostics(cfg):
+    """The selected switches whose fields only the ordinary step makes; empty when a packed step leaves none out."""
+    return tuple(name for name in _ORDINARY_STEP_DIAGNOSTICS if getattr(cfg, name, 0) > 0)
 
 
 class BatchStateUnsupported(ValueError):

@@ -251,7 +251,9 @@ def _read_entry(path: Path, identity):
                 return None
             header = json.loads(handle.read(size).decode("utf-8"))
             image = handle.read()
-        if (header.get("identity") != identity or not image
+        # Branch instrumentation runs below this cache. Even an intact
+        # entry can hold a counted image for an ordinary compiler request.
+        if (header.get("identity") != identity or not image or b"__cov_buf" in image
                 or header.get("image_sha256")
                 != hashlib.sha256(image).hexdigest()):
             return None
@@ -277,6 +279,8 @@ def _write_entry(path: Path, identity, image, mapping):
             for k, v in mapping.items())):
         return False
     image_bytes = image.encode("utf-8") if isinstance(image, str) else image
+    if b"__cov_buf" in image_bytes:
+        return False
     header = json.dumps({
         "identity": identity,
         "image_sha256": hashlib.sha256(image_bytes).hexdigest(),

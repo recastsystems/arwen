@@ -762,6 +762,7 @@
 "mynn_sfclay_variant": "wrf_461",
 "nest_accumulation_archive": false,
 "nest_microphysics_transition": "same-scheme-only",
+"nest_storm_start": false,
 "nested": true,
 "nfmc": 5,
 "no_mp_heating": 0,
@@ -1700,7 +1701,7 @@
 "name": "mp8-mynn-noahmp-rrtmgp-12-3-1-fixed, d02",
 "nz": 49,
 "ordinary": [],
-"program": "9b77b5bd084cfa80c7f35dd2358b73f1ea81f1b8cd57384998844af4ca1b9d38",
+"program": "6135ebaf43be470e60afa0a7e8c5ceeacf29b1a3b6c174047e4732ede9ddbebc",
 "schema": 3,
 "suite": {
 "exact": false,

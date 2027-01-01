@@ -532,6 +532,14 @@ pub enum CanonicalField {
     LightningThreat2,
     LightningThreat3,
     Pr92FlashRate,
+    /// Vertical vorticity of the wind on the lowest model level, positive where it turns as a cyclone of its
+    /// hemisphere does, in hundredths of 1/s.
+    LowestLevelVorticity,
+    /// Wind speed on the lowest model level, m/s.
+    LowestLevelWind,
+    /// Pressure of the lowest model level carried down to sea level, hPa. A model file's surface pressure is the weight
+    /// of the column, which in a storm on a fine grid is not the pressure at the ground.
+    LowestLevelSeaPressure,
     /// The model's own convective available potential energy, as its
     /// diagnostics write it (MPAS-A's `cape`), J/kg.
     ModelCape,
@@ -649,6 +657,9 @@ impl CanonicalField {
             Self::LightningThreat2 => "lightning_threat_2",
             Self::LightningThreat3 => "lightning_threat_3",
             Self::Pr92FlashRate => "pr92_flash_rate",
+            Self::LowestLevelVorticity => "lowest_level_vorticity",
+            Self::LowestLevelWind => "lowest_level_wind",
+            Self::LowestLevelSeaPressure => "lowest_level_sea_pressure",
             Self::ModelCape => "model_cape",
             Self::ModelCin => "model_cin",
             Self::OutgoingLongwaveRadiationFlux => "outgoing_longwave_radiation_flux",
@@ -766,6 +777,9 @@ impl CanonicalField {
             Self::LightningThreat2 => "Lightning Threat at This Minute, From Column Ice",
             Self::LightningThreat3 => "Lightning Threat at This Minute",
             Self::Pr92FlashRate => "Lightning Flash Rate at This Minute, From Updraft Speed",
+            Self::LowestLevelVorticity => "Rotation at the Lowest Model Level",
+            Self::LowestLevelWind => "Wind at the Lowest Model Level",
+            Self::LowestLevelSeaPressure => "Sea Level Pressure From the Lowest Model Level",
             Self::ModelCape => "CAPE (Model's Own Calculation)",
             Self::ModelCin => "CIN (Model's Own Calculation)",
             Self::OutgoingLongwaveRadiationFlux => "Outgoing Longwave Radiation",
@@ -864,6 +878,9 @@ impl CanonicalField {
             Self::LightningThreat2 => "flashes km^-2 (5 min)^-1",
             Self::LightningThreat3 => "flashes km^-2 (5 min)^-1",
             Self::Pr92FlashRate => "flashes s^-1 cell^-1",
+            Self::LowestLevelVorticity => "10^-2 s^-1",
+            Self::LowestLevelWind => "m/s",
+            Self::LowestLevelSeaPressure => "hPa",
             Self::ModelCape | Self::ModelCin => "J/kg",
             Self::OutgoingLongwaveRadiationFlux => "W/m^2",
             Self::GridScaleSnowAccumulation => "mm",

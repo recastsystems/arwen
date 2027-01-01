@@ -49,10 +49,10 @@ def _digest(value):
 
 def load_providers(table=None):
     """Shipped rows, then any rows from ``$GPUWM_HYDRO_FABRIC_PROVIDERS``."""
-    documents = [json.loads(Path(table or TABLE).read_text())]
+    documents = [json.loads(Path(table or TABLE).read_text(encoding="utf-8"))]
     extra = os.environ.get(ENV_TABLE)
     if table is None and extra:
-        documents.append(json.loads(Path(extra).read_text()))
+        documents.append(json.loads(Path(extra).read_text(encoding="utf-8")))
     head = documents[0]
     rows = []
     for document in documents:
@@ -178,7 +178,7 @@ def probe(row):
                        f"(set {spec['env']} or build {spec.get('crate')})")
     else:
         try:
-            usage = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+            usage = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10, encoding="utf-8", errors="replace")
             text = usage.stdout + usage.stderr
         except (OSError, subprocess.TimeoutExpired) as error:
             text = ""
@@ -193,7 +193,7 @@ def probe(row):
                 reasons.append(f"source table {table['path']} is not in this tree")
             else:
                 admit = subprocess.run([str(exe), "admit", str(path), table["row"]],
-                                       capture_output=True, text=True, timeout=30)
+                                       capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace")
                 if admit.returncode:
                     detail = (admit.stderr or admit.stdout).strip().splitlines()
                     reasons.append(f"source row {table['row']} not admitted: "
@@ -478,8 +478,8 @@ def _build_location(root, request):
     while True:
         candidate = root if not attempt else root.with_name(f"{root.name}-retry-{attempt:04d}")
         try:
-            if json.loads((candidate / "door-request.json").read_text()) == request:
-                manifest = Path(json.loads((candidate / "door-prepared.json").read_text())["manifest"])
+            if json.loads((candidate / "door-request.json").read_text(encoding="utf-8")) == request:
+                manifest = Path(json.loads((candidate / "door-prepared.json").read_text(encoding="utf-8"))["manifest"])
                 if manifest.is_file() and manifest.resolve().is_relative_to(candidate.resolve()):
                     return candidate, manifest
         except (OSError, ValueError, KeyError, TypeError):
@@ -548,7 +548,7 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
         receipt = out / "door-prepared.json"
         manifest = None
         if receipt.is_file():
-            manifest = Path(json.loads(receipt.read_text())["manifest"])
+            manifest = Path(json.loads(receipt.read_text(encoding="utf-8"))["manifest"])
         request, acquirers = preparation_request(row, footprint)
         paths = request["paths"]
         # A different recipe or initialization policy needs fresh preparation.
@@ -556,11 +556,11 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
         # rebuilding into it would overwrite an existing fabric and warm state.
         legacy_stamp = out / "door-request.json"
         if not (manifest is not None and manifest.is_file() and legacy_stamp.is_file()
-                and json.loads(legacy_stamp.read_text()) == request):
+                and json.loads(legacy_stamp.read_text(encoding="utf-8")) == request):
             out = cache_root(config_path) / row["id"] / _digest(request)[:16]
             reference(out / "hydro-door.toml", root=cache_root(config_path))
             receipt = out / "door-prepared.json"
-            manifest = (Path(json.loads(receipt.read_text())["manifest"])
+            manifest = (Path(json.loads(receipt.read_text(encoding="utf-8"))["manifest"])
                         if receipt.is_file() else None)
         out, manifest = _build_location(out, request)
         # A retry sibling is this launch's start too: reference it before use.
@@ -579,21 +579,21 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
         static_ready = (row.get("preparation") is not None
                         and (static_dir / "static-ready.json").is_file())
         if (manifest is not None and manifest.is_file() and stamp.is_file()
-                and json.loads(stamp.read_text()) == request):
+                and json.loads(stamp.read_text(encoding="utf-8")) == request):
             build["reused"] = True
         elif static_ready:
             out.mkdir(parents=True, exist_ok=True)
             _link_static(static_dir, out)
             build["static_reused"] = str(static_dir)
             if "parent_grid_contract" in footprint:
-                (out / "parent-grid.json").write_text(json.dumps(footprint["parent_grid_contract"]["grid"], indent=2) + "\n")
+                (out / "parent-grid.json").write_text(json.dumps(footprint["parent_grid_contract"]["grid"], indent=2) + "\n", encoding="utf-8")
             config = {"geopackage": str(out / row["builder"].get("geopackage", "fabric.gpkg")),
                       "output": str(out / "prepared"),
                       "data_license": row["data_licence"]["name"]}
             if "parent_grid_contract" in footprint:
                 config["grid"] = footprint["parent_grid_contract"]["grid"]
                 config["parent_grid_contract"] = footprint["parent_grid_contract"]
-            (out / "prepare.json").write_text(json.dumps(config, indent=2) + "\n")
+            (out / "prepare.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
             from .provider import prepare as prepare_provider
             prepared = prepare_provider(row=row, footprint=source_domain, out=out, config=config,
                                         runner=runner, static_ready=True)
@@ -602,8 +602,8 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
             manifest = Path(prepared["manifest"]).resolve()
             if not manifest.is_relative_to(out.resolve()) or not manifest.is_file():
                 raise RuntimeError(f"hydro preparation wrote no manifest inside {out}")
-            receipt.write_text(json.dumps(prepared, indent=2, sort_keys=True) + "\n")
-            stamp.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
+            receipt.write_text(json.dumps(prepared, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            stamp.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             build["reused"] = False
         else:
             out.mkdir(parents=True, exist_ok=True)
@@ -623,7 +623,7 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
                 recipe = None
                 if row.get("preparation"):
                     from .provider import recipe_path
-                    recipe = json.loads(recipe_path(row).read_text())
+                    recipe = json.loads(recipe_path(row).read_text(encoding="utf-8"))
                 sources, acquired = getattr(importlib.import_module(module), entry)(
                     footprint=source_domain, data_root=resolved, builder_exe=exe,
                     builder_row=table.get("row", ""), recipe=recipe)
@@ -634,7 +634,7 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
                       "east": source_domain["east"], "north": source_domain["north"]}
             values.update(paths)
             if "parent_grid_contract" in footprint:
-                (out / "parent-grid.json").write_text(json.dumps(footprint["parent_grid_contract"]["grid"], indent=2) + "\n")
+                (out / "parent-grid.json").write_text(json.dumps(footprint["parent_grid_contract"]["grid"], indent=2) + "\n", encoding="utf-8")
             argv = _fill(row["builder"]["argv"], values)
             result = runner(argv, capture_output=True, text=True,
                             timeout=int(row["builder"].get("timeout_seconds", 1800)))
@@ -649,7 +649,7 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
             if "parent_grid_contract" in footprint:
                 config["grid"] = footprint["parent_grid_contract"]["grid"]
                 config["parent_grid_contract"] = footprint["parent_grid_contract"]
-            (out / "prepare.json").write_text(json.dumps(config, indent=2) + "\n")
+            (out / "prepare.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
             if row.get("preparation"):
                 from .provider import prepare as prepare_provider
                 prepared = prepare_provider(row=row, footprint=source_domain, out=out,
@@ -668,8 +668,8 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
                 raise RuntimeError("rw_hydrofabric prepare manifest escapes the requested output")
             if not manifest.is_file():
                 raise RuntimeError(f"rw_hydrofabric prepare wrote no manifest at {manifest}")
-            receipt.write_text(json.dumps(prepared, indent=2, sort_keys=True) + "\n")
-            stamp.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n")
+            receipt.write_text(json.dumps(prepared, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            stamp.write_text(json.dumps(request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             build["reused"] = False
             if row.get("preparation"):
                 _keep_static(out, static_dir)
@@ -679,7 +679,7 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
     # run receipt: reanalysis spin-up, live analysis soil over a carried
     # spin-up, or the named era5_carry_over fallback.
     try:
-        stages = json.loads((out / "provider-stages.json").read_text())
+        stages = json.loads((out / "provider-stages.json").read_text(encoding="utf-8"))
         water = [s for s in stages if s.get("stage") == "initial-water"][-1]["receipt"]["initial_water"]
         build["initial_water"] = {key: value for key, value in water.items() if key != "live"} | (
             {"live_valid_time": water["live"]["valid_time"], "live_url": water["live"]["fetch"]["url"]}
@@ -698,10 +698,10 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
         composed["grid_id"] = footprint["grid_id"]
     out.mkdir(parents=True, exist_ok=True)
     settings_path = out / "hydro-door.toml"
-    settings_path.write_text(to_toml(composed))
+    settings_path.write_text(to_toml(composed), encoding="utf-8")
     reference(settings_path, root=cache_root(config_path))
     if not build.get("reused"):
-        (out / "retention-managed.json").write_text(json.dumps({"schema": "gpuwm-hydro-retained-start.v1"}) + "\n")
+        (out / "retention-managed.json").write_text(json.dumps({"schema": "gpuwm-hydro-retained-start.v1"}) + "\n", encoding="utf-8")
     try:
         build["retention"] = reclaim(cache_root(config_path))
     except OSError as error:
@@ -831,9 +831,9 @@ def _keep_static(out, static_dir):
                 _link(path, staging / path.relative_to(out))
     gauges = {}
     if (out / "static-gauges.json").is_file():
-        gauges = json.loads((out / "static-gauges.json").read_text()).get("gauges") or {}
+        gauges = json.loads((out / "static-gauges.json").read_text(encoding="utf-8")).get("gauges") or {}
     (staging / "static-ready.json").write_text(json.dumps({"static_dir": str(static_dir), "from": str(out),
-                                                           "gauges": gauges}) + "\n")
+                                                           "gauges": gauges}) + "\n", encoding="utf-8")
     try:
         os.replace(staging, static_dir)
     except OSError:
@@ -913,7 +913,7 @@ def resolve_launch(settings, *, requested, config_path, table=None, plan_only=Fa
         # it never fetches again what its --prepare-only step already tried.
         # Breakage it prevents: the Milton forecast retried 739 hydro inputs
         # its preparation had given up on, after the preparation's 516 s.
-        recorded = json.loads(memo.read_text())
+        recorded = json.loads(memo.read_text(encoding="utf-8"))
         alternative = fallback(recorded.get('gap', '') + ' (recorded at preparation; not fetched again)')
         if alternative is not None:
             return alternative
@@ -950,7 +950,7 @@ def resolve_launch(settings, *, requested, config_path, table=None, plan_only=Fa
             try:
                 memo.parent.mkdir(parents=True, exist_ok=True)
                 memo.write_text(json.dumps({"owner": row["owner"], "gap": message,
-                                            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + chr(10))
+                                            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + chr(10), encoding="utf-8")
             except OSError:
                 pass
             settings = dict(settings or {})

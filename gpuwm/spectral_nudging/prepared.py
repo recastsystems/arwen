@@ -8,6 +8,8 @@ from bisect import bisect_right
 from types import SimpleNamespace
 import numpy as np
 
+from gpuwm.filesystem_paths import time_in_name
+
 FIELDS = ('u', 'v', 'thp', 'thb', 'pressure', 'php', 'phb', 'qv')
 
 
@@ -22,7 +24,7 @@ def digest(path):
 
 def atomic_json(path, value):
     part = path.with_suffix(path.suffix + '.part')
-    part.write_text(json.dumps(value, sort_keys=True, indent=2) + '\n')
+    part.write_text(json.dumps(value, sort_keys=True, indent=2) + '\n', encoding="utf-8")
     os.replace(part, path)
 
 
@@ -92,7 +94,7 @@ class AnalysisWriter:
         if cfg.use_theta_m:
             self.header['use_theta_m'] = 1
         marker = self.root / 'series.json'
-        if marker.exists() and json.loads(marker.read_text()) != self.header:
+        if marker.exists() and json.loads(marker.read_text(encoding="utf-8")) != self.header:
             raise ValueError('nudging analysis directory belongs to different forcing or geometry')
         atomic_json(marker, self.header)
         self.writer = native_writer()
@@ -155,7 +157,7 @@ class PreparedNudging:
         self.controls = selected(exp,grid_id)
         self.state,self.cfg = state,cfg
         self.root = series_path(prepared_root,grid_id)
-        self.header = json.loads((self.root/'series.json').read_text())
+        self.header = json.loads((self.root/'series.json').read_text(encoding="utf-8"))
         if (self.header['schema'] != 'gpuwm-nudging-analysis-v2' or self.header['start_time'] != exp.start_time.isoformat() or self.header['shape'] != [cfg.nz,cfg.ny,cfg.nx] or self.header['source_sha256'] != source_sha256):
             raise ValueError('nudging analysis identity differs from the prepared forecast')
         if int(self.header.get('use_theta_m', 0)) != cfg.use_theta_m:
@@ -191,7 +193,7 @@ class PreparedNudging:
         from gpuwm.ingest.prepared_mmap import map_npy_readonly
         from gpuwm.ingest.prepared_writer import native_hasher,hash_arrays,batch_budget
         marker = self.root/f'{index:05d}.json'
-        meta = json.loads(marker.read_text())
+        meta = json.loads(marker.read_text(encoding="utf-8"))
         if meta['offset_seconds'] != self.offsets[index] or set(meta['files']) != set(FIELDS):
             raise ValueError('nudging analysis inventory or clock differs')
         host = {}
@@ -368,7 +370,7 @@ class PreparedTreeNudging:
                 from .px_inputs import PxInputs
                 base=Path(inputs.artifact_paths['namelist_input']).parent if getattr(inputs,'source',None)=='wrfinput' else Path(inputs.prepared_root)
                 name=node.cfg.run.sgfdda_inname.replace('<domain>',f'{node.cfg.grid_id:02d}')
-                name=name.replace('<date>',exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+                name=name.replace('<date>',time_in_name(exp.start_time.strftime('%Y-%m-%d_%H:%M:%S')))
                 if streamed is None:
                     owner=PxInputs(node.state,node.cfg.run,base/name,exp.start_time,exp.run_seconds)
                 else:
@@ -380,10 +382,10 @@ class PreparedTreeNudging:
                 from .surface_forecast import SurfaceForecast, upper_enabled
                 base=Path(inputs.artifact_paths['namelist_input']).parent if getattr(inputs,'source',None)=='wrfinput' else Path(inputs.prepared_root)
                 name=controls.sgfdda_inname.replace('<domain>',f'{node.cfg.grid_id:02d}')
-                name=name.replace('<date>',exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+                name=name.replace('<date>',time_in_name(exp.start_time.strftime('%Y-%m-%d_%H:%M:%S')))
                 native_upper = getattr(inputs,'source',None)=='wrfinput' and upper_enabled(controls)
                 upper_name = controls.gfdda_inname.replace('<domain>',f'{node.cfg.grid_id:02d}')
-                upper_name = upper_name.replace('<date>',exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+                upper_name = upper_name.replace('<date>',time_in_name(exp.start_time.strftime('%Y-%m-%d_%H:%M:%S')))
                 upper_path=base/upper_name if native_upper else None
                 if streamed is None:
                     owner=SurfaceForecast(node.state,node.cfg.run,controls,base/name,exp.start_time,exp.run_seconds,upper_path=upper_path)

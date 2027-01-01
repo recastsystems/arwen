@@ -169,8 +169,9 @@ def test_every_kernel_source_has_a_row_or_is_declared_unmeasurable():
     # gpuwm.fddaobs.forecast.frame_module, outside KERNEL_DIR.
     # mskf_aerosol is mskf.cu's aercu_opt > 0 image (gpuwm.core.mskf.
     # aerosol_frame_module); mskf.cu's own row is its aercu_opt = 0 image.
+    # fast_sbm_columns is fast_sbm's strict program, the walk over columns.
     sources |= {"ysu", "mynn_dmp_sibling", "rrtmg_lw_chain_coalesced", "fddaobs",
-                "mskf_aerosol"}
+                "mskf_aerosol", "fast_sbm_columns"}
     priced = (set(pf.KERNEL_MAX_LOCAL_SIZE_BYTES)
               | set(pf.UNMEASURED_KERNEL_MODULES))
     assert sources - priced == set(), sorted(sources - priced)
@@ -539,3 +540,25 @@ def test_frame_census_includes_launch_bounded_production_entries():
     names = set(_SYMBOL.findall((KERNEL_DIR / "cam3_emissivity.cu").read_text()))
     assert {"cam_driver", "cam_log10_probe", "cam_log10_variants"} <= names
     assert _SYMBOL.findall('extern "C" __global__ __launch_bounds__(128, 2) void tile() {}') == ["tile"]
+    cells = set(_SYMBOL.findall((KERNEL_DIR / "fast_sbm_cells.cuh").read_text()))
+    assert {"fsbm_collide_f32", "fsbm_collide_sure_f32", "fsbm_sums_f32"} <= cells
+
+
+def test_fast_sbm_probe_reads_both_compiled_programs(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from tools import vram_reserve_probe as probe
+
+    seen = []
+
+    def run(argv, **kwargs):
+        mode = kwargs["env"]["GPUWM_NUMERICS"]
+        assert kwargs["env"]["GPUWM_WRF_EXACT"] == "0"
+        seen.append(mode)
+        row = {"fast_sbm_columns": 19936} if mode == "strict" else {"fast_sbm": 2624}
+        return SimpleNamespace(stdout=json.dumps(row) + "\n")
+
+    monkeypatch.setenv("GPUWM_WRF_EXACT", "1")
+    monkeypatch.setattr(probe.subprocess, "run", run)
+    assert probe.fast_sbm_frames() == {"fast_sbm": 2624, "fast_sbm_columns": 19936}
+    assert sorted(seen) == ["fast", "strict"]

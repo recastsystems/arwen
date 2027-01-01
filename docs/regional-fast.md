@@ -56,6 +56,7 @@ This is one case. The storms and their outflow are the same on the maps; the str
 differ by a few knots.
 
 - `GPUWM_BINARY32=0` keeps the binary64 words and leaves the other parts on.
+- `GPUWM_BINARY64=gsfcgce` keeps the binary64 words of the schemes it names, with commas between them ([Schemes in 32 bits](public/SCHEMES-IN-32-BITS.md)).
 - The run's `report.json` lists it under `fast_numerics_defaults`: `binary32` (units rewritten, functions replaced, units
   left in binary64) and `ordinary_kernel` (a part that is on and gave a launch to the ordinary kernel, with the reason).
 - Off without a word under strict numerics, `GPUWM_WRF_EXACT=1`, the regional adjoint and the HIP backend.
@@ -66,7 +67,16 @@ They apply in ArWen's own doors: every `gpuwm` command (and `python -m gpuwm`), 
 the defect fixes and keeps the ordinary kernels of these parts. Entering one sets `GPUWM_FAST_DEFAULTS=1` in the
 process, so the processes a run starts inherit it; a value already set is kept. A program that imports the engine's
 physics directly (gpuwm-hex, for one) runs 3.0.12's arithmetic unless it sets a switch by name or
-`GPUWM_FAST_DEFAULTS=1`.
+`GPUWM_FAST_DEFAULTS=1`, or asks for the command's set with `gpuwm.library`:
+
+```python
+import gpuwm.library
+gpuwm.library.enter()                      # first: the fast defaults, for the whole process
+gpuwm.library.enter(experiment)            # with the ExperimentConfig: ArWen+ too, as the command decides it
+gpuwm.library.warm(experiment, wait=True)  # optional: compile missing kernels now, on all cores
+```
+
+`enter` returns what is on. `enter(fast=False)` and `GPUWM_FAST_DEFAULTS=0` keep the ordinary kernels.
 
 - Turn one off by name: `GPUWM_DYCORE_FAST_ADVECTION=0 gpuwm go case.toml`.
 - Restore the whole 3.0.12 default arithmetic, ArWen+ and binary32 kernels off: `GPUWM_FAST_DEFAULTS=0 gpuwm go
@@ -249,6 +259,21 @@ keeps it in a fast run, and the run records that.
   air receive. Where snow covers less than three quarters of a cell, WRF's RUC gives the ground the melt times the cover
   and loses the rest: of 5 mm that melt on a sunny day at 5 C, 0.4 mm reach the ground. The pack also loses vapour as if
   no plant stood in it: under 40 percent green cover, 1.7 mm for each 1 mm the air receives.
+- `GPUWM_RUC_SNOW_PARTS` (3.1.5): patchy snow keeps its temperature whatever the step. Where snow covers less than three
+  quarters of a cell, RUC solves the snow and the open ground one by one and starts both from the mean of their vapour. With
+  HRRR's snow (`ruc_snow = "wrf_45"`) the snow holds saturated air and the ground beside it drier air, so at every step water
+  condensed on the ground and evaporated from the snow: 3 C up and 0.7 C down, whether the step has 15 seconds or 2. The mean of
+  the two temperatures gained heat by it, the more the shorter the step. Thin snow over ground above freezing, in air of 7 C,
+  went to 8, 11 and 22 C in ten minutes of 15, 5 and 1.67 s steps, and nests finer than 3 km could stop. NOAA's HRRR code (v4.1.21) has the same words.
+  Each part now starts from the vapour it holds itself, and the three steps give one temperature. `ruc_snow = "wrf_461"` keeps
+  its words. It needs `GPUWM_RUC_SNOW_BOOKS`; `GPUWM_RUC_HEAT_BOOKS=1` has a heat step of its own.
+- `GPUWM_RUC_SNOW_MELT_SHARE` (3.1.5): a cell with patchy snow loses the snow that the heat of its snow-covered part melts, and no
+  more. RUC keeps snow as water for the whole cell, solves the heat of the covered part, and takes what melts there per m2 of
+  snow off every m2 of the cell: 1 mm on 3% of a cell was gone in half an hour of a sunny afternoon at 1 C, thirty times
+  as fast as heat came in. WRF drops most of that water. With `GPUWM_RUC_SNOW_BOOKS` the ground received it, in minutes and over the
+  whole cell, and dry ground under 1 to 5 mm of snow evaporated 110 to 140 W/m2, as if soaked, where the same ground without snow
+  gives 20. HRRR's code (v4.1.21) and WRF 4.6.1 both have that pace. Both snow forms take the share. It needs
+  `GPUWM_RUC_SNOW_BOOKS`; `GPUWM_RUC_HEAT_BOOKS=1` has a melt of its own.
 - `GPUWM_RUC_SOIL_BOOKS` (3.1): RUC's soil takes dew once. WRF's adds it to the water that infiltrates and then again
   as vapour at the surface, so bare ground gains two millimetres for each one the air gives it. By day bare soil gives what
   the air receives; ground wetter than field capacity gave up to 1.6 times that, up to 0.2 mm too much in a sunny hour.

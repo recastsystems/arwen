@@ -495,6 +495,19 @@ def monthly_interp_to_date(monthly, date_str):
     return blend_fields(np.asarray(monthly, dtype=np.float32), [month2 - 1], [month1 - 1], ([w2], [w1], [den]))[0]
 
 
+def _month_pair(field, month1, month2):
+    """Consecutive source months are a view except at the year boundary."""
+    if month1 < month2:
+        return field[month1 - 1:month2]
+    return host_arrays.stack((field[month1 - 1], field[month2 - 1]))
+
+
+def _blend_pair(pair, w1, w2, den):
+    # Keep monthly_interp_to_date's order and single precision. Both
+    # horizontal maps must be rounded before any weight is applied.
+    return host_arrays.blend_fields(pair, [1], [0], ([w2], [w1], [den]))[0]
+
+
 def orient_bottom_up(pressure_now, *fields_now):
     """real.exe's upside-down test and flip (:2367-2372, :2393-2404).
 
@@ -708,13 +721,14 @@ def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
     stages and their authorities.
     """
     engine = _resolve_backend(backend)
-    # The 12 monthly levels interpolated onto this grid do not depend on the
-    # date: one climatology object on one grid is interpolated once
-    # (:data:`_HORIZONTAL`), keyed by the object and the grid's bytes.
+    # Only two months contribute. Keep their mapped planes for all
+    # forcing times in this bracket. The reference still maps all twelve.
+    month1, month2, w1, w2, den = monthly_interp_weights(date_str)
+    bracket = (month1, month2) if engine == "rust" else None
     target_lat_host = _one_block(target_lat)
     target_lon_host = _one_block(target_lon)
     horizontal_key = (
-        id(climatology), engine,
+        id(climatology), engine, bracket,
         target_lat_host.dtype.str, target_lat_host.shape,
         hashlib.sha256(target_lat_host).hexdigest(),
         target_lon_host.dtype.str, target_lon_host.shape,
@@ -727,8 +741,8 @@ def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
             climatology.axis_parameters()
         horiz = {
             name: _frozen(four_pt_bilinear_rust(
-                getattr(climatology, name), startlat, deltalat,
-                startlon, deltalon, target_lat, target_lon))
+                _month_pair(getattr(climatology, name), month1, month2),
+                startlat, deltalat, startlon, deltalon, target_lat, target_lon))
             for name in ("qnwfa", "qnifa", "pressure")
         }
         _remember(_HORIZONTAL, horizontal_key, (climatology, horiz))
@@ -743,8 +757,9 @@ def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
         _remember(_HORIZONTAL, horizontal_key, (climatology, horiz))
     vertical = (vert_interp_wif_column_grid_rust if engine == "rust"
                 else vert_interp_wif_column_grid)
-    now = {name: monthly_interp_to_date(horiz[name], date_str)
-           for name in horiz}
+    now = {name: (_blend_pair(value, w1, w2, den) if engine == "rust"
+                  else monthly_interp_to_date(value, date_str))
+           for name, value in horiz.items()}
     p_now, (w_now, i_now) = orient_bottom_up(
         now["pressure"], now["qnwfa"], now["qnifa"])
     if above_top == "constant":
@@ -755,7 +770,6 @@ def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
     nwfa = vertical(w_now, p_now, pb)
     nifa = vertical(i_now, p_now, pb)
     nwfa2d, nifa2d = wif_surface_emission(w_now[0], phb)
-    month1, month2, w1, w2, den = monthly_interp_weights(date_str)
     receipt = {
         "schema": "wrf-v4.7.1-wif-climatology-ingest-v2",
         "engine": engine,
@@ -795,10 +809,11 @@ def wif_lowest_number_for_grid(climatology, target_lat, target_lon, date_str):
     """
     bottom = int(np.argmax(climatology.pressure[0, :, 0, 0]))
     startlat, deltalat, startlon, deltalon = climatology.axis_parameters()
-    monthly = four_pt_bilinear_rust(
-        climatology.qnwfa[:, bottom:bottom + 1],
+    month1, month2, w1, w2, den = monthly_interp_weights(date_str)
+    pair = four_pt_bilinear_rust(
+        _month_pair(climatology.qnwfa[:, bottom:bottom + 1], month1, month2),
         startlat, deltalat, startlon, deltalon, target_lat, target_lon)
-    return monthly_interp_to_date(monthly, date_str)[0]
+    return _blend_pair(pair, w1, w2, den)[0]
 
 
 # ---------------------------------------------------------------------------

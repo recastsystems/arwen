@@ -65,6 +65,11 @@ DIFFUSION_ROUTE_MODULES = ("smag2d", "diff_opt1", "diff_opt1_wrf481", "diff6")
 ENV = "GPUWM_KERNEL_PREWARM"
 
 
+def enabled() -> bool:
+    """Whether forecast entry points may start background compilation."""
+    return os.environ.get(ENV, "1").strip().lower() not in ("0", "false", "off", "no")
+
+
 def modules_for(experiment) -> tuple[str, ...]:
     """The diffusion-route units this experiment's dycore launches."""
 
@@ -904,6 +909,17 @@ def _warm_column_reductions(cfg):
         list(pool.map(warm, jobs))
 
 
+def _start_regional_plan(experiment):
+    """A warm card can still have no compiled code for this level count."""
+    from gpuwm import kernel_plan
+
+    record = kernel_plan.start()
+    if record is not None and record.get("plan_source") == "none":
+        record["vertical_levels"] = sorted({
+            domain.run.nz for domain in experiment.domains if hasattr(getattr(domain, "run", None), "nz")})
+    return record
+
+
 def warm_static(experiment, *, say=None, preparation=False, forecast=False, hydro=False) -> dict:
     """Compile and CACHE ON DISK every module of the static plan, on every core.
 
@@ -947,7 +963,7 @@ def warm_static(experiment, *, say=None, preparation=False, forecast=False, hydr
     if not kernel_plan.install(tag_text=plan_tag(experiment)):
         receipt["wall_seconds"] = round(time.perf_counter() - began, 3)
         return receipt
-    record = kernel_plan.start()
+    record = _start_regional_plan(experiment)
     # Real CuPy-generated preparation kernels are not RawModule captures.
     # Execute their independent tiny preparations beside the static compile
     # pool, before fetch finishes and root_initialize opens its cold cache.
@@ -1133,7 +1149,7 @@ def start_plan(experiment) -> dict | None:
 
     Idempotent: the first call in a process installs the funnel and starts
     the pool; later calls return the same record.  ``None`` when there is no
-    local card, the plan is turned off (``GPUWM_KERNEL_PLAN=off``) or
+    local card, prewarming or the plan is turned off, or
     anything about it fails -- the run then compiles as it always did.
     """
 
@@ -1141,13 +1157,13 @@ def start_plan(experiment) -> dict | None:
         from gpuwm import kernel_plan
         from gpuwm.local_gpu import no_local_gpu
 
-        if no_local_gpu():
+        if not enabled() or no_local_gpu():
             return None
         from gpuwm import start_ahead
         start_ahead.begin(experiment)
         if not kernel_plan.install(tag_text=plan_tag(experiment)):
             return None
-        record = kernel_plan.start()
+        record = _start_regional_plan(experiment)
         if record is not None:
             submitted = submit_static(experiment, hydro=hydro_wanted())
             if submitted:
@@ -1169,7 +1185,7 @@ def start_for(experiment) -> Prewarm | None:
     device is then not known to be device 0).
     """
 
-    if os.environ.get(ENV, "1").strip().lower() in ("0", "false", "off", "no"):
+    if not enabled():
         return None
     modules = modules_for(experiment)
     if not modules:
@@ -1188,7 +1204,7 @@ def start_for(experiment) -> Prewarm | None:
     return Prewarm(modules).start()
 
 
-__all__ = ["DIFFUSION_ROUTE_MODULES", "ENV", "FORECAST_TABLE_WAIT_S", "STATIC_TIERS", "Prewarm",
+__all__ = ["DIFFUSION_ROUTE_MODULES", "ENV", "FORECAST_TABLE_WAIT_S", "STATIC_TIERS", "Prewarm", "enabled",
            "first_step_ready", "forecast_columns", "hydro_jobs", "hydro_wanted", "main", "modules_for", "plan_tag", "warm_column_reductions", "warm_forecast_columns",
            "single_domain_experiment", "start_for", "start_plan", "static_jobs", "static_modules",
            "submit_static", "take_forecast_decision", "warm_static"]

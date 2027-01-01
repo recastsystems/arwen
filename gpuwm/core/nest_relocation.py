@@ -847,6 +847,37 @@ def _host(value) -> np.ndarray:
     return np.asarray(value)
 
 
+def stamp_overlap(target, source, window):
+    """Copy one relocation window and return its horizontal cell count.
+
+    On a host-resident nest the old and new allocations are disjoint. The
+    preparation library can copy their rows directly, including every
+    level of moist theta. A staged move onto the card needs just the
+    overlapping rectangle packed for upload.
+    """
+    (dst_j, src_j), (dst_i, src_i) = window
+    cells = int((dst_j.stop - dst_j.start) * (dst_i.stop - dst_i.start))
+    if isinstance(source, np.ndarray):
+        from gpuwm.ingest import host_arrays
+
+        if (isinstance(target, np.ndarray) and target.flags.c_contiguous
+                and target.flags.writeable and target.dtype == source.dtype
+                and not target.dtype.hasobject and not np.may_share_memory(target, source)):
+            host_arrays.carry_window(target, source, window)
+            return cells
+        if hasattr(target, "__cuda_array_interface__"):
+            import cupy as cp
+
+            chunk = source[..., src_j, src_i]
+            if not chunk.flags.c_contiguous:
+                chunk = host_arrays.crop_fields({"field": source}, src_j, src_i)["field"]
+            target[..., dst_j, dst_i] = cp.asarray(chunk)
+            return cells
+    # Device-to-device moves, strided targets and in-place shifts.
+    target[..., dst_j, dst_i] = source[..., src_j, src_i]
+    return cells
+
+
 def transplant_overlap(*, source_state, target_state, plan: RelocationPlan,
                        attrs=None) -> dict[str, object]:
     """Stamp the outgoing child's state onto the incoming one, bitwise.
@@ -893,21 +924,9 @@ def transplant_overlap(*, source_state, target_state, plan: RelocationPlan,
         if window is None:
             skipped[name] = "old and new footprints are disjoint"
             continue
-        (dst_j, src_j), (dst_i, src_i) = window
-        chunk = source[..., src_j, src_i]
-        if (hasattr(target, "__cuda_array_interface__")
-                and isinstance(chunk, np.ndarray)):
-            # Host-staged upload: CuPy's sliced __setitem__ refuses a
-            # non-scalar NumPy right-hand side, so the H2D transfer is
-            # explicit.  A byte transport either way.
-            import cupy as cp
-
-            chunk = cp.asarray(np.ascontiguousarray(chunk))
-        target[..., dst_j, dst_i] = chunk
         stamped[name] = {
             "shape": list(int(n) for n in source.shape),
-            "stamped_cells": int((dst_j.stop - dst_j.start)
-                                 * (dst_i.stop - dst_i.start)),
+            "stamped_cells": stamp_overlap(target, source, window),
         }
     return {
         "contract": RELOCATION_CONTRACT,
@@ -1644,7 +1663,8 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
                    reground_descendant=None,
                    earth_fixed_descendants=frozenset(),
                    reconstruction=None, restoring_checkpoint: bool = False,
-                   echo_watchers=frozenset()
+                   echo_watchers=frozenset(),
+                   release_outgoing: bool = False
                    ) -> dict[str, object]:
     """Move a live child domain to a new placement, in place on the node.
 
@@ -1717,7 +1737,11 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
     runner passed ``"host"`` explicitly; a card that fit the tree could
     run out of memory at a move only such a caller made.  ``"device"``
     stays available by name, for the equivalence tests that compare the
-    two stagings.
+    two stagings.  ``release_outgoing`` lets the outgoing child go after such
+    a move, as ``"auto"`` does: its driver and its state hold each other, so
+    without it every move leaves one more child on the card until Python's
+    collector happens to run.  The executor passes it; a caller that reads
+    the outgoing state afterwards leaves it out.
 
     ATOMICITY UNDER HOST STAGING, STATED ACCURATELY.  The in-device path
     leaves the tree untouched on any refusal.  The host path releases the
@@ -2166,7 +2190,8 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         donor_alignment=alignment, state_digest_method=digest_method)
     segment = (base_segment(old_dc) if segment is None else segment)
     segment = segment.append(record)
-    if auto_price is not None and staging == "device" and source_state is not None:
+    if ((auto_price is not None or release_outgoing) and staging == "device"
+            and source_state is not None):
         # The outgoing child is no longer the node's.  Its arrays and its
         # driver are released as the host road releases them: the driver and
         # a cumulus adapter can hold each other, and only an explicit release

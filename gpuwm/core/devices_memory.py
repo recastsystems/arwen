@@ -1126,7 +1126,7 @@ def devices_gate(estimate, *, budgets=None, host_budget=None):
             "devices": estimate}
 
 
-def include_streaming_over_cards(gate, exp, *, budgets=None, profiles=None):
+def include_streaming_over_cards(gate, exp, *, budgets=None, profiles=None, host_available=None):
     """The gate of a run whose ``[tiles]`` table streams it over its cards.
 
     :func:`devices_gate` prices each card holding its part.  Beside a
@@ -1155,12 +1155,26 @@ def include_streaming_over_cards(gate, exp, *, budgets=None, profiles=None):
         vram_bytes=int(budgets[smallest]), name=f"card {smallest}",
         device_profile=(profiles or {}).get(smallest))
     if machine is None:
-        gate["verdict"] += ("\ntiles over the cards: not priced, because this "
-                            "computer's memory could not be read")
-        return gate
+        if table.host_budget_bytes is None:
+            gate["refuse"] = True
+            gate["verdict"] += ("\ntiles over the cards: REFUSED: available host RAM could not be read. "
+                                "Set [tiles] host_budget_bytes to price the store and writer before download.")
+            return gate
+        from tilestream.autoplan import Machine
+        machine = Machine(vram_bytes=int(budgets[smallest]), host_bytes=int(table.host_budget_bytes),
+                          device_profile=(profiles or {}).get(smallest))
+    if host_available is not None:
+        # A live gate cannot spend a larger declared target. Keep both
+        # readings, including an independent cap and the system reserve.
+        available = min(int(host_available), machine.host_bytes)
+        if machine.host_available_bytes is not None:
+            available = min(available, machine.host_available_bytes)
+        limit = available if machine.host_limit_bytes is None else min(available, machine.host_limit_bytes)
+        machine = replace(machine, host_available_bytes=available, host_limit_bytes=limit)
     try:
         decision = streaming.decide_over_cards(
             exp, table, cards, machine=machine,
+            boundary_bytes=gate["devices"].get("host_boundary_bytes"),
             reason=("[tiles] mode = 'on' beside [devices]" if mode == "on" else
                     "the split's parts do not fit the cards, and [tiles] is auto"))
     except (CannotPlan, RuntimeError, ValueError) as error:
@@ -1171,6 +1185,7 @@ def include_streaming_over_cards(gate, exp, *, budgets=None, profiles=None):
     gate["tiles_over_cards"] = {
         "cards": list(cards), "tile_nx": decision.tile_nx,
         "tile_ny": decision.tile_ny, "tiles": decision.ntiles,
+        "write_mode": decision.write_mode, "host": decision.detail["cards_host"],
         "card_bytes": decision.resident_bytes, "card_budget_bytes": decision.budget_bytes}
     gate["verdict"] += ("\ntiles over the cards: ADMITTED, so the figures of the "
                         f"split above do not bind: {decision.explain()}")

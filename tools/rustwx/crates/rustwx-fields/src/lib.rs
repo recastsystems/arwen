@@ -58,6 +58,10 @@ pub struct Row {
     /// In place of `stops`: values, and the name of a ramp of the table whose colours are laid over them. A ramp alone
     /// takes its values from the file.
     pub levels: Vec<f32>,
+    /// In place of `levels`: distances from the middle value of the map that is drawn first (its median, a whole number),
+    /// for a quantity that varies little about a value nobody knows beforehand: the pressure in a nest of 50 km. The run
+    /// keeps the levels, and its bar shows all of them.
+    pub around: Vec<f32>,
     pub ramp: String,
     /// Sizes from small to large on both sides of zero, with a two-sided ramp.
     pub two_sided: Vec<f32>,
@@ -76,6 +80,9 @@ pub struct Row {
     pub words: Vec<(f32, String)>,
     /// The bar always shows this range.
     pub range: Option<(f32, f32)>,
+    /// The bar keeps the range of the first map of a run, with room on both sides, so that it does not jump from one
+    /// time to the next.
+    pub steady: bool,
     /// Under `clear` the ground is bare; from `solid` up the colour stands at full strength.
     pub clear: Option<f32>,
     pub solid: Option<f32>,
@@ -251,7 +258,7 @@ impl Table {
                 // Colours come as one: a row with its own does not mix them with its base's.
                 let own = ["stops", "levels", "two_sided", "classes", "ramp"].iter().any(|k| whole.contains_key(*k));
                 for (k, v) in base {
-                    let colours = ["stops", "levels", "two_sided", "ramp", "night", "safe", "ticks", "tick", "words", "classes", "clear", "solid", "range", "bare_from", "even", "steps"].contains(&k.as_str());
+                    let colours = ["stops", "levels", "two_sided", "ramp", "night", "safe", "ticks", "tick", "words", "classes", "clear", "solid", "range", "steady", "bare_from", "even", "steps"].contains(&k.as_str());
                     let its = ["products", "variables", "standard_names", "like", "points", "made", "on", "over", "level", "factor", "difference", "magnitude", "none"].contains(&k.as_str());
                     if !its && !(own && colours) { whole.entry(k.clone()).or_insert_with(|| v.clone()); }
                 }
@@ -377,6 +384,8 @@ impl Row {
     pub fn loose(&self) -> bool { self.stops.is_empty() }
     /// Stops from a ramp or from codes; colours checked.
     pub(crate) fn colour(&mut self, ramps: &BTreeMap<String, Ramp>, units: &Units) -> Result<(), String> {
+        // Levels around a middle are few and all of them stand on the bar, on every map of the run.
+        if let (false, [a, .., b]) = (self.around.is_empty(), &self.levels[..]) { self.range.get_or_insert((*a, *b)); }
         let find = |n: &str| ramps.get(n).ok_or_else(|| format!("there is no ramp {n:?}; there are {}", ramps.keys().cloned().collect::<Vec<_>>().join(", ")));
         let rises = |v: &[f32]| v.windows(2).all(|w| w[0] < w[1]) && v.iter().all(|v| v.is_finite());
         if let Some(c) = &self.change {
@@ -417,6 +426,14 @@ impl Row {
     pub fn fitted(&self, t: &Table, values: &[f32]) -> Result<Self, String> {
         if !self.loose() { return Ok(self.clone()) }
         let mut r = self.clone();
+        if !r.around.is_empty() {
+            let mut v: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+            let k = v.len() / 2;
+            let middle = if v.is_empty() { 0.0 } else { v.select_nth_unstable_by(k, f32::total_cmp).1.round() };
+            r.levels = r.around.iter().map(|d| middle + d).collect();
+            r.colour(&t.ramps, &t.units)?;
+            return Ok(r)
+        }
         let l = match r.least {
             // Nothing there: the ground stays bare and the bar says from where on it would not.
             Some(x) if !fit::says_something(values, r.least) => auto::Steps { levels: [1.0, 2.0, 5.0, 10.0, 20.0, 50.0].map(|k| auto::tidy(k * f64::from(x))).to_vec(), empty: true },

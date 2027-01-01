@@ -90,7 +90,8 @@ def road(radiation):
 def scheme_shares(cfg) -> bool:
     """Whether the radiation ``cfg`` selects computes part of a window."""
     from gpuwm.config import radiation_scheme_ids
-    from gpuwm.core.sparse_radiation import sparse_radiation_enabled
+    # The switch's own module: sparse_radiation needs CuPy, and a computer without it plans tiled runs too.
+    from gpuwm.core.storm_scale_fast import sparse_radiation_enabled
     from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
     ids = {int(i) for i in radiation_scheme_ids(cfg)}
     if not ids - {0} or not ids <= {0, 1, 4} or sparse_radiation_enabled():

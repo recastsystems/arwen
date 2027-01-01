@@ -60,7 +60,7 @@ from gpuwm.config import (BOULAC_PBL_SCHEME, ETA_LAYER_TKE_FIELDS, consumes_adve
                           mynn_mixscalars_driver_value,
                           radiation_enabled, radiation_scheme_ids,
                           soil_layer_count)
-from gpuwm.core import constants as c, joined_planes
+from gpuwm.core import constants as c, joined_planes, noah_longwave, surface_guards
 from gpuwm.core.column_cumulus import column_kernel_spec
 from gpuwm.core.domain_step import domain_itimestep
 from gpuwm.io.history_layout import _OUTPUT_FIELDS, _SASE_FLUX_DIAG_OUTPUT
@@ -102,7 +102,8 @@ from gpuwm.core.physics_inventory import (
     physics_reuses_pbl_composition,
 )
 from gpuwm.core import (cumulus_clock, health_ledger, noah_forcing,
-                        noah_sfcdiags, pbl_budget, surface_humidity, tendency_coupling)
+                        noah_sfcdiags, pbl_budget, snow_temperature,
+                        surface_humidity, tendency_coupling)
 from gpuwm.core.noah import (_F2D as NOAH_FIELDS_2D,
                              _F3D as NOAH_FIELDS_3D,
                              launch_noah, load_tables, noah_chklowq_myj,
@@ -139,6 +140,8 @@ from gpuwm.core.ruc_runtime import (
     RUC_FRACTIONAL_SEAICE_FIELDS,
     RUC_STATE_2D,
     RUC_STATE_3D,
+    XICE_THRESHOLD,
+    XICE_THRESHOLD_FRACTIONAL,
     RucRuntimeParameters,
     ruc_cold_start,
     ruc_lsm_step,
@@ -2717,6 +2720,9 @@ class PhysicsDriver:
     #: Whether the last radiation call handed over SWDDIR/SWDDIF itself.
     _swdd_from_scheme = False
 
+    #: The power that turns pressure into the Exner function, for a caller that may not import this module.
+    exner = staticmethod(_physics_exner)
+
     def __init__(self, state: DomainState, cfg: RunConfig,
                  fields: dict[str, cp.ndarray], sfclay_result: SFClayResult,
                  noah_params, radiation=None, cumulus=None,
@@ -2778,7 +2784,10 @@ class PhysicsDriver:
         # phy_prep writes the hydrostatic pressure consumed by this step's
         # physics. Retain that producer value for history and checkpoints.
         self.fields["p_hyd"] = cp.ascontiguousarray(state.p.astype(DTYPE, copy=True))
-        for name in SURFACE_ENERGY_ACCUMULATORS:
+        noah_longwave.settle()
+        self.skin_cap = surface_guards.skin_cap()
+        self.calm_sun_exchange = surface_guards.calm_sun_exchange()
+        for name in SURFACE_ENERGY_ACCUMULATORS if surface_guards.energy_sums() else ():
             self.fields[name] = cp.zeros(state.p.shape[1:], dtype=DTYPE)
         if cfg.diag_print == 2:
             self.fields.setdefault("sfcevp", cp.zeros(state.p.shape[1:], dtype=DTYPE))
@@ -2940,6 +2949,9 @@ class PhysicsDriver:
         # from the cfg it is handed, so this attribute is a receipt rather
         # than the dispatch authority.
         self.scheme_dispatch = resolve_physics_dispatch(cfg)
+        self.snow_t2_mode = (snow_temperature.selection()
+                             if cfg.sf_surface_physics in (2, 3, 4) else "native")
+        self.bound_snow_t2 = self.snow_t2_mode != "native"
         cumulus_components = _cumulus_optional_tendency_components(cfg)
         pbl_components = _pbl_optional_tendency_components(cfg)
         composed_components = _composed_optional_tendency_components(cfg)
@@ -4384,6 +4396,18 @@ class PhysicsDriver:
         for name in names:
             self.fields["ac"+name] += self.fields[name] * DTYPE(cfg.dt)
 
+    def _surface_accumulation_seconds(self, cfg):
+        # A held call integrates both energy fluxes and surface irrigation
+        # rates over the land scheme's interval. Multirate steps can be
+        # unequal, so use their accumulated duration even with bldt = 0.
+        # Strict numerics keeps the native single-step increment.
+        from gpuwm.core.storm_scale_fast import multirate_pbl_steps
+        if cfg.bldt > 0 or multirate_pbl_steps() > 1:
+            from gpuwm.core.nwp_diagnostics import native_window
+            if not native_window():
+                return self.bldt_seconds
+        return cfg.dt
+
     def accumulate_surface_energy(self, cfg):
         # Stock's RUC surface-driver arm (module_surface_driver.F:
         # 3438-3596) never advances these optional energy accumulators.
@@ -4398,18 +4422,7 @@ class PhysicsDriver:
             return
         # module_surface_driver.F:2988-2990,3329-3331,4148-4150.
         # The separate product and in-place sum preserve both FP32 rounds.
-        # WRF adds HFX*DT, one model step, at each surface call.  With bldt > 0
-        # the call stands for STEPBL steps, so the native total is that many
-        # times too small (a tenth of the heat at bldt = 1 min, dt = 6 s).
-        # Strict numerics keeps it; otherwise each call adds its own interval,
-        # as the land scheme and SFCEVP already do.  GPUWM_MULTIRATE_PHYSICS=1
-        # holds the call for several steps too, at bldt = 0.
-        from gpuwm.core.storm_scale_fast import multirate_pbl_steps
-        seconds = cfg.dt
-        if cfg.bldt > 0 or multirate_pbl_steps() > 1:
-            from gpuwm.core.nwp_diagnostics import native_window
-            if not native_window():
-                seconds = self.bldt_seconds
+        seconds = self._surface_accumulation_seconds(cfg)
         pairs = [(name, source) for name, source in SURFACE_ENERGY_ACCUMULATORS.items()
                  if name in self.fields]  # partial test drivers allocate none
         if joined_planes.accumulate([self.fields[name] for name, _ in pairs],
@@ -5716,7 +5729,7 @@ class PhysicsDriver:
         # surface call.  Externally supplied rainbl remains additive.
         f["rainbl"] += self._pending_rainbl
         if cfg.sf_surf_irr_scheme == 2:
-            self.apply_irrigation(cfg, cfg.dt)
+            self.apply_irrigation(cfg, self._surface_accumulation_seconds(cfg))
         from gpuwm.core.noah_fractional_seaice import active, before_lsm, after_lsm
         if active(cfg): before_lsm(f, itimestep)
         setup = self.noah_mosaic
@@ -5861,7 +5874,7 @@ class PhysicsDriver:
         from gpuwm.core.noah_fractional_seaice import active, before_lsm, after_lsm
         if active(cfg): before_lsm(f, itimestep)
         if cfg.sf_surf_irr_scheme in (1, 2):
-            self.apply_irrigation(cfg, cfg.dt)
+            self.apply_irrigation(cfg, self._surface_accumulation_seconds(cfg))
         coupler = self.urban_coupler
         surface_owner=getattr(self.state,"_surface_fdda_owner",None)
         fasdas=(surface_owner.noah_inputs(atmosphere) if surface_owner is not None
@@ -5920,7 +5933,7 @@ class PhysicsDriver:
                         (atmosphere["temperature"][0] <= DTYPE(273.15)))
         f["rainbl"] += self._pending_rainbl
         if cfg.sf_surf_irr_scheme == 2:
-            self.apply_irrigation(cfg, cfg.dt)
+            self.apply_irrigation(cfg, self._surface_accumulation_seconds(cfg))
         from gpuwm.core.ruc_gpu import surface_workspace
         with surface_workspace(self.state, cfg, f["tsk"].size, len(self.ruc_params.zs)):
             self.last_ruc_census = ruc_lsm_step(
@@ -6004,7 +6017,7 @@ class PhysicsDriver:
                         (atmosphere["temperature"][0] <= DTYPE(273.15)))
         f["rainbl"] += self._pending_rainbl
         if cfg.sf_surf_irr_scheme == 2:
-            self.apply_irrigation(cfg, cfg.dt)
+            self.apply_irrigation(cfg, self._surface_accumulation_seconds(cfg))
         from gpuwm.core.noah_fractional_seaice import active, before_lsm
         if active(cfg): before_lsm(f, itimestep)
         self.last_noahmp_census = noahmp_lsm_step(
@@ -8295,6 +8308,8 @@ class PhysicsDriver:
             if sfclay_method is not None:
                 getattr(self, sfclay_method)(atmosphere, cfg)
                 self.call_counts["sfclay"] += 1
+                if getattr(self, "calm_sun_exchange", None) and int(cfg.sf_sfclay_physics) in (1, 91):
+                    surface_guards.keep_exchange(self.fields, self.calm_sun_exchange)
             if ocean is not None:
                 ocean.surface_roughness(self.fields["znt"], self.fields["ust"], ice=self.fields.get("xice"))
             if self.tc_surface is not None:
@@ -8405,8 +8420,19 @@ class PhysicsDriver:
                         meter.before_lsm_end()
                 from gpuwm.ocean.seaice import capture_precipitation, step as seaice_step
                 capture_precipitation(self, atmosphere)
+                # MYJSFC's water heat flux starts at THZ0, above the viscous
+                # sublayer. Both land diagnostics invert it from TSK, adding
+                # the film drop again when MYJ changes regime at u* = 0.225.
+                # Save only T2. MYJSFC also leaves its TH2 in TSHLTR.
+                myj_t2 = None
+                lsm = int(cfg.sf_surface_physics)
+                if (not WRF_EXACT and int(cfg.sf_sfclay_physics) == MYJ_SFCLAY_SCHEME
+                        and (lsm == 3 or lsm in LAND_SURFACE_SFCDIAGS_SCHEMES)):
+                    myj_t2 = self.fields["t2"].copy()
                 getattr(self, land_method)(atmosphere, cfg, itimestep)
                 seaice_step(self, atmosphere, cfg)
+                if getattr(self, "skin_cap", None):
+                    surface_guards.limit_ground(self.fields, self.skin_cap, grid_id=int(cfg.grid_id))
                 if self.tc_surface is not None:
                     self.tc_surface.spray(atmosphere, self.fields)
                 if hydro is not None:
@@ -8421,6 +8447,16 @@ class PhysicsDriver:
                     self._refresh_surface_diagnostics(
                         atmosphere, native_q2=WRF_EXACT and bool(
                             cfg.use_theta_m or cfg.km_opt == 5))
+                if myj_t2 is not None:
+                    f = self.fields
+                    ice_limit = (XICE_THRESHOLD_FRACTIONAL if cfg.fractional_seaice
+                                 else XICE_THRESHOLD)
+                    water = (f["xland"] > DTYPE(1.5)) & (f["xice"] < DTYPE(ice_limit))
+                    if lsm == 3 and cfg.ruc_2m_diagnostic == "log_profile":
+                        # Stable columns use the requested profile instead of flux.
+                        water &= atmosphere["temperature"][0] <= f["tsk"]
+                    cp.copyto(f["t2"], myj_t2, where=water)
+                    cp.copyto(f["th2"], f["tshltr"], where=water)
                 if self.urban_coupler is not None:
                     # The urban 2 m / 10 m overrides, after SFCDIAGS and
                     # before the PBL (module_surface_driver.F:3001-3035
@@ -8455,6 +8491,9 @@ class PhysicsDriver:
                     surface_humidity.cap_land_q2(
                         self.fields["q2"], atmosphere["qv"][0],
                         self.fields["xland"], xp=cp)
+            if (getattr(self, "bound_snow_t2", False) and land_method is not None
+                    and cfg.sf_surface_physics in (2, 3, 4)):
+                snow_temperature.bound(self.fields, atmosphere["temperature"][0], xp=cp)
             # SURFACE-MOISTURE LEDGER (opt-in, off by default).  Placed here
             # because this is the instant after the FINAL writer of Q2 has
             # run and before the PBL scheme can touch the column, which is
@@ -9597,7 +9636,8 @@ def initialize_physics(
     from gpuwm.core.physics_inventory import diagnostic_boundary_flux_names
     for name in diagnostic_boundary_flux_names(cfg):
         f[name] = cp.zeros(shape,dtype=DTYPE)
-        f["ac"+name] = cp.zeros(shape,dtype=DTYPE)
+        if surface_guards.energy_sums():
+            f["ac"+name] = cp.zeros(shape,dtype=DTYPE)
     # Dudhia supplies its solar angle independently of the boundary fluxes.
     # Keep the value from the last radiation call between updates.
     if "coszen" not in f and (

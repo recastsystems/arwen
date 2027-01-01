@@ -16,7 +16,7 @@ pytestmark = pytest.mark.usefixtures("measured_mode")
 
 
 def _planes(nx, ny):
-    return 15 * 4 * nx * ny
+    return 17 * 4 * nx * ny
 
 
 @pytest.mark.parametrize("mp", [8, 18])
@@ -24,7 +24,7 @@ def test_severe_planes_are_private_persistent_output_carriers(mp):
     cfg = replace(_nssl(), mp_physics=mp)
     active = replace(cfg, enable_severe_diagnostics=True)
     names = set(severe.PERSISTENT)
-    assert len(names) == 15
+    assert len(names) == 17
     assert names == set(severe.HISTORY) | set(severe.FILTER_SLOTS)
     assert not cfg.enable_severe_diagnostics
     old = experiment_from_run_config(cfg, dp.PRICING_EPOCH)

@@ -319,7 +319,7 @@ def test_many_starts_at_once_leave_whole_notes(net, tmp_path):
             "    except obs.LakeAnalysisUnavailable: pass\n"
             "    for note in cache.glob('*.refused.json'):\n"
             "        try: whole = note.read_text()\n"
-            "        except FileNotFoundError: continue      # another one took it away\n"
+            "        except (FileNotFoundError, PermissionError): continue      # another one took it away or writes it\n"
             "        assert json.loads(whole)['url']\n"
             "        if turn % 3 == int(sys.argv[3]): note.unlink(missing_ok=True)\n")
     row = json.dumps(tile(net)[0])

@@ -18,6 +18,12 @@ def _same(a, b):
     return a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
 
 
+def _numpy_has_its_own_logarithm():
+    """On a processor with AVX-512 numpy takes log and power from its vector library, whose last digits are not libm's."""
+    from numpy._core._multiarray_umath import __cpu_features__ as features
+    return any(features.get(name) for name in ("AVX512_SKX", "X86_V4"))
+
+
 def _columns(rng, dtype=np.float32):
     coord = make_vertical_coord(NZ, hybrid_opt=2, etac=0.2)
     finalize_vertical_coord(coord, 5000.0)
@@ -428,7 +434,11 @@ def test_the_geopotential_of_a_child_on_its_own_ladder(hypsometric, moist):
                  qv_parent=0.0 if moist else qp, qv_child=0.0 if moist else qc, water_parent=wp, water_child=wc,
                  hybrid_opt=2, etac=0.2, p_top=5000.0, hypsometric_opt=hypsometric)
     for got, want in zip(_balanced_child_geopotential(phi, **names), ref._balanced_child_geopotential(phi, **names)):
-        assert _same(got, want) and np.isfinite(got).all()
+        assert np.isfinite(got).all()
+        if _numpy_has_its_own_logarithm():
+            np.testing.assert_allclose(got, want, rtol=1e-12)
+        else:
+            assert _same(got, want)
 
 
 def test_the_small_f64_steps_of_a_ladder():

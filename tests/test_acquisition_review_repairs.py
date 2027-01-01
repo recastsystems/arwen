@@ -167,7 +167,7 @@ def test_local_chain_stops_before_completion_binding_when_inputs_change(tmp_path
     from gpuwm.config import RunConfig
     # One default-run domain: no chem sets for the chain's data-store
     # chem fetch (d6be2233c9) and no WIF dataset to stage.
-    exp = SimpleNamespace(relocation=RelocationConfig(),
+    exp = SimpleNamespace(relocation=RelocationConfig(), projection=None,
                           domains=(SimpleNamespace(run=RunConfig(
                               nx=10, ny=10, nz=10, dx=3000.0, dy=3000.0,
                               ztop=20000.0, dt=18.0, run_seconds=3600.0)),))

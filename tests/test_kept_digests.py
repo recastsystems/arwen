@@ -56,9 +56,9 @@ def headers(tmp_path):
     root = tmp_path / "include"
     (root / "sub").mkdir(parents=True)
     (root / "a.h").write_text('#include "sub/b.h"\n')
-    (root / "sub" / "b.h").write_text("int b = 1;\n")
+    (root / "sub" / "b.h").write_text("int b = 1;\n", newline="\n")
     (root / "sub" / "plain").write_text('#include "../../outside.h"\n')
-    (tmp_path / "outside.h").write_text("int o = 1;\n")
+    (tmp_path / "outside.h").write_text("int o = 1;\n", newline="\n")
     return root
 
 
@@ -71,7 +71,7 @@ def rewrite(path, text):
     """Other bytes of the same length with the old modification time put back."""
     before = path.stat()
     assert len(text) == before.st_size
-    path.write_text(text)
+    path.write_text(text, newline="\n")
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert path.stat().st_mtime_ns == before.st_mtime_ns
 
@@ -199,3 +199,27 @@ def test_readiness_header_binding_reads_changed_bytes_only(tmp_path, store, read
     (root / "linked").symlink_to(tmp_path)
     with pytest.raises(ValueError, match="linked header directory"):
         _files(root)
+
+
+def test_a_table_read_on_demand_uses_the_same_reader_as_prefetch(tmp_path, store, monkeypatch):
+    import hashlib
+    from gpuwm.io import files_ahead
+
+    path = tmp_path / "table.bin"
+    body = bytes(range(256)) * 8193
+    path.write_bytes(body)
+    begin = files_ahead.begin
+    requested = []
+
+    def observed(paths, **options):
+        requested.extend(paths)
+        return begin(paths, **options)
+
+    monkeypatch.setattr(files_ahead, "begin", observed)
+    for _ in range(2):
+        assert file_digest.sha256_file(path) == hashlib.sha256(body).hexdigest()
+    assert requested == ([str(path)] if files_ahead._library() is not None else [])
+    other = tmp_path / "replacement"
+    other.write_bytes(body[::-1])
+    other.replace(path)
+    assert file_digest.sha256_file(path) == hashlib.sha256(body[::-1]).hexdigest()

@@ -137,6 +137,16 @@ class _Entry:
         self.disabled = False
         self.sites: dict = {}
 
+    def release(self) -> None:
+        """Give the memory of an entry that is not kept back to the card.  Its graph has ended.
+
+        THE BREAKAGE THIS PREVENTS: a dropped pool keeps the blocks its call returned to it.  With more keys in turn than
+        KEPT every aerosol Thompson call left its mask, a byte a cell, on the card: 25 tiles of 31,864 columns and 60
+        levels grew by 50 MiB a step, 3.3 GiB in one forecast hour, until the card was full.
+        """
+        self.graph = None
+        self.pool.free_all_blocks()
+
 
 class StepGraph:
     """Warm, capture and replay one adapter call per card (see the module docstring)."""
@@ -164,7 +174,7 @@ class StepGraph:
         if entry is None:
             if len(kept) >= KEPT:
                 stream.synchronize()                       # a graph still running keeps its memory until it ends
-                kept.popitem(last=False)
+                kept.popitem(last=False)[1].release()
             entry = kept[key] = _Entry(key, cp, stream)
         kept.move_to_end(key)
         return entry
@@ -254,4 +264,9 @@ class StepGraph:
         return how
 
     def clear(self) -> None:
+        for device, kept in self._entries.items():
+            if kept:
+                self._streams[device].synchronize()
+            for entry in kept.values():
+                entry.release()
         self._entries.clear()

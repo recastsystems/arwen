@@ -352,12 +352,25 @@ def transport_note(transport: str | None, basis: str | None,
 
 
 def config_fetch_request(payload) -> dict:
-    """:func:`fetch_request` for a whole configuration's tables."""
+    """:func:`fetch_request` for a whole configuration's tables.
+
+    A nested run whose start reads more than its edges do asks for the
+    records of both on every lead (``record_profile``, ``gpuwm fetch``'s own
+    flag name: :func:`gpuwm.initial_source.window_state_profile`).
+    """
+
+    from gpuwm.initial_source import window_state_profile
 
     shared = payload.get("shared") if isinstance(payload, dict) else None
-    return fetch_request(
+    request = fetch_request(
         (payload or {}).get("fetch"),
         p_top=shared.get("p_top") if isinstance(shared, dict) else None)
+    domains = (payload or {}).get("domain")
+    if request.get("source") and not request.get("source_root") and isinstance(domains, (list, tuple)):
+        profile = window_state_profile(request["source"], domains=len(domains))
+        if profile:
+            request["record_profile"] = profile
+    return request
 
 
 def _managed_download_request(fetch_table: dict):
@@ -943,16 +956,15 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     # config's own grid into this run's folder when the folder is claimed
     # (claim_run_root).  Asked here, before any gate spends anything, so
     # a config nothing can render for is refused at the door.
-    wps_namelist = base / f"{config.stem}.namelist.wps"
-    wps_rendered = not wps_namelist.is_file()
-    if wps_rendered:
-        from gpuwm.companion_domains import configuration_wps_namelist
+    from gpuwm.companion_domains import configuration_wps_namelist
 
-        try:
-            configuration_wps_namelist(config, experiment, raw=payload)
-        except ValueError as refusal:
-            raise GoRefusal(str(refusal)) from None
-        wps_namelist = Path(root) / "route-inputs" / wps_namelist.name
+    try:
+        wps_namelist = configuration_wps_namelist(config, experiment, raw=payload)
+    except ValueError as refusal:
+        raise GoRefusal(str(refusal)) from None
+    wps_rendered = wps_namelist is None
+    if wps_rendered:
+        wps_namelist = Path(root) / "route-inputs" / f"{config.stem}.namelist.wps"
     statics_corridor = configured_statics_corridor(experiment)
     plan = {
         "config": config,
@@ -1063,9 +1075,9 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
                    else RUNNER_MODULE),
         "statics_corridor": statics_corridor is not None,
         "statics_corridor_selection": statics_corridor,
-        # What the lakes will start from, said before anything is spent
-        # (defect 5 of the 2026-11-12 runner list: an auto lake request
-        # that failed was one stderr line and the plan never named it).
+        # Preserve the full plan for --explain. A normal launch reports
+        # the automatic update once, when the forecast knows what it got.
+        "automatic_lakes": _automatic_lakes(experiment),
         "lake_state_sentence": _lake_state_sentence(
             experiment, area=str(fetch_table["area"])),
     }
@@ -1088,6 +1100,18 @@ def plan_from_config(config: Path, *, outdir: Path | None = None,
     # claim=True made the folder above, so the namelist lands in it now.
     return _render_plan_wps(plan) if claim else plan
 
+
+
+def _automatic_lakes(experiment):
+    return getattr(experiment.domains[0].run, "lake_state_source", "auto") == "auto"
+
+
+def _show_lake_plan(args, automatic, detail):
+    if automatic and not explain_enabled(args):
+        if args.dry_run:
+            print("go: Lakes use available updates or the input temperatures.")
+    elif detail:
+        print(detail)
 
 
 def _lake_state_sentence(experiment, *, area: str | None) -> str:
@@ -3852,6 +3876,7 @@ def _read_stage_output(process, *, label: str, on_step) -> tuple[str, str]:
     cannot stall.
     """
 
+    from gpuwm.kernel_images import relay_compile
     from gpuwm.prep_progress import step_record
 
     texts: dict[str, str] = {}
@@ -3862,6 +3887,8 @@ def _read_stage_output(process, *, label: str, on_step) -> tuple[str, str]:
         try:
             for line in iter(pipe.readline, ""):
                 kept.append(line)
+                if name == "stderr":
+                    relay_compile(line)
                 record = step_record(line.rstrip("\r\n"))
                 if record is not None:
                     on_step(record)
@@ -4723,7 +4750,7 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
                                                include_preparation,
                                                include_fewer_cards, include_streaming_over_cards)
         from gpuwm.core.preflight import estimate_devices, host_available_bytes
-        measured = probe_devices()
+        measured = plan.get("_launch_device_probe") or probe_devices()
         if measured is not None:
             validate_device_count(exp.devices, measured["visible_count"])
         interval, intervals = config_forcing_schedule(
@@ -4753,7 +4780,8 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
                 forcing_interval_seconds=interval or DEFAULT_FORCING_INTERVAL_SECONDS)
         host_budget = host_available_bytes()
         gate = devices_gate(estimate, budgets=budgets, host_budget=host_budget)
-        include_streaming_over_cards(gate, exp, budgets=budgets, profiles=profiles)
+        include_streaming_over_cards(gate, exp, budgets=budgets, profiles=profiles,
+                                     host_available=host_budget if measured is not None else None)
         include_fewer_cards(gate, exp, budgets=budgets)
         include_preparation(
             gate, exp, source=source, budgets=budgets, host_budget=host_budget,
@@ -4837,6 +4865,11 @@ def memory_gate(plan: dict, *, vram_gib: float | None = None,
     card_width = (nullcontext() if probe is None else mynn_pricing_memory(
         total_bytes=int(probe["total_bytes"]), free_bytes=int(probe["free_bytes"])))
     with card_width:
+        if machine is not None:
+            # As the run's door does; that door says it, once.
+            from gpuwm.core import streaming
+            exp = streaming.radiation_pieces_that_run(
+                exp, lambda one: streaming.run_starts(one, machine=machine, source=source), log=None)
         phases = estimate_phases(
             exp, source=source, vram_gib=vram_gib, profile=profile,
             machine=machine, forcing_intervals=forcing_intervals,
@@ -5707,7 +5740,7 @@ def _prepared_run_bindings(args, config: Path) -> Path | None:
 
 
 def _recorded_preparation(prepared: Path) -> dict | None:
-    """What a ``--prepare-only`` launch recorded of the bundle ``prepared``, as :func:`_run_folder_authority` answers.
+    """What a launch recorded of the bundle ``prepared``, as :func:`_run_folder_authority` answers.
 
     THE BREAKAGE THIS PREVENTS: only the GFS chain writes an authority
     receipt, so ``gpuwm go CONFIG --prepared-root <run>/chain/...`` over a
@@ -5720,6 +5753,22 @@ def _recorded_preparation(prepared: Path) -> dict | None:
 
     for folder in list(prepared.parents)[:3]:
         record = _read_prepare_only_record(folder)
+        if (record is None and prepared.parts[-2:] == ("chain", "hrrr-root-prep")
+                and folder == prepared.parent.parent):
+            # A single-domain HRRR run that also forecast its start wrote no
+            # prepare-only.json. Its plan names the case (including [fetch])
+            # and the finished stage names the bundle. The latter binds the
+            # published experiment.toml, so passing case.toml to it failed.
+            run = _checkpoint_run_record(prepared)
+            if run and run["folder"] == folder and run["prepared"] == str(prepared):
+                plan = run["plan"]
+                settings = (plan.get("configuration") or {}).get("experiment") or {}
+                if plan.get("config_sha256") and len(settings.get("domains") or ()) == 1:
+                    from gpuwm.hrrr_prepared_bundle import EXPERIMENT_CONFIG_NAME, WPS_NAMELIST_NAME
+                    record = {"prepared_root": str(prepared),
+                              "config": {"path": plan.get("config_source"), "sha256": plan["config_sha256"]},
+                              "experiment_config": str(prepared / EXPERIMENT_CONFIG_NAME),
+                              "wps_namelist": str(prepared / WPS_NAMELIST_NAME)}
         if record is None:
             continue
         experiment, wps = record.get("experiment_config"), record.get("wps_namelist")
@@ -5771,7 +5820,8 @@ def _checkpoint_run_record(checkpoint: Path) -> dict | None:
                     for line in stream:
                         if ('"resolved_plan"' not in line
                                 and '"prepare_head_ready"' not in line
-                                and '"prepared_root"' not in line):
+                                and '"prepared_root"' not in line
+                                and '"hierarchy_root"' not in line):
                             continue
                         try:
                             event = json.loads(line)
@@ -5780,8 +5830,10 @@ def _checkpoint_run_record(checkpoint: Path) -> dict | None:
                         if event.get("event") == "resolved_plan" and plan is None:
                             plan = event
                         elif (event.get("event") == "stage_finished"
-                              and event.get("prepared_root")):
-                            prepared = event["prepared_root"]
+                              and (event.get("prepared_root") or event.get("hierarchy_root"))):
+                            # A nested HRRR run whose preparation was finished before its forecast
+                            # names it as the hierarchy.
+                            prepared = event.get("prepared_root") or event["hierarchy_root"]
                         elif event.get("event") == "prepare_head_ready":
                             head = event.get("head_sha256")
             except OSError:
@@ -6381,8 +6433,9 @@ def _registered_launch(args, *, config: Path, payload: dict,
     if getattr(getattr(exp, "devices", None), "enabled", False):
         from gpuwm.core.devices import describe_split
         print("go: " + describe_split(exp))
-    print(_lake_state_sentence(exp, area=fetch.get("area")))
+    _show_lake_plan(args, _automatic_lakes(exp), _lake_state_sentence(exp, area=fetch.get("area")))
     memory_plan = {"config": config, "source": source, "cadence": fetch.get("cadence"),
+                   "_launch_device_probe": getattr(args, "_launch_device_probe", None),
                    "split_needs_prepared_input": declared_inputs and bundle is None}
     if args.dry_run:
         if getattr(getattr(exp, "devices", None), "enabled", False):
@@ -6517,6 +6570,8 @@ def _registered_launch(args, *, config: Path, payload: dict,
     from gpuwm.prep_progress import PrepProgress, step_record
     from gpuwm.progress import prep_record_event
     from gpuwm.command_output import AdvisoriesOnce, AdvisoryLines, text_chunks
+    from gpuwm.kernel_compile_notice import COMPILE_PROGRESS_CODE
+    from gpuwm.kernel_images import announce_compile, compile_line
     prep_progress = PrepProgress()
     logged: set[str] = set()          # the advisories that stand in the log already
 
@@ -6574,6 +6629,10 @@ def _registered_launch(args, *, config: Path, payload: dict,
                         message += "\n" + "\n".join(lines)
                 # Ctrl-C carries no message of its own.
                 print(f"go: {message or 'stopped'}\nDetails: {log_path}", file=errors, flush=True)
+            elif event == "warning" and fields.get("code") == COMPILE_PROGRESS_CODE:
+                # Keep each module on the event stream. The terminal shares
+                # one notice with the worker that announced the first miss.
+                announce_compile(sorted({domain.run.nz for domain in exp.domains}))
             elif event == "warning" and fields.get("code") == "preparation_progress":
                 # A preparation step heard in this process, said as a
                 # preparer program's step line is: it is not a warning, and
@@ -6632,6 +6691,9 @@ def _registered_launch(args, *, config: Path, payload: dict,
                         record = step_record(line)
                         if record is not None:
                             steps.append(record)
+                        elif not explain and compile_line(line):
+                            if _first_showing(line):
+                                print(line, file=errors, flush=True)
                         elif not explain:
                             said = self.advisories.shown(line)
                             if said is not None:
@@ -8044,11 +8106,13 @@ class SpeedHooks:
                   "explain mode" if explain_enabled(args) else None)
         log = None
         try:
+            from gpuwm import kernel_prewarm
             from gpuwm.kernel_plan import enabled as plan_enabled
             from gpuwm.local_gpu import no_local_gpu
 
             if reason is None:
-                reason = ("GPUWM_KERNEL_PLAN is off" if not plan_enabled() else
+                reason = (f"{kernel_prewarm.ENV} is off" if not kernel_prewarm.enabled() else
+                          "GPUWM_KERNEL_PLAN is off" if not plan_enabled() else
                           "no local GPU" if no_local_gpu() else _local_card_gap())
             if reason is not None:
                 _kernel_prewarm_status(plan, "not started", reason)
@@ -8158,23 +8222,24 @@ def _at_flag_storm_nests(args) -> None:
     free_bytes = None
     table_slots = (payload.get("storm_nests") or {}).get("slots")
     if slots == "auto" or (slots is None and table_slots == "auto"):
-        vram = getattr(args, "vram_gib", None)
-        if vram is not None:
-            free_bytes = int(float(vram) * 2**30)
-        else:
-            try:
-                import cupy as cp
-                free_bytes = int(cp.cuda.Device().mem_info[0])
-            except Exception:      # no card on this host: the table must say vram_gib
-                free_bytes = None
+        free_bytes = storm_nests.card_free_bytes(getattr(args, "vram_gib", None))
     if getattr(args, "outdir", None) is None:
         args.outdir = config.parent / f"{config.stem}-go"
     out = Path(args.outdir) / "storm-nests" / config.name
+
+
+    def expanded(**choice):
+        return storm_nests.expand_config_file(
+            config, out, slots_override=slots, points_override=[storm_nests.parse_point(p) for p in (points or ())],
+            free_bytes=free_bytes, **choice)[1]
+
     try:
-        _path, receipt = storm_nests.expand_config_file(
-            config, out, slots_override=slots,
-            points_override=[storm_nests.parse_point(p) for p in (points or ())],
-            free_bytes=free_bytes)
+        receipt = expanded()
+        if receipt["large_eddy"] and getattr(args, "restart", None) is not None:
+            apart = _settings_apart_from_the_run(args.restart, out)
+            if apart:
+                kept = expanded(les_below_m=0)
+                receipt = kept if _settings_apart_from_the_run(args.restart, out) < apart else expanded()
     except storm_nests.StormNestsRefusal as error:
         raise GoRefusal(str(error)) from None
     print(f"go: storm nests: {receipt['automatic_slots']} automatic slot(s)"
@@ -8186,6 +8251,25 @@ def _at_flag_storm_nests(args) -> None:
     for note in receipt["notes"]:
         print(f"go: storm nests: {note}")
     args.config = out
+
+
+def _settings_apart_from_the_run(checkpoint, config: Path) -> int:
+    """How many settings of ``config`` are not those of the run that wrote ``checkpoint``; 0 also where it kept no record.
+
+    THE BREAKAGE THIS PREVENTS: up to 3.1.4 storm nests at 250 m and finer ran the configuration's boundary layer scheme,
+    and such a run, carried on with its own command, was refused as another configuration.
+    """
+    from gpuwm.experiment import experiment_config_document, load_experiment
+
+    checkpoint = Path(checkpoint).resolve()
+    record = _checkpoint_run_record(checkpoint) if checkpoint.is_file() else None
+    ran = ((record or {}).get("plan", {}).get("configuration") or {}).get("experiment")
+    if ran is None and checkpoint.parent.name == _RUN_FOLDER_CHECKPOINTS:
+        bound = _run_folder_authority(checkpoint.parent.parent)
+        if bound is not None and bound["intact"]:
+            ran = experiment_config_document(load_experiment(bound["experiment_config"]))
+    return len(_setting_differences(config, ran) or ()) if isinstance(ran, dict) else 0
+
 
 def _go_wrfinput(args) -> int:
     """Compatibility entry for the shared stock-directory forecast door."""
@@ -8395,6 +8479,50 @@ def _refuse_missing_kernel_pack(args) -> None:
                         f"the first step. Next: {status['remedy']}")
 
 
+def _check_launch_cards(args, table):
+    """Check the requested cards before any source or wind inventory can download.
+
+    Skipping the memory estimate does not change which cards the forecast opens.
+    Reuse the probe in the estimate when that check is enabled.
+    """
+    if (_prepare_only_needs_no_card(args)
+            or any(getattr(args, key, False) for key in ("dry_run", "readiness", "no_probe"))):
+        return None
+    count = getattr(args, "devices", None)
+    hosts = os.environ.get("GPUWM_HOSTS") or None
+    if not table and count in (None, 1) and not hosts:
+        return None
+    from gpuwm.core.devices import (DeviceOptions, DevicesRefused, override_device_count,
+                                    override_hosts, probe_devices, validate_device_count)
+
+    options = DeviceOptions.from_mapping(table)
+    options = override_device_count(options, count, log=lambda *_: None)
+    options = override_hosts(options, hosts, log=lambda *_: None)
+    if not options.enabled:
+        return None
+    try:
+        measured = probe_devices()
+    except (DevicesRefused, subprocess.TimeoutExpired) as error:
+        raise GoRefusal(layered("Could not count the cards. Run gpuwm doctor.", str(error))) from None
+    if measured is None:
+        # Local GPU access is disabled. Report that restriction before any
+        # optional input is downloaded, just as we do before the forecast.
+        _require_forecast_device()
+        return None
+    visible = measured["visible_count"]
+    try:
+        validate_device_count(options, visible)
+    except DevicesRefused:
+        if visible == 0:
+            raise GoRefusal("No cards visible. Run gpuwm doctor to check the setup.") from None
+        if options.to_mapping().keys() != {"count"}:
+            # A count alone cannot override a fixed set of cards, layout or transport.
+            missing = next(card for card in options.local_device_ids() if card >= visible)
+            raise GoRefusal(f"Card {missing} is not visible here. Check the card numbers in [devices] or --hosts.") from None
+        raise GoRefusal(f"{options.count} cards requested, {visible} visible. Try --devices {visible}.") from None
+    return measured
+
+
 @_cyclone_go_scope
 @_hydro_go_scope(beside=True)
 def _go_config_main(args, *, observer=None) -> int:
@@ -8489,9 +8617,12 @@ def _go_config_main(args, *, observer=None) -> int:
     from importlib import import_module
     from gpuwm.source_adapters import get_source_adapter
     selected_source = getattr(args, "source", None)
-    if selected_source is None and getattr(args, "config", None) is not None:
-        if Path(args.config).is_file():
-            selected_source = read_config_tables(args.config).get("fetch", {}).get("source")
+    launch_tables = {}
+    if getattr(args, "config", None) is not None and Path(args.config).is_file():
+        launch_tables = read_config_tables(args.config)
+        if selected_source is None:
+            selected_source = launch_tables.get("fetch", {}).get("source")
+    args._launch_device_probe = _check_launch_cards(args, launch_tables.get("devices"))
     # The acquisition owner materializes ONE generated trajectory. A WoFS
     # ensemble request (a mixed family spec, a member count above one, or
     # the recipe) is planned by the ladder, which asks each family's
@@ -9760,8 +9891,7 @@ def _go_prepared_main(args, *, observer=None) -> int:
                                          source_root=getattr(args, "data_dir", None))
             if lake_ice is not None:
                 print(lake_ice)
-            if plan.get("lake_state_sentence"):
-                print(plan["lake_state_sentence"])
+            _show_lake_plan(args, plan.get("automatic_lakes"), plan.get("lake_state_sentence"))
         if plan.get("devices"):
             gate = memory_gate(plan)
             print(gate["verdict"])
@@ -9902,8 +10032,7 @@ def _go_prepared_main(args, *, observer=None) -> int:
         print(f"go: {plan['devices_sentence']}")
     if plan.get("tiles"):
         print(f"go: {plan['tiles']['sentence']}")
-    if plan.get("lake_state_sentence"):
-        print(plan["lake_state_sentence"])
+    _show_lake_plan(args, plan.get("automatic_lakes"), plan.get("lake_state_sentence"))
 
     # The interrupt contract covers the gate too: the memory probe
     # is a real subprocess (first-run staging), and a Ctrl-C landing
@@ -9915,7 +10044,7 @@ def _go_prepared_main(args, *, observer=None) -> int:
         hydro_said = None
         if (not getattr(args, "no_memory_gate", False)
                 and not _prepare_only_needs_no_card(args)):
-            gate = memory_gate(plan)
+            gate = memory_gate(dict(plan, _launch_device_probe=getattr(args, "_launch_device_probe", None)))
             print(f"go: memory -- {gate['verdict']}")
             streamed = _streams_instead(
                 args, gate, Path(plan["config"]),

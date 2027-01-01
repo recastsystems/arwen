@@ -526,6 +526,14 @@ def test_packed_scalars_are_the_ordinary_transport_to_rounding(vertical, edges, 
     monkeypatch.setattr(dycore_fast, "advection_enabled", lambda: True)
     solved, solve, holds = [], ieva.solve_updated, scalar_pack.holds
     monkeypatch.setattr(ieva, "solve_updated", lambda *a, **k: solved.append(float(abs(a[2]).max())) or solve(*a, **k))
+    solve_rows = ieva.solve_updated_rows
+
+    def rows_solved(state, rows, share, *a, **k):
+        """Past a handful of scalars one launch solves them all: each still counts."""
+        single = len(solved)
+        solve_rows(state, rows, share, *a, **k)
+        solved.extend([float(abs(share).max())] * (len(rows) - (len(solved) - single)))
+    monkeypatch.setattr(ieva, "solve_updated_rows", rows_solved)
     launched = _packed_launches(monkeypatch, scalar_pack)
     out, forcing = {}, {}
     for packed in (False, True):

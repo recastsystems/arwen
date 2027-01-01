@@ -97,7 +97,7 @@ import zipfile
 import zlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 
 import numpy as np
 
@@ -678,6 +678,8 @@ STATE_INFRA_ATTRS = frozenset({
     "_scratch_allocator", "cfg", "nx", "ny", "nz",
     "use_theta_m",  # derived from the fingerprinted RunConfig selector
     "stock_pd_vertical",  # derived from strict mode and the fingerprinted dynamics source
+    "_flat_world",  # what set_map_coriolis found in the arrays
+    "_flat_runs_mapped",  # from the RunConfig and GPUWM_FLAT_FAST when the state is built
     "physics", "lateral_boundaries", "_lateral_boundary_device",
     # Member-local spectral forcing is serialized in its own optional
     # stochastic namespace and header. An off run adds neither.
@@ -846,11 +848,13 @@ STATE_INFRA_ATTRS = frozenset({
 from gpuwm.core.hail import PERSISTENT as HAIL_PERSISTENT
 
 from gpuwm.core.output_diagnostics import PERSISTENT as OUTPUT_PERSISTENT
-from gpuwm.core.severe_diagnostics import PERSISTENT_SET as _SEVERE_SLOTS
+from gpuwm.core.severe_diagnostics import PERSISTENT_SET as _SEVERE_SLOTS, PRESSURE_SLOTS as _PRESSURE_SLOTS
 from gpuwm.avgflx_contract import PERSISTENT as AVGFLX_PERSISTENT
 from gpuwm.fast_sbm_radar_contract import SLOTS as FAST_SBM_RADAR_SLOTS
 
 _SEVERE_KEYS = frozenset("scratch/" + slot for slot in _SEVERE_SLOTS)
+#: The extremes of sea-level pressure, which a checkpoint written before they were made does not hold.
+_PRESSURE_KEYS = frozenset("scratch/" + slot for slot in _PRESSURE_SLOTS)
 
 _TKE_BUDGET_SLOTS = ("tke_budget_sums", "tke_budget_steps")
 
@@ -1378,6 +1382,8 @@ REBUILT_SCRATCH_PREFIXES = (
     # ARWEN_PLUS (gpuwm.core.arwen_plus.scratch_slots): work planes of the fused steps, written before they are
     # read in every step.
     "arwen_plus_",
+    # The spectral bins' transport behind the stages (gpuwm/core/fast_sbm_transport.py).
+    "sbm_group_",
     # BouLac rewrites every work plane each call; its prognostic TKE
     # is explicitly serialized outside this workspace prefix.
     "boulac_",
@@ -1554,6 +1560,10 @@ DRIVER_CHECKPOINT_ONLY_ATTRS = frozenset({"olr", "cldfra", "radiation_flux_diagn
 DRIVER_HELD_FORCING_ATTRS = frozenset({"gf_rthblten", "gf_rqvblten"})
 
 DRIVER_REBUILT_ATTRS = frozenset({
+    # The night 2 m temperature choice over snow (gpuwm/core/snow_temperature.py): read from GPUWM_SNOW_T2 at construction.
+    "snow_t2_mode", "bound_snow_t2",
+    # The guards on the ground of a run beside a game, read from their switches when the driver is built.
+    "skin_cap", "calm_sun_exchange",
     # WRF v4.8.0 MYNN-SFC call-site scratch (gpuwm.core.mynnsfc_b66187f):
     # the constant dx2d, absent-optional scratch, pointer tables and the
     # surface driver's own call-local CQS, which mynnsfc_driver overwrites
@@ -3773,6 +3783,8 @@ def _drop_default_off_run_keys(values: dict) -> None:
 
 
 def _drop_inert_nest_archive(values):
+    if not values.get("nest_storm_start", False):
+        values.pop("nest_storm_start", None)
     if not values.get('nested') or not values.get('nest_accumulation_archive', False):
         values.pop('nest_accumulation_archive', None)
 
@@ -5684,6 +5696,7 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
             state.elapsed_seconds, "restart write"),
         "config": config_echo,
         **restart_continuation.header_defaults(cfg, config_echo),
+        **restart_continuation.header_widths(cfg),
         "setup_fingerprint": (_later("setup_fingerprint") if hash_later
                               else setup_fingerprint(view)),
         "physics_setup": physics_setup,
@@ -6664,6 +6677,7 @@ _ALGORITHM_SELECTORS = {
 #: new ground, whatever this build's default is
 #: (:func:`gpuwm.io.restart_continuation.keep_settings`).
 ECHO_ABSENT_RUN_VALUES = {"nest_accumulation_archive": False,
+                          "nest_storm_start": False,
                           "ruc_hail_melt": False,
                           "terrain_clock": "measured",
                           "solar_generation": "wrf_461",
@@ -7292,7 +7306,13 @@ def _validate_member_namespaces(stored, state, driver, path, format_version, *, 
                 f"restart file {path} carries {key} but this state has no PhysicsDriver")
 
 
-def _require_severe_planes(arrays, cfg, enabled, *, error=RestartManifestError):
+def _severe_keys_of(stored):
+    """The planes a checkpoint with the switch on must hold: all, or all but both pressure extremes, which an earlier
+    release did not make."""
+    return _SEVERE_KEYS if _PRESSURE_KEYS & stored.keys() else _SEVERE_KEYS - _PRESSURE_KEYS
+
+
+def _require_severe_planes(arrays, cfg, enabled, *, error=RestartManifestError, keys=_SEVERE_KEYS):
     """Check the complete severe inventory against its own run's switch."""
     if type(enabled) is not bool:
         raise error("restart enable_severe_diagnostics must be a bool")
@@ -7302,7 +7322,7 @@ def _require_severe_planes(arrays, cfg, enabled, *, error=RestartManifestError):
             raise error("restart carries severe diagnostics with the switch off: "
                         f"{sorted(present)}")
         return
-    missing = sorted(_SEVERE_KEYS - present)
+    missing = sorted(keys - present)
     if missing:
         raise error(f"restart with enable_severe_diagnostics=true is missing {missing}")
     shape = (int(cfg.ny), int(cfg.nx))
@@ -7322,8 +7342,13 @@ def _severe_restore(header, stored, live, cfg, path):
     """
     was_on = header["config"].get("enable_severe_diagnostics", False)
     now_on = getattr(cfg, "enable_severe_diagnostics", False)
-    _require_severe_planes(stored, cfg, was_on, error=RestartMismatchError)
+    keys = _severe_keys_of(stored)
+    _require_severe_planes(stored, cfg, was_on, error=RestartMismatchError, keys=keys)
     _require_severe_planes(live, cfg, now_on, error=RestartMismatchError)
+    if was_on and now_on and keys != _SEVERE_KEYS:
+        return (), tuple(sorted(_PRESSURE_KEYS)), (
+            f"note: checkpoint {Path(path).name} was written before MSLP_MIN and MSLP_MAX were made. "
+            "They start at this restart.")
     if was_on == now_on:
         return (), (), None
     if was_on:
@@ -7390,7 +7415,8 @@ def _validate_nssl2_stored_restart_state(
     # Compare the file with the diagnostic switch at write time. The
     # freshly initialized destination may legitimately use the other mode.
     if header["config"].get("enable_severe_diagnostics", False):
-        expected_scratch.update(_SEVERE_KEYS)
+        expected_scratch -= _SEVERE_KEYS
+        expected_scratch |= _severe_keys_of(stored)
     else:
         expected_scratch.difference_update(_SEVERE_KEYS)
     # So is the precipitation archive of a nest that has moved: the state it
@@ -7807,7 +7833,11 @@ def _identity_matches_under_current_rules(header, model) -> bool:
             _drop_plan_steps(out.get("execution_plan"))
         return out
 
-    return normalise(stored) == normalise(live)
+    one, two = normalise(stored), normalise(live)
+    catalogs = one.get("input_catalog"), two.get("input_catalog")
+    if all(isinstance(catalog, dict) for catalog in catalogs) and not _catalog_differences(*catalogs):
+        one.pop("input_catalog"), two.pop("input_catalog")
+    return one == two
 
 
 #: Said when the live run's step is limited over steep ground and the
@@ -7923,6 +7953,15 @@ def _catalog_differences(before, after) -> list[str]:
 
     words = []
     old, new = files(before), files(after)
+    # The same bytes under the same name in another folder are the same input.  THE BREAKAGE THIS PREVENTS: a run with storm
+    # nests writes its grid file into its own output folder, and carried on in another folder it was refused as another run.
+    elsewhere = {}
+    for key in set(new) - set(old):
+        elsewhere.setdefault((key[0], PurePath(key[1]).name, new[key].get("sha256"), new[key].get("size")), []).append(key)
+    for key in sorted(set(old) - set(new)):
+        same = elsewhere.get((key[0], PurePath(key[1]).name, old[key].get("sha256"), old[key].get("size")))
+        if same and old[key].get("sha256"):
+            new.pop(same.pop()), old.pop(key)
     for role, path in sorted(set(old) | set(new)):
         one, two = old.get((role, path)), new.get((role, path))
         if one is None:
@@ -9508,6 +9547,22 @@ def restore_tree_restart(path, model, *,
                 or not 0 <= bits <= 0xFFFFFFFF):
             raise RestartMismatchError(
                 f"tree restart d{gid:02d} has invalid dtbc_fp32_bits")
+        # A saved measurement directly sets the next step. Older checkpoints
+        # have only controller memory. Reject a damaged pair before applying
+        # any domain, even when the bad member is the last child.
+        adaptive = header.get("adaptive_clock")
+        if adaptive is not None:
+            if not isinstance(adaptive, Mapping):
+                raise RestartMismatchError(f"tree restart d{gid:02d} has invalid adaptive_clock")
+            controller = adaptive.get("controller")
+            if controller is not None and not isinstance(controller, Mapping):
+                raise RestartMismatchError(f"tree restart d{gid:02d} has invalid adaptive controller")
+            if controller and "completed_cfl" in controller:
+                pair = controller["completed_cfl"]
+                if (not isinstance(pair, list) or len(pair) not in (2, 3)
+                        or any(type(x) not in (int, float) or not 0 <= x <= float(np.finfo(np.float32).max)
+                               for x in pair)):
+                    raise RestartMismatchError(f"tree restart d{gid:02d} has invalid completed_cfl")
         elapsed_pairs.add((ticks, den))
     if len(elapsed_pairs) != 1:
         raise RestartMismatchError(

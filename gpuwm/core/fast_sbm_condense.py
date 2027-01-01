@@ -6,6 +6,10 @@ from gpuwm.core.device_cache import cuda_cache
 ROUND=("fsbm_nucleate_f32","fsbm_nucleate_left_f32","fsbm_condense_drops_f32","fsbm_condense_ice_f32","fsbm_condense_both_f32",
       "fsbm_condense_unsure_f32")
 ROUNDS=3
+#: From this length on the 32 bit forms sort a list of the first round before they read it.
+SORTED_FROM=1<<15
+#: Those of 64 bit: a set number of warps goes through their lists, each with its arrays in the room.
+SLOW=("fsbm_nucleate_left_f32","fsbm_condense_unsure_f32")
 
 
 def slots(cells):
@@ -27,17 +31,35 @@ def bin_numbers(device):
         return pairs,seeds
 
 
-def grow(unit,args,cells,hold,stage,masses,scratch,room=0):
-    """The three condensation passes of ``cells`` cells. ``args``: the 13 arguments every kernel of the scheme takes; ``room``: the
-    cells its work arrays are asked for."""
+def by_place(tail,lists,counts,cells):
+    """The condensation lists of the first round, nine in ten of all cells, in the order of the cells' places (FsbmGrow::place).
+    In 32 bit the launches wait for the memory, where neighbours lie side by side; the 64 bit work gains nothing from it. The results
+    do not depend on the order."""
     import cupy as cp
-    from gpuwm.core.fast_sbm_cuda import column_launch
+    drops,ice,both=cp.asnumpy(counts[11:14]).tolist()
+    for part in (tail[cells:cells+drops],tail[2*cells-ice:2*cells],lists[2*cells:2*cells+both]):
+        if part.size>=SORTED_FROM: part.sort()
+
+
+def grow(unit,args,cells,hold,stage,masses,scratch,tail,room=0):
+    """The three condensation passes of ``cells`` cells. ``args``: the 13 arguments every kernel of the scheme takes; ``tail``: the
+    columns' work words; ``room``: the cells its work arrays are asked for."""
+    import cupy as cp
+    from gpuwm.core import fast_sbm_room
+    from gpuwm.core.fast_sbm_cuda import column_launch,in_32_bits
+    short=in_32_bits()
     sup,lists,counts=(scratch(shape,name,np.dtype(kind)) for name,(shape,kind) in slots(max(cells,room)).items())
     counts.fill(0)
+    # What a loan has left beside the arrays before, else a slot of its own.
+    rest=getattr(scratch,"rest",None)
+    own_room=rest() if rest is not None else None
+    if own_room is None or not fast_sbm_room.warps(own_room.nbytes,cells+96):
+        own_room=scratch(fast_sbm_room.room_shape(max(cells,room)),"fsbm_room",np.float64)
+    at_once=fast_sbm_room.warps(own_room.nbytes,cells+96)
     own=args+(hold,stage,masses,sup,lists,counts)+bin_numbers(cp.cuda.runtime.getDevice())
     unit.get_function("fsbm_growth_open_f32")(*column_launch(cells),own+(np.int32(0),))
     for turn in range(1,ROUNDS+1):
         for name in ROUND:      # as many threads as there could be cells: the length of a list stays on the card
-            # The 64 bit routine starts each of its three lists in a warp of its own: up to 31 idle threads a list.
-            size=(((cells+96+31)//32,),(32,)) if name==ROUND[-1] else column_launch(cells)
-            unit.get_function(name)(*size,own+(np.int32(turn),))
+            if short and turn==1 and name=="fsbm_condense_drops_f32": by_place(tail.view(np.int32),lists,counts,cells)
+            if name in SLOW: unit.get_function(name)((at_once,),(32,),own+(np.int32(turn),own_room))
+            else: unit.get_function(name)(*column_launch(cells),own+(np.int32(turn),))

@@ -39,6 +39,46 @@ def test_a_fetched_file_takes_its_recorded_digest_and_is_reread_beside_the_work(
     assert snapshot.sha256 == _snapshot_authority(data).sha256  # outside the scope: read on the caller
 
 
+def _moving_source(path):
+    from gpuwm.mapped_direct import _PostedMappedSource
+
+    source = object.__new__(_PostedMappedSource)
+    source.__dict__.update(
+        moving_grid=True, planned=set(), primary=(), companion_roles=(),
+        supplements={"soil": (path,)})
+    return source
+
+
+def test_a_moving_grid_checks_the_shared_soil_once_at_seal(tmp_path, monkeypatch):
+    from gpuwm.io import npfiles
+
+    path, expected = _fetched(tmp_path)
+    source = _moving_source(path)
+    reads = []
+    read = npfiles.sha256_file
+    monkeypatch.setattr(npfiles, "sha256_file", lambda p: reads.append(p) or read(p))
+    with authority_digests.deferred_checks():
+        for lead in range(6):
+            _, files = source._batch_inventory({lead})
+            snapshot = _snapshot_authority(files["soil"][0])
+            assert snapshot.sha256 == expected
+            _require_authority_snapshot(snapshot)
+        authority_digests.join()
+        assert reads == [path.resolve()]
+        assert authority_digests.receipt()["deferred_bytes"] == path.stat().st_size
+
+
+def test_a_shared_donor_rewritten_after_the_last_batch_fails_the_seal(tmp_path):
+    path, _ = _fetched(tmp_path)
+    source = _moving_source(path)
+    with pytest.raises(ValueError, match="changed after validation"):
+        with authority_digests.deferred_checks():
+            source._batch_inventory({0})
+            snapshot = _snapshot_authority(path)
+            _require_authority_snapshot(snapshot)
+            path.write_bytes(b"new soil")
+
+
 def test_bytes_that_differ_from_the_fetch_record_fail_the_preparation(tmp_path):
     data, _ = _fetched(tmp_path)
     manifest = tmp_path / "fetch-manifest.json"

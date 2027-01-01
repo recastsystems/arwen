@@ -8,6 +8,20 @@ from gpuwm.core import fast_sbm_cuda as sbm
 from gpuwm.core.fast_sbm_condense import bin_numbers
 
 NX, NY, NZ = 40, 30, 24
+
+
+@pytest.fixture(autouse=True, scope="module")
+def in_64_bits():
+    """The words are those of the 64-bit form; test_fast_sbm_short.py holds a default run's 32-bit form to it."""
+    from gpuwm import fp32
+    kept = (sbm.module, sbm.fixed_numbers, sbm.short_numbers, bin_numbers)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(fp32.KEEP_ENV, "fast_sbm")
+        for one in kept: one.cache_clear()
+        yield
+    for one in kept: one.cache_clear()
+
+
 DIMS = (1, NX + 1, 1, NY + 1, 1, NZ + 1, 0, NX + 1, 0, NY + 1, 1, NZ + 1, 1, NX, 1, NY, 1, NZ)
 
 

@@ -179,7 +179,8 @@ def auxiliary_inputs(cfg, start_time, elapsed_seconds, shape):
     if interval:
         offset=int(offset//interval)*interval
     valid=start_time+timedelta(seconds=offset)
-    name=cfg.aer_auxinput15.replace('<domain>',f'{int(cfg.grid_id):02d}').replace('<date>',valid.strftime('%Y-%m-%d_%H:%M:%S'))
+    from gpuwm.filesystem_paths import time_in_name
+    name=cfg.aer_auxinput15.replace('<domain>',f'{int(cfg.grid_id):02d}').replace('<date>',time_in_name(valid.strftime('%Y-%m-%d_%H:%M:%S')))
     with open_dataset(name) as dataset:
         missing=[key for key in required if key not in dataset.variables]
         if missing:

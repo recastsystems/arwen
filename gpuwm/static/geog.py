@@ -59,7 +59,7 @@ _TRUE_STRINGS = ("yes", "true", ".true.", "1")
 
 def _raw_index(path) -> dict[str, str]:
     """Read an index file into a {lowercased key: unquoted value} dict."""
-    return _index_keys(Path(path).read_text())
+    return _index_keys(Path(path).read_text(encoding="utf-8"))
 
 
 def _index_keys(text: str) -> dict[str, str]:
@@ -125,7 +125,7 @@ class GeogIndex:
 
 def parse_index(path) -> GeogIndex:
     """Parse a WPS_GEOG index file into a :class:`GeogIndex`."""
-    return parse_index_text(Path(path).read_text())
+    return parse_index_text(Path(path).read_text(encoding="utf-8"))
 
 
 def parse_index_text(text: str) -> GeogIndex:
@@ -670,43 +670,8 @@ def repair_seam_columns(last, first, wet, *, water):
     now)`` per changed pixel (row 0-based, column ``"nx"``, ``"1"`` or
     ``"2"``).
     """
-    last = np.array(last, dtype=np.int64, copy=True)
-    first = np.array(first, dtype=np.int64, copy=True)
-    if (last.ndim != 2 or last.shape[1] != 2
-            or first.shape != (last.shape[0], 3)):
-        raise ValueError("last must be (ny, 2) and first (ny, 3)")
-    wet_classes = np.asarray(sorted({int(v) for v in wet}), dtype=np.int64)
-    wetset = {int(v) for v in wet_classes}
-    clean = np.stack((last[:, 0], first[:, 2]), axis=1)
-    suspects = ((last, 1, 0, "nx"), (first, 0, 2, "1"), (first, 1, 2, "2"))
-    rows = np.nonzero(np.isin(last[:, 1], wet_classes)
-                      | np.isin(first[:, 0], wet_classes)
-                      | np.isin(first[:, 1], wet_classes))[0]
-    changes = []
-    for j in rows:
-        j = int(j)
-        hood = clean[max(0, j - 1):j + 2].ravel()
-        hood = hood[hood >= 0]
-        land = hood[~np.isin(hood, wet_classes)]
-        mostly_land = 2 * land.size > hood.size
-        if mostly_land:
-            values, counts = np.unique(land, return_counts=True)
-            common = int(values[int(np.argmax(counts))])
-        for array, column, inland, name in suspects:
-            was = int(array[j, column])
-            if was < 0 or was not in wetset:
-                continue
-            side = int(array[j, inland])
-            if mostly_land:
-                now = side if side >= 0 and side not in wetset else common
-            elif was != water and side >= 0 and not (hood == was).any():
-                now = side
-            else:
-                continue
-            if now != was:
-                array[j, column] = now
-                changes.append((j, name, was, now))
-    return last, first, changes
+    from gpuwm.ingest import host_arrays
+    return host_arrays.repair_category_seam(last, first, wet, water)
 
 
 def default_geog_cache_root() -> Path:
@@ -850,7 +815,7 @@ def seam_repaired_dataset(path, *, cache_root=None) -> Path:
         return path
     names = sorted(f.name for f in ds.tiles.values())
     stamp = [f"seam-repair v{SEAM_REPAIR_VERSION}", str(path.resolve()),
-             (path / "index").read_text(), *names]
+             (path / "index").read_text(encoding="utf-8"), *names]
     for ys in bands:
         for xs in (last_x, 1):
             st = ds.tiles[(xs, ys)].stat()
@@ -876,6 +841,7 @@ def seam_repaired_dataset(path, *, cache_root=None) -> Path:
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
+    from gpuwm.ingest import host_arrays
     # Scan the two columns west of the line and the three east of it, in
     # every band whose tiles are staged on both sides.
     last = np.full((ny, 2), -1, dtype=np.int64)
@@ -886,8 +852,8 @@ def seam_repaired_dataset(path, *, cache_root=None) -> Path:
         if tl is None or tf is None:
             continue
         n = min(tl.shape[1], tf.shape[1], ny - ys + 1)
-        last[ys - 1:ys - 1 + n] = tl[0, :n, -2:]
-        first[ys - 1:ys - 1 + n] = tf[0, :n, :3]
+        host_arrays.category_strip(tl[0, :n, -2:], last[ys - 1:ys - 1 + n])
+        host_arrays.category_strip(tf[0, :n, :3], first[ys - 1:ys - 1 + n])
         tiles[ys] = (tl, tf, n)
     new_last, new_first, changes = repair_seam_columns(
         last, first, wet, water=idx.iswater)
@@ -920,13 +886,8 @@ def seam_repaired_dataset(path, *, cache_root=None) -> Path:
         for xs, tile, before, after, cols in (
                 (last_x, tl, last[rows], new_last[rows], slice(-2, None)),
                 (1, tf, first[rows], new_first[rows], slice(0, 3))):
-            if np.array_equal(before, after):
-                continue
-            fixed = np.array(tile, copy=True)
-            fixed[0, :n, cols] = after.astype(fixed.dtype)
-            if idx.row_order == "top_bottom":
-                fixed = fixed[:, ::-1, :]
-            rewritten[ds.tiles[(xs, ys)].name] = fixed
+            if not host_arrays.same_bytes(before, after):
+                rewritten[ds.tiles[(xs, ys)].name] = _patched_tile(tile, idx, n, cols, after)
     record["tiles_rewritten"] = sorted(rewritten)
     failures = []
     for root in roots:
@@ -970,6 +931,17 @@ def _whole_seam_copy(target: Path, rewritten) -> bool:
     return all((target / name).is_file() for name in ("index", *rewritten))
 
 
+def _patched_tile(tile, idx, n, cols, after):
+    """Keep the copy in disk order and patch only the edge in geographic order."""
+    from gpuwm.ingest import host_arrays
+
+    flipped = idx.row_order == "top_bottom"
+    fixed = host_arrays.duplicate(tile[:, ::-1, :] if flipped else tile)
+    view = fixed[:, ::-1, :] if flipped else fixed
+    host_arrays.category_strip(view[0, :n, cols], after, write=True)
+    return fixed
+
+
 def _write_seam_copy(path: Path, home: Path, target: Path, names, rewritten,
                      idx) -> None:
     """Write the repaired copy of ``path`` at ``target`` (atomically, by a
@@ -987,8 +959,9 @@ def _write_seam_copy(path: Path, home: Path, target: Path, names, rewritten,
     for name in names:
         source = path / name
         if name in rewritten:
-            np.ascontiguousarray(rewritten[name]).astype(
-                idx.dtype).tofile(partial / name)
+            pieces = npfiles.Pieces()
+            pieces.write(rewritten[name])
+            pieces.save(partial / name)
             continue
         try:
             os.symlink(source.resolve(), partial / name)
@@ -1051,69 +1024,9 @@ def repair_soil_void(west, east, water=SOIL_WATER):
     void's widths (``west``, ``east``), its least water share and the count
     of ``filled`` pixels; ``info`` is None when there is no void.
     """
-    west = np.array(west, dtype=np.int64, copy=True)
-    east = np.array(east, dtype=np.int64, copy=True)
-    ny, width = west.shape
-    reach = width - 1
-    if east.shape != (ny, width) or reach < 1:
-        raise ValueError("west and east must both be (ny, reach + 1)")
+    from gpuwm.ingest import host_arrays
 
-    def void_run(reference, toward_line):
-        rows = (reference >= 0) & (reference != water)
-        if int(rows.sum()) < SOIL_VOID_MIN_ROWS:
-            return 0, 0.0
-        run, least = 0, 1.0
-        for column in toward_line:
-            share = float((column[rows] == water).sum()) / float(rows.sum())
-            if share < SOIL_VOID_SHARE:
-                break
-            run += 1
-            least = min(least, share)
-        return run, least
-
-    nw, w_share = void_run(west[:, 0], [west[:, reach - k] for k in range(reach)])
-    ne, e_share = void_run(east[:, reach], [east[:, k] for k in range(reach)])
-    if nw == 0 and ne == 0:
-        return west, east, None
-    # Per row: the nearest non-water class outside the void and how many
-    # columns beyond the void's edge it lies.
-    w_val = np.full(ny, -1, dtype=np.int64)
-    w_far = np.zeros(ny, dtype=np.int64)
-    e_val = np.full(ny, -1, dtype=np.int64)
-    e_far = np.zeros(ny, dtype=np.int64)
-    for j in range(ny):
-        for extra in range(reach - nw + 1):
-            v = west[j, reach - nw - extra]
-            if v >= 0 and v != water:
-                w_val[j], w_far[j] = v, extra
-                break
-        for extra in range(reach - ne + 1):
-            v = east[j, ne + extra]
-            if v >= 0 and v != water:
-                e_val[j], e_far[j] = v, extra
-                break
-    filled = 0
-    # Void pixels: west offset d (0 on the line) -> column reach - d of west;
-    # east offset d -> column d of east.
-    for side, run in (("west", nw), ("east", ne)):
-        for d in range(run):
-            if side == "west":
-                to_west, to_east = nw - d, d + 1 + ne
-                column = west[:, reach - d]
-            else:
-                to_west, to_east = d + 1 + nw, ne - d
-                column = east[:, d]
-            take_west = (w_val >= 0) & ((e_val < 0)
-                                        | (to_west + w_far <= to_east + e_far))
-            take_east = (e_val >= 0) & ~take_west
-            value = np.where(take_west, w_val, np.where(take_east, e_val, -1))
-            hit = (column == water) & (value >= 0) & (value != water)
-            column[hit] = value[hit]
-            filled += int(hit.sum())
-    share = (e_share if nw == 0 else w_share if ne == 0
-             else min(w_share, e_share))
-    return west, east, {"west": nw, "east": ne, "share": share,
-                        "filled": filled}
+    return host_arrays.repair_soil_void(west, east, water, SOIL_VOID_MIN_ROWS, SOIL_VOID_SHARE)
 
 
 def soil_void_repaired_dataset(path, *, cache_root=None) -> Path:
@@ -1162,7 +1075,7 @@ def soil_void_repaired_dataset(path, *, cache_root=None) -> Path:
         return path
     names = sorted(f.name for f in ds.tiles.values())
     stamp = [f"soil-void v{SOIL_VOID_VERSION}", str(path.resolve()),
-             (path / "index").read_text(), *names]
+             (path / "index").read_text(encoding="utf-8"), *names]
     for ys in bands:
         for xs in (last_x, 1):
             st = ds.tiles[(xs, ys)].stat()
@@ -1195,6 +1108,7 @@ def soil_void_repaired_dataset(path, *, cache_root=None) -> Path:
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
+    from gpuwm.ingest import host_arrays
     west = np.full((ny, reach + 1), -1, dtype=np.int64)
     east = np.full((ny, reach + 1), -1, dtype=np.int64)
     tiles = {}
@@ -1203,8 +1117,8 @@ def soil_void_repaired_dataset(path, *, cache_root=None) -> Path:
         if tl is None or tf is None:
             continue
         n = min(tl.shape[1], tf.shape[1], ny - ys + 1)
-        west[ys - 1:ys - 1 + n] = tl[0, :n, -(reach + 1):]
-        east[ys - 1:ys - 1 + n] = tf[0, :n, :reach + 1]
+        host_arrays.category_strip(tl[0, :n, -(reach + 1):], west[ys - 1:ys - 1 + n])
+        host_arrays.category_strip(tf[0, :n, :reach + 1], east[ys - 1:ys - 1 + n])
         tiles[ys] = (tl, tf, n)
     new_west, new_east, info = repair_soil_void(west, east, water)
     if info is None or not info["filled"]:
@@ -1217,13 +1131,8 @@ def soil_void_repaired_dataset(path, *, cache_root=None) -> Path:
                 (last_x, tl, west[rows], new_west[rows],
                  slice(-(reach + 1), None)),
                 (1, tf, east[rows], new_east[rows], slice(0, reach + 1))):
-            if np.array_equal(before, after):
-                continue
-            fixed = np.array(tile, copy=True)
-            fixed[0, :n, cols] = after.astype(fixed.dtype)
-            if idx.row_order == "top_bottom":
-                fixed = fixed[:, ::-1, :]
-            rewritten[ds.tiles[(xs, ys)].name] = fixed
+            if not host_arrays.same_bytes(before, after):
+                rewritten[ds.tiles[(xs, ys)].name] = _patched_tile(tile, idx, n, cols, after)
     record = {
         "schema": "gpuwm-geog-soil-void-repair.v1",
         "rule_version": SOIL_VOID_VERSION,

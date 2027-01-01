@@ -132,7 +132,7 @@ def _initializer(parent_plane, *, on_call=None):
 
 
 def _relocate(child, parent_plane, *, staging, di=1, on_call=None,
-              on_before_release=None):
+              on_before_release=None, **more):
     return relocate_child(
         child,
         i_parent_start=int(child.cfg.i_parent_start) + di,
@@ -140,7 +140,7 @@ def _relocate(child, parent_plane, *, staging, di=1, on_call=None,
         initializer=_initializer(parent_plane, on_call=on_call),
         static_provenance="footprint-parametric synthetic statics (test)",
         state_digest=lambda _s: "digest",
-        staging=staging, on_before_release=on_before_release)
+        staging=staging, on_before_release=on_before_release, **more)
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +299,32 @@ def test_device_staging_keeps_the_outgoing_child_alive_at_the_rebuild():
     _relocate(child, parent_plane, staging="device", di=1,
               on_call=rebuild_probe)
     assert alive_at_rebuild == [True]
+
+
+@pytest.mark.parametrize("release", (True, False))
+def test_a_move_on_the_card_can_let_the_outgoing_child_go(release):
+    """A driver and its state hold each other: without the release only the collector gives the old nest's memory back."""
+    from types import SimpleNamespace
+    parent_plane, _parent, child = _cpu_tree()
+    old = child.state
+    old.physics = SimpleNamespace(state=old, cumulus_callable=None)
+    refs = [weakref.ref(getattr(old, name)) for name in _FIELDS]
+    del old
+    gc.collect()
+    gc.disable()
+    try:
+        receipt = _relocate(child, parent_plane, staging="device", di=1, release_outgoing=release)
+        assert [ref() is None for ref in refs] == [release] * len(refs)
+    finally:
+        gc.enable()
+    assert ("released_after_move" in receipt["staging"]) is release
+
+
+def test_the_executor_lets_the_outgoing_child_go():
+    import inspect
+    from gpuwm.core import relocation_runner
+    text = inspect.getsource(relocation_runner)
+    assert text.count("staging=self.staging, release_outgoing=True") == text.count("receipt = relocate_child(") == 3
 
 
 def test_on_before_release_never_fires_on_the_device_path():

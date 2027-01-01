@@ -17,7 +17,7 @@ TABLE = Path(__file__).with_name('storm_detect_rows.json')
 
 
 def load_rows(path=TABLE):
-    table=json.loads(Path(path).read_text())
+    table=json.loads(Path(path).read_text(encoding="utf-8"))
     if table.get('schema')!='gpuwm.storm-detect-rows.v1':raise ValueError('invalid storm detection table schema')
     ids=[r['id'] for r in table['basins']]
     if not ids or len(ids)!=len(set(ids)):raise ValueError('basin ids must be nonempty and unique')
@@ -49,7 +49,7 @@ def eligible(track,row):
 def verify_reference(tracks,path,licence,max_distance_km=150):
     """Match one whole reference trajectory, never switch identities per time."""
     if not licence:raise ValueError('--reference requires --reference-license naming the source licence')
-    ref=json.loads(Path(path).read_text())
+    ref=json.loads(Path(path).read_text(encoding="utf-8"))
     if not ref.get('source_url') or ref.get('license')!=licence:raise ValueError('reference needs source_url and matching license metadata')
     from gpuwm.tc_tracks import distance
     if not math.isfinite(max_distance_km) or max_distance_km<=0:raise ValueError('reference distance gate must be positive')
@@ -80,7 +80,7 @@ def execute(args):
     begin=time.monotonic();out=Path(args.out).resolve();out.mkdir(parents=True,exist_ok=True)
     table=load_rows(args.rows);row=next((r for r in table['basins'] if r['id']==args.basin),None)
     if row is None:raise ValueError('unknown basin; available: '+', '.join(r['id'] for r in table['basins']))
-    manifest=normalize_manifest(json.loads(Path(args.manifest).read_text()),Path(args.manifest).resolve().parent)
+    manifest=normalize_manifest(json.loads(Path(args.manifest).read_text(encoding="utf-8")),Path(args.manifest).resolve().parent)
     if args.workers<1:raise ValueError('--workers must be positive')
     receipt=dict(schema='gpuwm.storm-detect-receipt.v1',command=[sys.executable,'-m','gpuwm',*sys.argv[1:]],basin=row,table_sha256=sha(args.rows),stages=[],peak_vram_mib=0)
     work=Path(tempfile.mkdtemp(prefix='.storm-work-',dir=out));deleted=[];stop=threading.Event();peak=[0]
@@ -107,7 +107,7 @@ def execute(args):
             members.append((member,frames))
         start=time.monotonic();slots=min(args.workers,len(requests));threads=min(24,max(1,(os.cpu_count() or 1)//slots))
         def extract(req):
-            with req.with_suffix('.log').open('w') as log:run([binary('rw_tc_fields'),'extract',req],env=dict(os.environ,RAYON_NUM_THREADS=str(threads)),stdout=log,stderr=subprocess.STDOUT)
+            with req.with_suffix('.log').open('w', encoding="utf-8") as log:run([binary('rw_tc_fields'),'extract',req],env=dict(os.environ,RAYON_NUM_THREADS=str(threads)),stdout=log,stderr=subprocess.STDOUT)
         with ThreadPoolExecutor(max_workers=slots) as pool:list(pool.map(extract,requests))
         receipt['stages'].append(dict(stage='native_extract',seconds=time.monotonic()-start,parallelism=f'{slots} Rust processes x {threads} Rayon threads'))
         from gpuwm.storm_detect_gpu import Detector,associate
@@ -116,7 +116,7 @@ def execute(args):
         for member,frames in members:
             local=[];grid=None;detector=None
             for frame in frames:
-                start=time.monotonic();current=json.loads((Path(frame['directory'])/'grid.json').read_text())
+                start=time.monotonic();current=json.loads((Path(frame['directory'])/'grid.json').read_text(encoding="utf-8"))
                 if grid!=current:grid=current;detector=Detector(grid,row)
                 data=detector.read(frame['directory']);indices=detector.candidates(data)
                 positions=[dict(lat=grid['lat'][y],lon=(grid['lon'][x]+180)%360-180) for y,x in indices]
@@ -161,7 +161,7 @@ def execute(args):
         return 0
     except Exception as error:
         receipt.update(error=str(error),total_seconds=time.monotonic()-begin)
-        receipt['native_error_logs']={str(p):p.read_text()[-6000:] for p in work.glob('*.log') if p.stat().st_size}
+        receipt['native_error_logs']={str(p):p.read_text(encoding="utf-8")[-6000:] for p in work.glob('*.log') if p.stat().st_size}
         raise
     finally:
         stop.set();watcher.join(timeout=5)

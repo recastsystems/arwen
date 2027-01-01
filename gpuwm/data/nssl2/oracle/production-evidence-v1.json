@@ -27,9 +27,9 @@
     }
   },
   "implementation": {
-    "gpuwm/core/nssl2_nucond.py": "eb9d29243d18183fd034dcc74d5b5925d6390fadc1de6637adaa22268bce28af",
+    "gpuwm/core/nssl2_nucond.py": "b65b8effd97449ffd42a6dbbf7766c0e85a9ce4966d01dca3db1898e0ef871e6",
     "gpuwm/core/kernels/nssl2_nucond.cu": "10856006ed3932b7fe67ac0732db72231bf98991cc973917d63f152fd737214d",
-    "gpuwm/core/nssl2_diagnostics.py": "d95e758fd129f0ea3a2ce548d43a4a0ee30fb57dff68788ea38314a5570cf07d",
+    "gpuwm/core/nssl2_diagnostics.py": "b2f5dab70d2e25caec6bcdc6a850f225f5ea0f9a8f66627ecac863a5a5d1a84a",
     "gpuwm/core/kernels/nssl2_diagnostics.cu": "09abd081fd0a4820cdbe1dec76a73e46b3bc205f1b01adb9c6b6e566c15018f2",
     "gpuwm/core/nssl2_radiation.py": "1a640c5ada9c0b40b27407294dd3f5a4019ab72244703eebfba123a4ff84de70",
     "tests/test_nssl2_nucond_diagnostics.py": "2e542477014baccd4fbcc031386d2b2629db99f7cc47c6f160529f614b7ea123"
@@ -73,8 +73,8 @@
     "strict": "incoming WRF math and frozen-water arguments",
     "default": "base cd336e62d6 CUDA source and original call arity",
     "physics_tests_passed": 13,
-    "source_revision": "bf8a6678a921b4d6cc194dd4dd316941b71cd289",
-    "junit_sha256": "04888e5d8125b77d20b83f38a0789f3fa415d94e7c914323abff6441b6140bb4",
+    "source_revision": "565f76824cf8124c7ae264a820f1ea0bb37de862",
+    "junit_sha256": "3e03e69d1ec3b11ad4a59dd0225f2d531229972420f12a5fba0524849d4e9817",
     "refresh_owner": "tools/nssl2_wrf461_production_oracle/refresh_implementation_evidence.py",
     "historical_validation": "Earlier validation and default-on notes above describe their recorded source revisions.",
     "cccn_current_libm": {

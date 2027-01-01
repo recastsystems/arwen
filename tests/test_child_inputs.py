@@ -99,3 +99,52 @@ def test_landcover_both_pins_and_corruption(tmp_path, monkeypatch, settled):
         assert hf._md5_file(path) == hashlib.md5(body, usedforsecurity=False).hexdigest()
     path.write_bytes(b"y" * len(body))
     assert hf._read_sidecar(path) is None
+
+
+def test_parent_reads_use_independent_native_checks_and_survive_a_miss(tmp_path, settled, monkeypatch):
+    from gpuwm.io import file_digest
+    from gpuwm.offline_child_resume import _sha256
+    from gpuwm.offline_child_run import _file_receipt
+
+    path = tmp_path / "frame"
+    body = bytes(range(256)) * 9001
+    path.write_bytes(body)
+    expected = hashlib.sha256(body).hexdigest()
+    starts = []
+    native = file_digest.start
+
+    def begin(stream):
+        starts.append(stream.name)
+        return native(stream)
+
+    monkeypatch.setattr(file_digest, "start", begin)
+    with lookahead.input_reads():
+        for final in (False, True):
+            lookahead.start_digest(path, final=final)
+            assert lookahead.take_digest(path, final=final) == expected
+        assert len(starts) == 2
+        monkeypatch.setattr(file_digest, "start", lambda stream: None)
+        lookahead.start_digest(path)
+        assert _file_receipt(path, initial=True)["sha256"] == expected
+        assert _sha256(path) == expected
+
+
+def test_parent_cancel_closes_native_reader_without_publishing_a_digest(tmp_path, settled, monkeypatch):
+    from gpuwm.io import file_digest
+
+    closed = []
+
+    class Job:
+        def result(self, stop):
+            raise InterruptedError
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(file_digest, "start", lambda stream: Job())
+    path = tmp_path / "parent"
+    path.write_bytes(b"sample")
+    with lookahead.input_reads():
+        lookahead.start_digest(path)
+        assert lookahead.take_digest(path) is None
+    assert closed == [True]

@@ -34,8 +34,8 @@ def test_last_three_live_checkpoint_and_prepared_root_survive(tmp_path):
         retention.reference(p / "hydro-door.toml", owner=owner, root=root)
     for name in ("tile-cache", "forcing-day-cache"):
         (root / name).mkdir()
-    expected = sum(p.stat().st_blocks * 512 for p in starts[0].iterdir()
-                   if p.name != "fabric") + sum(p.stat().st_blocks * 512 for p in starts[4].iterdir())
+    held = lambda folder: sum(retention._allocated_bytes(p, p.stat()) for p in folder.iterdir() if p.name != "fabric")
+    expected = held(starts[0]) + held(starts[4])
     report = retention.reclaim(root)
     assert set(report["removed"]) == {str(starts[0]), str(starts[4])}
     assert report["reclaimed_bytes"] == expected

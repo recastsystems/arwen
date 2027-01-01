@@ -348,7 +348,7 @@ def test_refl_stash_has_no_trajectory_or_restart_reader():
         # Ensemble output consumes the same handoff, once per due frame.
         "gpuwm/ensemble/native_forecast.py",
         "gpuwm/ensemble/batch_forecast.py",
-        "gpuwm/verify/cases/nest_ideal_common.py",
+        "gpuwm/live/_tree.py",
         # The STREAMED path, and it consumes for a different reason from
         # every other entry here: it is not publishing a frame, it is
         # CLEARING a per-tile handoff.  ``stash_refl_10cm`` refuses to

@@ -148,7 +148,7 @@ def fetch_hour(row, hour, cache):
     path = Path(cache) / name
     receipt_path = path.with_suffix(path.suffix + ".receipt.json")
     if path.is_file() and receipt_path.is_file():
-        receipt = json.loads(receipt_path.read_text())
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         if receipt["sha256"] != file_sha256(path):
             raise EmissionSourceError(f"{name}: cached bytes differ from the first-fetch sha256; changed emissions cannot reuse this frame identity")
         return path, receipt
@@ -161,7 +161,7 @@ def fetch_hour(row, hour, cache):
         with netcdf_bridge.open_dataset(staged) as dataset:
             _check_hour(dataset, row, hour)
         staged.replace(path)
-    receipt_path.write_text(json.dumps(receipt, sort_keys=True) + "\n")
+    receipt_path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
     return path, receipt
 
 

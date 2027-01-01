@@ -45,6 +45,7 @@ from gpuwm.core.health import (
     gpu_integer_policy,
     validate_fields_cpu,
 )
+from conftest import requires_cupy
 
 #: The message ``_refresh`` has always raised.  Pinned as a literal because it
 #: is what a user reads when a scheme is admitted without a policy, and
@@ -449,6 +450,7 @@ def test_binding_host_arrays_loads_no_lazily_imported_module(
     assert type(module) is lazy, "the binding loaded a lazy module"
 
 
+@requires_cupy
 def test_removing_the_plume_top_policy_restores_the_launch_failure(
         monkeypatch):
     """The falsification: this is the failure the MYNN runs actually hit.
@@ -475,6 +477,7 @@ def test_removing_the_plume_top_policy_restores_the_launch_failure(
 # The inventory, for every scheme a user can route.
 # ---------------------------------------------------------------------------
 
+@requires_cupy
 def test_the_mynn_inventory_really_does_publish_an_int32_plume_top(
         monkeypatch):
     """Pin the fact the policy exists for; do not infer it from the policy."""
@@ -512,6 +515,7 @@ def _sweep_routed_inventories(monkeypatch):
     return combinations, seen_int32, refused
 
 
+@requires_cupy
 def test_the_routed_cross_product_is_the_size_it_was_measured_at(monkeypatch):
     """Guard the sweep itself: a shrunken matrix proves less than it looks."""
     combinations, seen_int32, _ = _sweep_routed_inventories(monkeypatch)
@@ -519,6 +523,7 @@ def test_the_routed_cross_product_is_the_size_it_was_measured_at(monkeypatch):
     assert seen_int32 == _INT32_DESCRIPTORS
 
 
+@requires_cupy
 def test_every_routed_combination_classifies_or_is_a_recorded_blocker(
         monkeypatch):
     """The forward-looking gate: a NEW int32 field with no policy fails here.
@@ -534,6 +539,7 @@ def test_every_routed_combination_classifies_or_is_a_recorded_blocker(
         assert {lsm for _, lsm, _ in selectors} == {4}, (name, selectors)
 
 
+@requires_cupy
 def test_the_mynn_five_five_suite_is_no_longer_a_blocker(monkeypatch):
     """The specific claim this change makes, stated on its own."""
     _, _, refused = _sweep_routed_inventories(monkeypatch)
@@ -551,6 +557,7 @@ def test_the_mynn_five_five_suite_is_no_longer_a_blocker(monkeypatch):
 # The bound, against WRF.
 # ---------------------------------------------------------------------------
 
+@requires_cupy
 def test_the_plume_top_cap_is_the_wrf_clamp_not_the_kpbl_cap(monkeypatch):
     """``module_bl_mynn.F:6392`` is ``MIN(ktop,KTE-1)``, one below kpbl."""
     fields = _host_inventory(monkeypatch, _mynn_config())
@@ -561,6 +568,7 @@ def test_the_plume_top_cap_is_the_wrf_clamp_not_the_kpbl_cap(monkeypatch):
     assert rules["surface.kpbl"] == FieldRule("surface", 0.0, float(_NZ))
 
 
+@requires_cupy
 def test_the_cap_admits_the_top_level_the_port_can_write(monkeypatch):
     """nz-1 must pass and nz must fail, on the real descriptor.
 
@@ -709,6 +717,7 @@ def test_the_device_gate_reads_int32_storage_at_the_clamp(plume_top,
 # Noah-MP: the other two blockers this sweep found, and their bounds.
 # ---------------------------------------------------------------------------
 
+@requires_cupy
 def test_the_noahmp_suite_is_no_longer_a_blocker(monkeypatch):
     """The specific claim the Noah-MP half of this change makes.
 
@@ -729,6 +738,7 @@ def test_the_noahmp_suite_is_no_longer_a_blocker(monkeypatch):
             gpu_integer_policy(field.name, field.values.dtype)
 
 
+@requires_cupy
 @pytest.mark.parametrize("name", ["surface.isnowxy", "surface.pgsxy"])
 def test_removing_a_noahmp_policy_restores_the_launch_failure(name,
                                                               monkeypatch):
@@ -751,6 +761,7 @@ def test_removing_a_noahmp_policy_restores_the_launch_failure(name,
     assert _REFUSAL in str(excinfo.value)
 
 
+@requires_cupy
 def test_the_noahmp_inventory_really_does_publish_both_int32_fields(
         monkeypatch):
     """Pin the facts the policies exist for; do not infer them from them."""
@@ -762,6 +773,7 @@ def test_the_noahmp_inventory_really_does_publish_both_int32_fields(
         assert by_name[name].values.shape == (_NY, _NX)
 
 
+@requires_cupy
 def test_the_snow_index_bound_is_negative_and_matches_the_port(monkeypatch):
     """``ISNOWXY`` counts ACTIVE snow layers downward, so it is <= 0.
 
@@ -782,6 +794,7 @@ def test_the_snow_index_bound_is_negative_and_matches_the_port(monkeypatch):
     assert rules["surface.pgsxy"] == FieldRule("surface", 0.0, 8.0)
 
 
+@requires_cupy
 def test_the_snow_index_bound_admits_every_value_a_writer_can_produce(
         monkeypatch):
     """0, -1, -2 and -3 must pass; -4 and +1 must fail.
@@ -813,6 +826,7 @@ def test_the_snow_index_bound_admits_every_value_a_writer_can_produce(
     assert report.first_bad_flat_index == 0
 
 
+@requires_cupy
 def test_the_growth_stage_bound_admits_every_stage_growing_gdd_assigns(
         monkeypatch):
     """0 (the cold value, and the only one under opt_crop=0) through 8."""

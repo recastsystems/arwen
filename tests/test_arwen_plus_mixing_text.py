@@ -6,14 +6,15 @@ import pytest
 
 from gpuwm import fp32
 from gpuwm.core import arwen_plus_mixing as mixing, kernels
+from gpuwm.core.fast_sbm_transport import group_mixing_source
 
 HEAD = re.compile(r'(?m)^extern "C" __global__\s*(?:__launch_bounds__\([^)]*\)\s*)?void\s+(\w+)')
 
 
-def _whole(index32):
+def _whole(index32, section=str):
     defines = (("GPUWM_SMAG_INDEX32", 1),) if index32 else ()
     base = kernels.module_source_int_defines("smag2d", defines) if defines else kernels.module_source("smag2d")
-    return base + "\n#define ARWEN_PLUS_SMAG_SECTION 1\n" + mixing._CUDA
+    return base + "\n#define ARWEN_PLUS_SMAG_SECTION 1\n" + section(mixing._CUDA)
 
 
 @pytest.mark.parametrize("index32", (False, True))
@@ -32,7 +33,10 @@ def test_only_the_fused_kernels_stay_and_every_line_left_is_a_line_of_the_whole(
 def test_every_kernel_the_module_hands_out_is_in_the_text():
     asked = set(re.findall(r'get_function\("(\w+)"\)', inspect.getsource(mixing)))
     left = set(HEAD.findall(mixing.fused_only(_whole(True), kernels.module_options("smag2d"))))
-    assert len(asked) > 10 and asked <= left
+    grouped = "arwen_plus_smag_s_group_v4"      # only in the unit whose scalar launch writes into a group of spectral bins
+    assert len(asked) > 10 and asked - {grouped} <= left and grouped not in left
+    of_groups = set(HEAD.findall(mixing.fused_only(_whole(True, group_mixing_source), kernels.module_options("smag2d"))))
+    assert grouped in of_groups and grouped in asked
 
 
 def test_the_module_is_built_from_the_short_text(monkeypatch):

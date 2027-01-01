@@ -10,6 +10,7 @@ import pytest
 
 from gpuwm.ensemble import restart_roster, roster_door
 from gpuwm.ensemble.request import EnsembleRequest
+from conftest import requires_cupy
 
 
 def _run(root, statuses, *, config, prepared=True, when=1000):
@@ -47,6 +48,7 @@ def _resume(monkeypatch, *argv):
     return seen
 
 
+@requires_cupy
 @pytest.mark.parametrize("named", ["the run folder", "the case folder", "nothing"])
 def test_resume_continues_every_member_of_the_ensemble(tmp_path, config, monkeypatch, capsys, named):
     monkeypatch.chdir(tmp_path)
@@ -60,6 +62,7 @@ def test_resume_continues_every_member_of_the_ensemble(tmp_path, config, monkeyp
     assert "continuing 2 of 3 members" in capsys.readouterr().out
 
 
+@requires_cupy
 def test_a_finished_ensemble_is_left_alone_and_the_newest_unfinished_one_continues(tmp_path, config, monkeypatch, capsys):
     done = _run(tmp_path / "case-go" / "run-3" / "run", ["completed"] * 2, config=config, when=3000)
     newer = _run(tmp_path / "case-go" / "run-2" / "run", ["checkpoint"] * 2, config=config, when=2000)
@@ -85,6 +88,7 @@ def test_the_supervised_worker_is_given_the_restart_roster(tmp_path):
     assert args.restart_roster == tmp_path / "ensemble-restart.json"
 
 
+@requires_cupy
 def test_a_recipe_run_without_a_seal_says_what_resume_looks_for(tmp_path, config, monkeypatch, capsys):
     from gpuwm import cli
     monkeypatch.chdir(tmp_path)

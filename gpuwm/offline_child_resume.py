@@ -41,7 +41,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from fractions import Fraction
-import hashlib
 import math
 from pathlib import Path
 
@@ -83,11 +82,8 @@ def _sha256(path: Path) -> str:
     ready = take_digest(path)
     if ready is not None:
         return ready
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+    return npfiles.sha256_file(path)
 
 
 def stopped_child_at(outdir, *, flag: str = "--out"):

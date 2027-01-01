@@ -74,7 +74,7 @@ def sha(p: Path) -> str:
 
 
 def split_forward(path: Path):
-    src = path.read_text()
+    src = path.read_text(encoding="utf-8")
     a = src.index("#ifndef SAMF_PRELUDE")
     b = src.index("#endif", a) + len("#endif")
     k = src.index('extern "C" __global__')
@@ -372,7 +372,7 @@ SAMF_TWIN_NAMES
 
 def extract_cnvc90_body(post_path: Path) -> str:
     """Extract samf_cnvc90's exact body from gpuwm/core/kernels/samf_post.cu and adapt it mechanically to R."""
-    src = post_path.read_text()
+    src = post_path.read_text(encoding="utf-8")
     m = re.search(r'extern "C" __global__ void samf_cnvc90\([^)]*\)\s*\{', src)
     if not m:
         raise SystemExit("samf_cnvc90 not found in samf_post.cu")
@@ -500,8 +500,8 @@ def generate():
         raise SystemExit("the deep and shallow preludes differ: the twin shares one")
     body_d = inject_held_mf(body_d, "deep")
     body_s = inject_held_mf(body_s, "shal")
-    sd = json.loads(FWD["deep_json"].read_text())
-    ss = json.loads(FWD["shal_json"].read_text())
+    sd = json.loads(FWD["deep_json"].read_text(encoding="utf-8"))
+    ss = json.loads(FWD["shal_json"].read_text(encoding="utf-8"))
     dcall, dd, di = call(sd, "samf_deep_twin", "dsd", "dsi", "ws")
     scall, sd_, si_ = call(ss, "samf_shal_twin", "ssd", "ssi", "ws + ws_shal_off")
     names = []
@@ -546,15 +546,15 @@ def generate():
     _rc_spec.loader.exec_module(_rc)
     _pin_lines = [f"// forward pin {k}: {FWD[k].relative_to(ROOT).as_posix()} sha256 {v}" for k, v in pins.items()]
     f32_chain_src = _rc.generate_chain_f32_rev(
-        FWD["deep"].read_text(),
-        FWD["shal"].read_text(),
+        FWD["deep"].read_text(encoding="utf-8"),
+        FWD["shal"].read_text(encoding="utf-8"),
         {"double_scalars": dd, "int_scalars": di},
         {"double_scalars": sd_, "int_scalars": si_},
         ACTIVE,
         INTS,
         _pin_lines,
     )
-    f32_cnvc_src = _rc.generate_cnvc90_f32_rev(FWD["post"].read_text(), _pin_lines)
+    f32_cnvc_src = _rc.generate_cnvc90_f32_rev(FWD["post"].read_text(encoding="utf-8"), _pin_lines)
     meta = {
         "what": "TL/AD twin of gpuwm.core.samf_ccpp.SamfGfsV17.chain and .cnvc90 (GFS v17 convection)",
         "generator": "tools/ad/samf_twin_gen.py",
@@ -584,18 +584,18 @@ def main(argv):
     man = OUT / "MANIFEST.json"
     if "--check" in argv:
         ok = (cuh.exists() and cnvc.exists() and f32_cuh.exists() and f32_cnvc.exists() and man.exists()
-              and cuh.read_text() == src and cnvc.read_text() == cnvc_src
-              and f32_cuh.read_text() == f32_chain_src and f32_cnvc.read_text() == f32_cnvc_src
-              and man.read_text() == meta)
+              and cuh.read_text(encoding="utf-8") == src and cnvc.read_text(encoding="utf-8") == cnvc_src
+              and f32_cuh.read_text(encoding="utf-8") == f32_chain_src and f32_cnvc.read_text(encoding="utf-8") == f32_cnvc_src
+              and man.read_text(encoding="utf-8") == meta)
         print("samf twin: in step with the forward" if ok else
               "samf twin: OUT OF STEP with the forward kernels (rerun tools/ad/samf_twin_gen.py and re-prove)")
         return 0 if ok else 1
     OUT.mkdir(parents=True, exist_ok=True)
-    cuh.write_text(src)
-    cnvc.write_text(cnvc_src)
-    f32_cuh.write_text(f32_chain_src)
-    f32_cnvc.write_text(f32_cnvc_src)
-    man.write_text(meta)
+    cuh.write_text(src, encoding="utf-8", newline="\n")
+    cnvc.write_text(cnvc_src, encoding="utf-8", newline="\n")
+    f32_cuh.write_text(f32_chain_src, encoding="utf-8", newline="\n")
+    f32_cnvc.write_text(f32_cnvc_src, encoding="utf-8", newline="\n")
+    man.write_text(meta, encoding="utf-8", newline="\n")
     print(f"wrote {cuh.relative_to(ROOT)} ({len(src.splitlines())} lines), "
           f"{cnvc.relative_to(ROOT)} ({len(cnvc_src.splitlines())} lines), "
           f"{f32_cuh.relative_to(ROOT)} ({len(f32_chain_src.splitlines())} lines), "

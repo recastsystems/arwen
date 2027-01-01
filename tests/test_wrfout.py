@@ -147,6 +147,23 @@ def test_wrfout_roundtrip(tmp_path):
     ds.close()
 
 
+@pytest.mark.parametrize("attrs, grid_id", [({}, 2), ({"GRID_ID": 3, "DT": 30}, 3)])
+def test_idealized_history_has_an_origin_for_render(tmp_path, attrs, grid_id):
+    from gpuwm.render import _history_series_record
+
+    path = tmp_path / "wrfout_d02_2026-05-21_00_00_00"
+    fields = {"T2": np.full((160, 200), 285.0, np.float32)}
+    with WrfoutWriter(path, nx=200, ny=160, nz=40, dx=3000, dy=3000,
+                      field_schema=fields, global_attrs=attrs) as writer:
+        writer.write_frame("2026-05-21_00:00:00", fields)
+        writer.write_frame("2026-05-21_01:00:00", fields)
+    with netCDF4.Dataset(path) as ds:
+        assert ds.START_DATE == "2026-05-21_00:00:00"
+        assert ds.GRID_ID == grid_id
+    _, stamps = _history_series_record(path)
+    assert stamps == (datetime(2026, 5, 21), datetime(2026, 5, 21, 1))
+
+
 def test_wrfout_publication_fsyncs_the_directory_that_names_the_frame(
         monkeypatch, tmp_path):
     """The frame's DATA was durable; its NAME was not.

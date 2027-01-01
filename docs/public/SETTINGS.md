@@ -616,6 +616,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `diag_int` | 15 | HRRR climate statistics: minutes per window of temperature, moisture and radiation. |
 | `wind_int` | 5 | HRRR climate statistics: minutes per window of wind. |
 | `nest_accumulation_archive` | false | [CONFIGURATION.md](CONFIGURATION.md) |
+| `nest_storm_start` | false | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ghg_input` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `cldovrlp` | 2 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `idcor` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
@@ -838,7 +839,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `madwrf_dt_nudge` | 60 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `uh_layers` | 0 | [RELEASE-3.1.4.md](RELEASE-3.1.4.md) |
 | `sbm_diagnostics` | 0 | Fast spectral bin microphysics (`mp_physics = 30`): 1 writes WRF's 54 polarimetric radar fields, among them `Total_zh`, `Total_zdr`, `Total_kdp` and `Total_crs` ([radar fields of Fast SBM](FAST-SBM-RADAR.md)). |
-| `enable_severe_diagnostics` | false | `true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, with their maxima since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)). |
+| `enable_severe_diagnostics` | false | `true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, their maxima and the lowest and highest sea-level pressure since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)). |
 | `severe_diagnostics_start_minutes` | 15 | Minutes after a cold start before the maxima of `enable_severe_diagnostics` begin to count, so that the start-up shock is not in them. |
 | `sf_mynn_sfcflux_land` | 0 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |
 | `sf_mynn_sfcflux_water` | 1 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |

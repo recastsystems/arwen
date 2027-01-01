@@ -29,10 +29,14 @@ def diagnostic_ccn_enabled():
 def fall_height(nz):
     """Keep prebuilt heights, then round to the eight-column warp boundary.
 
-    A four-column launch rounds this up to eight levels per warp.
+    Blocks of four or two columns use eight or sixteen levels per warp.
     """
     if nz > 128:
-        return None
+        import os
+        if nz > 320 or os.environ.get("GPUWM_NSSL2_DEEP_FALLOUT") != "1":
+            return None
+        # Two adjacent columns share a warp, sixteen levels apiece.
+        return 16 * ((nz + 15) // 16)
     if nz > 80:
         return 4 * ((nz + 3) // 4)
     return 80 if nz > 64 else 52 if nz == 49 else 64
@@ -44,14 +48,22 @@ def _fall_layout(height, width):
         if width not in (None, 8):
             raise ValueError("Prebuilt Registry fallout requires eight columns")
         return 8, height
+    if 128 < height <= 320 and width in (None, 2):
+        return 2, 16 * ((height + 15) // 16)
     if not 80 < height <= 128 or width not in (None, 4, 8):
-        raise ValueError("Deep fallout requires 4 or 8 columns and 81 to 128 levels")
+        raise ValueError("Deep fallout requires 4 or 8 columns at 81 to 128 levels or 2 at 129 to 320")
     # SM 12.0 has 48 warps. Above 96 levels only one eight-column
     # block fits, while three four-column blocks fit through 128.
     if width is None:
         width = 8 if height <= 96 else 4
     levels = 32 // width
     return width, levels * ((height + levels - 1) // levels)
+
+
+def _supported_depth(height, device):
+    # Keep the planner and launcher on the same compiler contract.
+    from gpuwm.core.storm_platform import NSSL_ABOVE_128, checked
+    return height <= 128 or checked(getattr(device, "compile_platform", None), NSSL_ABOVE_128)
 
 
 def direct_fall(nz):
@@ -63,14 +75,15 @@ def direct_fall(nz):
     if height is not None and height > 64:
         from gpuwm.core.preflight import live_device_local_memory_profile
         from gpuwm.core.storm_platform import audited_device
-        if not audited_device(live_device_local_memory_profile(), "LES_NSSL_80"):
+        device = live_device_local_memory_profile()
+        if not _supported_depth(height, device) or not audited_device(device, "LES_NSSL_80"):
             return None
     return height
 
 
 def first_fall(nz, arch=None):
     """The block height of the fallout behind the ordinary gather (a first step, cumulus rates, another background CCN)
-    of a column above 64 levels, or None where the entries for 256 levels run.
+    of a column above 64 levels, or None where the serial entries for 256 levels or more run.
 
     Those keep whole columns on the stack, and the card sets it aside for every thread it can hold: 3.5 GB on an
     RTX 5090 and 1.4 GB on an RTX 5070 Ti, from the first step to the end of the run. ``arch`` is the card's, where the
@@ -87,12 +100,13 @@ def first_fall(nz, arch=None):
 
 
 def falls_in_registers(nz, profile):
-    """Whether a column of ``nz`` levels never launches the entries for 256 levels on this card (see `first_fall`)."""
+    """Whether a column of ``nz`` levels never launches the serial entries for 256 levels or more on this card (see `first_fall`)."""
     from gpuwm.core.storm_platform import checked
     if nz <= 64 or fall_height(nz) is None or not enabled() or getattr(profile, "backend", None) != "cuda":
         return False
     platform = profile.compile_platform
-    return checked(platform, "LES_NSSL_80") and platform[0] == "120"
+    return (_supported_depth(nz, profile) and checked(platform, "LES_NSSL_80")
+            and platform[0] == "120")
 
 
 def _without_serial_falls(source):
@@ -144,8 +158,9 @@ def _coalesced(source, reduction, width, height):
     """
     import re
 
-    if (width not in (4, 8) or height * width % 32
-            or (height not in (52, 64) and not 80 <= height <= 128)):
+    if (height * width % 32 or not (
+            width == 2 and 128 < height <= 320 or
+            width in (4, 8) and (height in (52, 64) or 80 <= height <= 128))):
         raise ValueError("NSSL fallout requires whole warps in one block")
     levels = 32 // width
     warps = height // levels
@@ -525,7 +540,7 @@ def _source(unit, width=1, height=64, *, diagnostic=False):
 
 @cuda_cache(maxsize=None)
 def kernel(unit, function, height=64, *, windowed=False, fall_width=None):
-    """For Registry fallout above 80 levels, fall_width selects 4 or 8 columns."""
+    """For Registry fallout above 80 levels, fall_width selects columns per block."""
     import cupy as cp
 
     from gpuwm.certify.kernel_manifest import record_module

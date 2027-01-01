@@ -22,7 +22,7 @@ def refuse(*args):
 
 @pytest.fixture
 def fake(monkeypatch):
-    runtime = SimpleNamespace(CUDARuntimeError=RuntimeFault, is_hip=False, hostAlloc=refuse,
+    runtime = SimpleNamespace(CUDARuntimeError=RuntimeFault, is_hip=False, hostAlloc=refuse, getDevice=lambda: 0,
                               memcpyDeviceToDevice=3, memcpyDeviceToHost=2,
                               memcpyHostToDevice=1)
     stream = SimpleNamespace(ptr=17, is_capturing=lambda: False)
@@ -307,8 +307,7 @@ def test_extra_tile_resources_decline_only_for_oom(fake, monkeypatch, status):
 def test_batch_only_probes_known_driver_abi_on_real_pins(fake, monkeypatch, mode):
     rt = fake.cuda.runtime
     rt.driverGetVersion = lambda: 12090 if mode == "old" else 13020
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_PROBED", False)
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_FN", None)
+    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D", {})
     monkeypatch.setenv("GPUWM_BATCH_MEMCPY", "1")
     monkeypatch.delenv("GPUWM_BACKEND", raising=False)
     opened = []
@@ -334,11 +333,7 @@ def test_batch_probe_waits_before_releasing_on_second_leg(fake, monkeypatch, mod
     rt = fake.cuda.runtime
     rt.driverGetVersion = lambda: 13020
     rt.getDevice = lambda: 0
-    for key, value in (("_BATCH_MEMCPY3D_PROBED", False),
-                       ("_BATCH_MEMCPY3D_FN", None),
-                       ("_BATCH_MEMCPY3D_DEVICE", None),
-                       ("_BATCH_MEMCPY3D_LIB", None)):
-        monkeypatch.setattr(gather, key, value)
+    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D", {})
     monkeypatch.setenv("GPUWM_BATCH_MEMCPY", "1")
     monkeypatch.delenv("GPUWM_BACKEND", raising=False)
     events = []
@@ -414,7 +409,6 @@ def test_batched_plan_with_refused_block_keeps_ordered_fallback(fake, kind, monk
     def raw(*args):
         pytest.fail("pageable batch transfer")
     monkeypatch.setattr(gather, "_batch_memcpy3d_fn", lambda: raw)
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_DEVICE", 0)
     plan = gather.TilePlan("gather" if kind == 1 else "scatter", None, copies, None, ("T",))
     assert plan._host_batch is not None
     assert gather._signature(plan.direction, {"T": host}, {}) != gather._signature(

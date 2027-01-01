@@ -54,6 +54,19 @@ START = datetime.datetime(2026, 9, 9, 0, 0)
 MID_LATITUDES = (30.0, 41.5, 48.5, 60.0)
 
 
+def _host_ram(monkeypatch, total, available):
+    from gpuwm.core import preflight, streaming
+
+    monkeypatch.setattr(streaming, "_host_total_bytes", lambda: total)
+    monkeypatch.setattr(preflight, "host_available_bytes", lambda *a, **k: available)
+
+
+@pytest.fixture
+def room_for_the_point_fit(monkeypatch):
+    """Let the requested extent bind on a host with room for the full grid."""
+    _host_ram(monkeypatch, 64 * GIB, 56 * GIB)
+
+
 def _fit(lat: float, *, gib: float = 180.0, tiles: str | None = None,
          ladder: str = "12", stop: dict | None = None):
     projection = dw._projection_entries(lat, -98.0)
@@ -123,6 +136,7 @@ def test_a_point_fit_is_a_valid_domain_on_a_budget_that_never_binds(
 
 
 @pytest.mark.parametrize("lat", MID_LATITUDES)
+@pytest.mark.usefixtures("room_for_the_point_fit")
 def test_streaming_does_not_unbind_the_point_fit(lat: float) -> None:
     """The reported shape: a small card, streaming on, no drawn area.
 
@@ -134,6 +148,15 @@ def test_streaming_does_not_unbind_the_point_fit(lat: float) -> None:
     _, resident, _ = _fit(lat, gib=180.0)
     assert streamed[0] == resident[0]
     assert _extent_km(streamed) <= dw.POINT_FIT_MAX_EXTENT_KM + 1e-6
+
+
+def test_a_small_host_limits_the_point_fit_before_the_extent_cap(monkeypatch):
+    limit = 4650 * 1024 ** 2
+    _host_ram(monkeypatch, limit, limit)
+    stop = {}
+    _, dims, _ = _fit(41.5, gib=10.0, tiles="auto", stop=stop)
+    assert stop["scope"] == dw.HOST_MEMORY_SCOPE
+    assert _extent_km(dims) < dw.POINT_FIT_MAX_EXTENT_KM
 
 
 @pytest.mark.parametrize("lat", [70.0, 80.0, -75.0])
@@ -258,6 +281,7 @@ def _advisory_line(stdout: str) -> str:
 
 
 @pytest.mark.parametrize("lat", MID_LATITUDES)
+@pytest.mark.usefixtures("room_for_the_point_fit")
 def test_the_advisory_stops_naming_the_lever_the_cap_made_inert(
         lat: float, tmp_path, capsys) -> None:
     """The contradiction the cap created, at every latitude it created it.
@@ -314,6 +338,7 @@ def test_the_card_shaped_remedy_survives_where_the_card_still_decides(
 @pytest.mark.parametrize("lat,gib", [(30.0, 10.0), (41.5, 180.0),
                                      (60.0, 6.0), (70.0, 10.0),
                                      (80.0, 10.0), (-75.0, 10.0)])
+@pytest.mark.usefixtures("room_for_the_point_fit")
 def test_the_fit_and_the_advisory_read_one_bound(lat: float, gib: float,
                                                  capsys) -> None:
     """The two callers cannot disagree, which is the actual fix.
@@ -385,6 +410,7 @@ def test_the_bound_is_read_from_the_search_not_from_a_repriced_neighbour(
     assert max(small[0]) * dx_km < dw.POINT_FIT_MAX_EXTENT_KM
 
 
+@pytest.mark.usefixtures("room_for_the_point_fit")
 def test_a_capped_fit_still_says_its_forcing_spans_the_whole_band(
         tmp_path, capsys) -> None:
     """A consequence of the cap, said out loud rather than discovered.

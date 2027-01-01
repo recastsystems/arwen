@@ -609,12 +609,10 @@ def _snow_undershoot_fraction() -> float:
     (:data:`gpuwm.ingest.horiz.WPS_PARABOLIC_NEGATIVE_WEIGHT`), widened by
     its FP32 evaluation slack.  A 2x2 patch holding a trace of snow inside
     snow at the maximum already reaches about 17/64 of it; the band that
-    used to sit here, one quarter, was inside that reach and refused it.  The masked mapping
-    carries snow with two weighted means and cannot go below zero, and the
-    native HRRR decoder puts its own parabola's undershoot at zero against
-    the source it mapped (gpuwm/ingest/hrrr.py), so a negative reaches
-    this band only from an input that carries one, such as a met_em file
-    made with a parabolic snow table.
+    used to sit here, one quarter, was inside that reach and refused it.
+    Both the masked mapping and the native HRRR route use non-negative
+    weights for snow. This band still admits an input such as a met_em
+    file made with a parabolic snow table.
     """
     from gpuwm.ingest.horiz import (_WPS_PARABOLIC_ENVELOPE_SLACK,
                                     WPS_PARABOLIC_NEGATIVE_WEIGHT)

@@ -33,12 +33,6 @@ from pathlib import Path
 
 import numpy as np
 
-#: A stretch of a child that follows always ran where a nest changed the ground under it by no more than the tolerance of
-#: the heights (25 m): it has the height of its first parent frame and takes the later frames' air as it is, up to 3 hPa
-#: beside that height.  "as-it-is" keeps those runs word for word; "one-ground" puts that air on the height too, as is
-#: done, whatever stands here, wherever such a parent was refused before.
-SMALL_CHANGE_UNDER_A_FOLLOWING_CHILD = "as-it-is"
-
 #: Parent cells round the places of the files in which a changed ground still counts as the nest's: a nest moves
 #: between two frames as well.
 ROOM = 10
@@ -324,5 +318,5 @@ def on_first_ground(dataset, name, value):
     return ground.put(path, name, value, dataset.variables[name].dimensions, whole if window is None else window)
 
 
-__all__ = ["CLEAR_OF_THE_EDGE", "FirstGround", "NotOneRun", "ROOM", "SMALL_CHANGE_UNDER_A_FOLLOWING_CHILD", "ask_one_run", "nest_places", "on_first_ground",
+__all__ = ["CLEAR_OF_THE_EDGE", "FirstGround", "NotOneRun", "ROOM", "ask_one_run", "nest_places", "on_first_ground",
            "serve"]

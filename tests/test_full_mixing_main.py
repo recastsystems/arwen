@@ -32,7 +32,7 @@ def fresh(monkeypatch):
 @pytest.mark.parametrize("changes", [
     {}, dict(mp_physics=18, nssl_ccn_on=0), dict(damp_opt=0), dict(bl_mynn_version="gsd_41"),
     dict(v_mom_adv_order=5, v_sca_adv_order=5, zadvect_implicit=1), dict(diff_6th_form="noaa_wrf39"),
-    dict(bl_pbl_physics=1), dict(mp_physics=28), dict(mp_physics=10), dict(mp_physics=6), dict(nested=True, specified=False)])
+    dict(bl_pbl_physics=1), dict(mp_physics=28), dict(mp_physics=30), dict(mp_physics=10), dict(mp_physics=6), dict(nested=True, specified=False)])
 def test_the_pair_takes_every_part_of_the_dynamics(changes):
     cfg = _main(**changes)
     assert arwen_plus.full_mixing_main(cfg) and arwen_plus.moist_coordinates(cfg)

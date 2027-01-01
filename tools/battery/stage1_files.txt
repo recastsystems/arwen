@@ -4190,6 +4190,8 @@ tests/test_early_dynamics.py
 tests/test_early_hint.py
 tests/test_early_physics.py
 tests/test_follow_dry_run.py
+tests/test_child_priced_after_a_run.py
+tests/test_follow_path_again.py
 tests/test_follow_own_configuration.py
 tests/test_general_child_price.py
 tests/test_history_pacing.py
@@ -4401,6 +4403,8 @@ tests/test_hrrr_recipe_no_ocean.py
 tests/test_hrrr_route_bare_configuration.py
 tests/test_hrrr_single_quicklook.py
 tests/test_hrrr_snow_undershoot.py
+# The optional 2 m temperature over snow, and the HRRR snow start beside bare ground.
+tests/test_snow_temperature.py
 tests/test_hrrr_statics_corridor.py
 tests/test_hrrr_stock_wrf_acceptance.py
 tests/test_hrrr_subset_aerosol.py
@@ -5037,6 +5041,9 @@ tests/test_static_window_seam_invariance.py
 tests/test_statics_corridor.py
 tests/test_step_log_warm_start.py
 tests/test_storm_nests.py
+tests/test_hunt_maps.py
+tests/test_hunt_run.py
+tests/test_hunt_storms.py
 tests/test_storm_track_output_levels.py
 tests/test_storm_track_writer.py
 tests/test_storm_tracking.py
@@ -5839,6 +5846,8 @@ tests/test_radiation_width_check.py
 tests/test_restart_shares_zero_rates.py
 tests/test_root_tile_price.py
 tests/test_ruc_short_walk.py
+tests/test_ruc_snow_melt_share.py
+tests/test_ruc_snow_parts.py
 tests/test_rw_fetch_ends_with_its_starter.py
 tests/test_shinhong481.py
 tests/test_shortwave_price.py
@@ -5871,6 +5880,8 @@ tests/test_mynn_image_has_a_way_out.py
 tests/test_frontend_commands.py
 tests/test_fast_sbm_kept_program.py
 tests/test_tempo_first_call_of_a_domain.py
+# The start of a TEMPO run gives its column work back (2 GiB on a 16 GiB card).
+tests/test_tempo_cold_memory.py
 tests/test_once_only.py
 tests/test_one_road_for_every_door.py
 tests/test_carry_on_doors.py
@@ -6057,3 +6068,46 @@ tests/test_moved_nest_noahmp_snow.py
 tests/test_ground_fed_back_to_a_noahmp_parent.py
 tests/test_noahmp_feedback_default_options.py
 tests/test_new_ground_beside_a_lake_fed_back.py
+tests/test_tiles_priced_without_cupy.py
+# The version after 3.1.4: what a scheme's 32-bit form keeps, the rows of the packs, and starts that take another road.
+tests/test_binary32_schemes.py
+tests/test_edge_row_in_every_window.py
+tests/test_ensemble_step_back.py
+tests/test_fast_sbm_room.py
+tests/test_kept_forms.py
+tests/test_kernel_pack_rows.py
+tests/test_radiation_pieces.py
+tests/test_storm_nests_doors.py
+tests/test_windows_left_out.py
+tests/test_many_windows.py
+tests/test_history_fields.py
+tests/test_child_prices_as_read.py
+tests/test_ensemble_member_plans.py
+tests/test_ensemble_packed_step_diagnostics.py
+tests/test_fourier_plans.py
+tests/test_split_beside_preparation.py
+tests/test_start_counts_follow_mass.py
+tests/test_cards_host_admission.py
+tilestream/test_card_ring.py
+tilestream/test_card_batch_devices.py
+tests/test_fast_sbm_short.py
+tests/test_sparse_store.py
+tilestream/test_nssl_transfers.py
+# First forecast on 3.1.4 had no NSSL two-moment, MYNN and RUC profile and missed misspelled physics keys.
+tests/test_nssl2_mynn_ruc_profile.py
+# Changing the grid dimensions left the neighboring files and download area stale.
+tests/test_domain_sync.py
+# A first launch gave misleading card, installation, lake and compilation messages.
+tests/test_first_forecast_messages.py
+# A second card could be refused after the download, without usable setup commands.
+tests/test_launch_cards.py
+# A saved member inherited aerosol settings its new scheme could not use.
+tests/test_roster_member_settings.py
+# Verify the pressure and sound steps a storm nest inherits at startup.
+tests/test_nest_storm_start.py
+# a program's own door to the engine (gpuwm.library), its ceiling on the card's memory and its compile helpers; the soil's
+# long-wave form.  No card.
+tests/test_library_door.py
+tests/test_card_memory_ceiling.py
+tests/test_compile_worker_main.py
+tests/test_noah_longwave.py

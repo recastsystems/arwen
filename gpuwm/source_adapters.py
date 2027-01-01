@@ -4010,7 +4010,7 @@ def source_for_cycle(source: str, cycle) -> str:
     if cycle.tzinfo is not None:
         cycle = cycle.astimezone(timezone.utc).replace(tzinfo=None)
     rows = json.loads((Path(__file__).parent / "authorities" /
-                       "source-publications.v1.json").read_text())
+                       "source-publications.v1.json").read_text(encoding="utf-8"))
     for row in rows["sources"].get(source, []):
         if ((not row.get("valid_from") or cycle >= datetime.fromisoformat(row["valid_from"]))
                 and (not row.get("valid_until") or cycle < datetime.fromisoformat(row["valid_until"]))

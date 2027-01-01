@@ -10,6 +10,7 @@ lock is on must say so once, by name, instead of silently taking turns.
 """
 import pytest
 
+from gpuwm import free_threading
 from tilestream import node_probe
 from tilestream import ranks
 
@@ -77,18 +78,18 @@ def test_no_affinity_platform_says_so(monkeypatch):
 
 
 def test_shared_lock_notice_is_given_once_and_names_the_remedy(monkeypatch, capsys):
-    monkeypatch.setattr(ranks, "_GIL_NOTICE_GIVEN", False)
+    monkeypatch.setattr(free_threading, "_WARNED", set())
     report = dict(python="3.12.3", free_threaded_build=False, gil_enabled=True,
                   python_gil_env=None)
     ranks._gil_notice(4, report)
     ranks._gil_notice(4, report)
     err = capsys.readouterr().err
-    assert err.count("share one interpreter lock") == 1
-    assert "python3.14t" in err
+    assert err.count("cards take turns") == 1
+    assert "3.14t" in err and len(err.splitlines()) == 2
 
 
 def test_no_notice_for_one_rank_or_a_free_lock(monkeypatch, capsys):
-    monkeypatch.setattr(ranks, "_GIL_NOTICE_GIVEN", False)
+    monkeypatch.setattr(free_threading, "_WARNED", set())
     ranks._gil_notice(1, dict(python="3.12.3", free_threaded_build=False,
                               gil_enabled=True, python_gil_env=None))
     ranks._gil_notice(4, dict(python="3.14.7", free_threaded_build=True,
@@ -97,10 +98,12 @@ def test_no_notice_for_one_rank_or_a_free_lock(monkeypatch, capsys):
 
 
 def test_free_threaded_build_that_relocked_names_python_gil(monkeypatch, capsys):
-    monkeypatch.setattr(ranks, "_GIL_NOTICE_GIVEN", False)
+    monkeypatch.setattr(free_threading, "_WARNED", set())
     ranks._gil_notice(2, dict(python="3.14.7", free_threaded_build=True,
                               gil_enabled=True, python_gil_env=None))
-    assert "PYTHON_GIL=0" in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert "PYTHON_GIL" in message and "gpuwm doctor" in message
+    assert "PYTHON_GIL=0" not in message
 
 
 @pytest.mark.parametrize("nodes, expected", [

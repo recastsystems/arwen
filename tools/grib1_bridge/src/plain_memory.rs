@@ -81,3 +81,41 @@ pub unsafe extern "C" fn gpuwm_coordinate_span(
         OK
     })
 }
+
+/// Does any paired coordinate lie in the closed box? A box can cross the date line.
+/// Test latitude first so most cells need no longitude arithmetic.
+///
+/// # Safety
+/// The two aligned fields hold `cells` numbers each. `kinds` holds two byte widths,
+/// `bounds` holds west, south, east, north and `out` points to one writable flag.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_grid_intersects_box(
+    latitude: *const u8, longitude: *const u8, kinds: *const u32, cells: usize,
+    bounds: *const f64, out: *mut u32, workers: usize) -> i32 {
+    guarded(|| {
+        if kinds.is_null() || bounds.is_null() || out.is_null()
+            || (cells != 0 && (latitude.is_null() || longitude.is_null())) { return ERR_NULL; }
+        if !matches!(*kinds, 4 | 8) || !matches!(*kinds.add(1), 4 | 8) { return ERR_DIMENSION; }
+        let lat = Field { at: latitude, kind: *kinds };
+        let lon = Field { at: longitude, kind: *kinds.add(1) };
+        let wrap = |x: f64| floor_mod(x + 180.0, 360.0) - 180.0;
+        let (west, south) = (wrap(*bounds), *bounds.add(1));
+        let (east, north) = (wrap(*bounds.add(2)), *bounds.add(3));
+        let hit = AtomicBool::new(false);
+        run_ranges(cells, share(cells, workers), |start, stop| {
+            if hit.load(Ordering::Relaxed) { return; }
+            for i in start..stop {
+                let y = lat.get(i);
+                if !(south <= y && y <= north) { continue; }
+                let x = wrap(lon.get(i));
+                let inside = if west <= east { west <= x && x <= east } else { west <= x || x <= east };
+                if inside {
+                    hit.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        *out = u32::from(hit.into_inner());
+        OK
+    })
+}

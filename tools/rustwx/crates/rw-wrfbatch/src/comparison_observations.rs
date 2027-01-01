@@ -18,9 +18,31 @@ pub struct ObservationSpec {
     pub source_label: String,
     pub bucket: String,
     pub region: String,
+    #[serde(default)]
+    mosaics: Vec<Mosaic>,
     pub file_prefix: String,
     pub parameter_table: String,
     pub products: Vec<ObservationProduct>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Mosaic {
+    region: String,
+    south: f32,
+    north: f32,
+    west: f32,
+    east: f32,
+}
+
+impl ObservationSpec {
+    /// Use the centre cell, including on grids whose longitudes cross the
+    /// date line. The regional bounds follow gpuwm.verification_visuals.
+    pub fn region_at(&self, lat: f32, lon: f32) -> &str {
+        let lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
+        self.mosaics.iter().find(|m| {
+            (m.south..=m.north).contains(&lat) && (m.west..=m.east).contains(&lon)
+        }).map_or(&self.region, |m| &m.region)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -45,6 +67,10 @@ pub struct ObservationProduct {
     #[serde(default)]
     pub unobserved_values: Vec<f64>,
     pub time: TimePolicy,
+    /// Estimated delay between a sweep and publication of its mosaic. Used
+    /// only for retrospective matching of instantaneous GRIB observations.
+    #[serde(default)]
+    pub estimated_age_seconds: u32,
     pub accumulation_seconds: Option<u32>,
     #[serde(default)]
     pub raster: Option<RasterBinding>,
@@ -84,6 +110,12 @@ impl TimePolicy {
     }
 }
 
+impl ObservationProduct {
+    pub fn age(&self) -> Duration {
+        Duration::seconds(i64::from(self.estimated_age_seconds))
+    }
+}
+
 pub fn specifications() -> Result<Vec<ObservationSpec>, String> {
     let rows: Vec<ObservationSpec> =
         serde_json::from_str(include_str!("../data/comparison-observations.json"))
@@ -93,6 +125,11 @@ pub fn specifications() -> Result<Vec<ObservationSpec>, String> {
             if product.candidates.is_empty()
                 || product.candidates.len() != product.parameters.len()
                 || !(0..=3600).contains(&product.time.tolerance())
+                || product.estimated_age_seconds > 0
+                    && (product.accumulation_seconds.is_some()
+                        || product.raster.is_some()
+                        || !matches!(product.valid_time_basis, ObservationTimeBasis::ReferenceTime)
+                        || !matches!(product.time, TimePolicy::Nearest { .. }))
                 || matches!(product.time, TimePolicy::ExactHourEnd)
                     && !product.accumulation_seconds.is_some_and(|seconds| seconds > 0 && seconds % 3600 == 0)
             {
@@ -137,8 +174,10 @@ fn filename_time(name: &str, prefix: &str, product: &str) -> Option<DateTime<Utc
 
 /// Search only explicit reference and cache roots, without following directory
 /// links. A bounded traversal also accepts the archive's region/product/day tree.
-fn local_files(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !root.is_dir() || depth == 0 {
+fn local_files(root: &Path, depth: usize, files: &mut Vec<PathBuf>, skip: &[&str]) -> Result<(), String> {
+    if !root.is_dir() || depth == 0
+        || root.file_name().and_then(|s| s.to_str()).is_some_and(|s| skip.contains(&s))
+    {
         return Ok(());
     }
     for entry in
@@ -149,7 +188,7 @@ fn local_files(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()
         if kind.is_file() {
             files.push(entry.path());
         } else if kind.is_dir() {
-            local_files(&entry.path(), depth - 1, files)?;
+            local_files(&entry.path(), depth - 1, files, skip)?;
         }
     }
     Ok(())
@@ -201,8 +240,7 @@ impl Identity {
             && self.level_type == product.level_type
             && (self.level_value - product.level_value).abs() < 1.0e-6
             // These rows define analyses and hour-ending estimates in PDT 0.
-            // Forecast time is zero; reference_time is the actual observation
-            // time, including its seconds, or the accumulation's hour end.
+            // Compare the nominal GRIB stamp on the file clock, including seconds.
             && self.template == product.message_template
             && self.lead == product.forecast_time
             && product.time.accepts(self.valid, target)
@@ -329,6 +367,20 @@ pub fn load(
     explicit_file: Option<&Path>,
     offline: bool,
 ) -> Result<ObservationField, String> {
+    load_in_region(spec, &spec.region, product_name, target, directory, cache, explicit_file, offline)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_in_region(
+    spec: &ObservationSpec,
+    region: &str,
+    product_name: &str,
+    target: DateTime<Utc>,
+    directory: Option<&Path>,
+    cache: &Path,
+    explicit_file: Option<&Path>,
+    offline: bool,
+) -> Result<ObservationField, String> {
     let product = spec
         .products
         .iter()
@@ -343,10 +395,16 @@ pub fn load(
         return rasters::load(spec, product, target, directory, cache, explicit_file, offline);
     }
     let mut local = Vec::new();
+    // Mosaics share the product, timestamp and GRIB parameter. A cache
+    // hit from the wrong directory would preempt the regional download.
+    let skip: Vec<_> = std::iter::once(spec.region.as_str())
+        .chain(spec.mosaics.iter().map(|m| m.region.as_str()))
+        .filter(|&name| name != region)
+        .collect();
     if let Some(directory) = directory {
-        local_files(directory, 6, &mut local)?;
+        local_files(directory, 6, &mut local, &skip)?;
     }
-    local_files(cache, 6, &mut local)?;
+    local_files(cache, 6, &mut local, &skip)?;
     let mut refusals = Vec::new();
     for (candidate, parameter) in product.candidates.iter().zip(&product.parameters) {
         let mut files: Vec<_> = local
@@ -397,7 +455,7 @@ pub fn load(
         let mut day = start;
         let mut objects = Vec::new();
         while day <= end {
-            let prefix = format!("{}/{candidate}/{}/", spec.region, day.format("%Y%m%d"));
+            let prefix = format!("{region}/{candidate}/{}/", day.format("%Y%m%d"));
             match rw_nexrad::s3::list_s3(
                 &agent,
                 rw_nexrad::s3::ListRequest::new(&spec.bucket, &prefix),
@@ -481,6 +539,20 @@ mod tests {
         assert!(product.candidates[0].contains("Pass2"));
         assert!(product.candidates[1].contains("Pass1"));
         assert_eq!(product.accumulation_seconds, Some(3600));
+    }
+
+    #[test]
+    fn only_regional_sources_follow_the_grid_centre() {
+        let rows = specifications().unwrap();
+        let radar = rows.iter().find(|row| row.name == "mrms").unwrap();
+        assert_eq!(radar.region_at(61.2, 210.1), "ALASKA");
+        assert_eq!(radar.region_at(21.3, -157.9), "HAWAII");
+        assert_eq!(radar.region_at(18.4, -66.1), "CARIB");
+        assert_eq!(radar.region_at(13.5, 144.8), "GUAM");
+        assert_eq!(radar.region_at(41.5, -94.0), "CONUS");
+        for row in rows.iter().filter(|row| row.name != "mrms") {
+            assert_eq!(row.region_at(61.2, -149.9), row.region);
+        }
     }
 
     #[test]

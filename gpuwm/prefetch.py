@@ -144,7 +144,7 @@ def _command_job(label: str, argv: list[str], roots=(), skip=(), kind: str = "")
         before = {}
         for root in folders:
             before.update(_file_sizes(root, skip))
-        result = subprocess.run(argv, capture_output=True, text=True)
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if result.returncode != 0:
             tail = " ".join((result.stderr or result.stdout).split())[-600:]
             raise RuntimeError(f"`{shlex.join(argv[2:])}` exited "

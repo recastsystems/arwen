@@ -49,12 +49,12 @@ def installed_cards() -> tuple[Card, ...]:
             return ()
         for index in range(count.value):
             device, name = ctypes.c_void_p(), ctypes.create_string_buffer(96)
-            major, minor, memory = ctypes.c_int(), ctypes.c_int(), _Memory()
+            major, minor = ctypes.c_int(), ctypes.c_int()
             if (nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(device))
                     or nvml.nvmlDeviceGetCudaComputeCapability(device, ctypes.byref(major), ctypes.byref(minor))):
                 continue
             nvml.nvmlDeviceGetName(device, name, ctypes.c_uint(len(name)))
-            nvml.nvmlDeviceGetMemoryInfo(device, ctypes.byref(memory))
+            memory = _card_memory(nvml, device)
             cards.append(Card(name.value.decode("utf-8", "replace") or "unnamed card",
                               f"sm_{major.value}{minor.value}", int(memory.total), int(memory.free)))
     except AttributeError:
@@ -99,6 +99,19 @@ def in_use(bus_id: str) -> tuple[int, int | None] | None:
 class _MemoryNow(ctypes.Structure):
     _fields_ = [("version", ctypes.c_uint)] + [
         (name, ctypes.c_ulonglong) for name in ("total", "reserved", "free", "used")]
+
+
+def _card_memory(nvml, device):
+    """Some drivers only answer one version. Zero total means unreadable."""
+    memory = _Memory()
+    read = getattr(nvml, "nvmlDeviceGetMemoryInfo", None)
+    if read and not read(device, ctypes.byref(memory)) and memory.total:
+        return memory
+    newer = _MemoryNow(version=ctypes.sizeof(_MemoryNow) | 2 << 24)
+    read = getattr(nvml, "nvmlDeviceGetMemoryInfo_v2", None)
+    if read and not read(device, ctypes.byref(newer)) and newer.total:
+        return newer
+    return _Memory()
 
 
 class _Pci(ctypes.Structure):

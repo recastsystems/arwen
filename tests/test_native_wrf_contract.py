@@ -820,3 +820,14 @@ def test_a_damaged_static_archive_is_refused(tmp_path):
     path.write_bytes(data)
     with npfiles.load(path) as archive, pytest.raises(NcFileError, match="CRC"):
         contract._decode_native_static_fields(archive, ["A", "B"])
+
+
+@pytest.mark.parametrize("module", ["native_wrf_contract", "wrf_direct", "hrrr_prepared_bundle"])
+def test_native_static_file_identity_rechecks_same_length_changes(tmp_path, module):
+    from importlib import import_module
+    reader = import_module("gpuwm." + module)._sha256
+    path = tmp_path / "native-static.npz"
+    for byte in (b"1", b"2"):
+        data = b"static" * 12001 + byte
+        path.write_bytes(data)
+        assert reader(path) == hashlib.sha256(data).hexdigest()

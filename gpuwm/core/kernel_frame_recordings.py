@@ -1318,21 +1318,31 @@ SM89_NVRTC_13_4_92 = KernelFrameRecording(
     nvrtc_build='13.4.92',
     platform_family='linux',
     measured='2026-09-30',
-    complete=False,  # The new lake module has not been read on this architecture.
+    complete=False,  # Partial recording for this compiler and target.
     frames=MappingProxyType({
-        # CCPP production-loader reading on SM89, NVRTC 13.4.92,
-        # 2026-10-10: module maximum 112 B, column 255 registers.
-        # docs/public/receipts/ccpp-tke-edmf-sm89-frame.json retains
-        # compiler provenance and the bitwise column parity receipt.
-        'satmedmf': 112,
+        # Strict driver readings on 2026-12-31 for units previously
+        # represented in the ceiling by narrower builds on other targets.
+        'flg_gases': 8088,
+        'flg_streams': 48912,
+        'nssl2_shape_gs': 864,
+        'vortex_init': 80,
+        'gfdleta_co2_init': 26944,
+        'fast_sbm_radar': 64,
+        'wrf_stock_aer3': 24,
+        'deng': 216,
+        'keps': 8,
+        # Strict driver readings on 2026-12-31 for satmedmf, g3 and uwpbl.
+        # The October CCPP parity receipt predates the current image.
+        'satmedmf': 0,
         # Read 2026-10-22 on this card at this build in the battery's strict
         # numerics (tests/test_preflight.py::test_the_recorded_local_frames_
         # match_the_driver at 2.9.4 tip 2147c15faf): six units that had no
         # sm_89 reading compile wider here than any other card, so the
         # ceiling under-charged a 4090 by up to 0.6 GiB (lake).
-        # fast_sbm was 28,560 B with the 64-bit oracle entries; see FAST_SBM_FORECAST_ENTRIES below.
-        'fast_sbm': 19936,
-        'g3': 2272,
+        # The walk over columns, strict; 28,560 B with the 64-bit whole-tile entry of the oracle tools.
+        'fast_sbm': 2624,  # 2026-12-31, fast, driver including __maxnreg__ kernels.
+        'fast_sbm_columns': 19936,
+        'g3': 2304,
         'lake': 4496,
         'rrtmg_aer3': 24,
         'thompson_classic': 64,
@@ -1409,7 +1419,7 @@ SM89_NVRTC_13_4_92 = KernelFrameRecording(
         'mynn_surface': 0,
         'nest': 0,
         'nest_microphysics': 0,
-        'noah': 320,
+        'noah': 480,  # Strict SM89 driver reading, 2026-12-31.
         'noahmp_bareflux': 0,
         'noahmp_fluxprep': 0,
         'noahmp_leaves': 208,
@@ -1428,6 +1438,7 @@ SM89_NVRTC_13_4_92 = KernelFrameRecording(
         'nssl2_qvexcess': 0,
         'ntiedtke': 0,
         'openbc': 0,
+        'jet_cfl': 0,  # 2026-12-31, strict, single reduction entry.
         'pd_advection': 0,
         # real_init.cu and real_init_math.cu, read 2026-09-30 on this card at
         # this NVRTC: real_init 0 B; real_init_math 48 B (real_thermo).
@@ -1474,8 +1485,8 @@ SM89_NVRTC_13_4_92 = KernelFrameRecording(
         'urban_ucm': 56,
         # The UW moist-turbulence PBL (integrate/2.8's own sm_89 reading of
         # it, merged into this recording): uwpbl_columns compiles to
-        # 3,184 B here against 864 B on sm_120 at the same build.
-        'uwpbl': 3184,
+        # 3,136 B here against 864 B on sm_120 at the same build.
+        'uwpbl': 3136,
         # Re-read 2026-10-01 at the GPU forcing-preparation lane's merge
         # (843d2043e): the WRF-real vertical step that gives the Rust
         # bridge's bits is 512 B, where the older source read 768 B.
@@ -1565,7 +1576,7 @@ KERNEL_LOCAL_FRAME_RECORDINGS: tuple[KernelFrameRecording, ...] = (
         box='G2', device='NVIDIA RTX PRO 6000 Blackwell Server Edition',
         compute_capability='120', nvrtc_build='12.9.86',
         platform_family='linux', measured='2026-10-08', complete=False,
-        frames=MappingProxyType({'fast_sbm': 18048, 'ysu_480': 0}),
+        frames=MappingProxyType({'fast_sbm_columns': 18048, 'ysu_480': 0}),
     ),
     KernelFrameRecording(
         box='V12', device='NVIDIA RTX PRO 6000 Blackwell Server Edition',
@@ -1938,7 +1949,7 @@ KERNEL_LOCAL_FRAME_RECORDINGS: tuple[KernelFrameRecording, ...] = (
         compute_capability='120', nvrtc_build='13.4.92',
         platform_family='linux', measured='2026-10-17', complete=False,
         frames=MappingProxyType({'goddard': 43664, 'urban_ucm480': 352,
-                                 'fast_sbm': 20016}),
+                                 'fast_sbm_columns': 20016}),
     ),
 )
 
@@ -3230,7 +3241,7 @@ KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
     box='test host A', device='NVIDIA GeForce RTX 4090',
     compute_capability='89', nvrtc_build='13.4.92', platform_family='linux',
     measured='2026-10-22', complete=False,
-    frames=MappingProxyType({'fast_sbm': 19984}),
+    frames=MappingProxyType({'fast_sbm_columns': 19984}),
 ),)
 
 # Stock module_diag_cl.F: production loader on RTX 5090, NVRTC 12.9.86,
@@ -4132,6 +4143,14 @@ KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
     compute_capability="120", nvrtc_build="13.4.92", platform_family="linux",
     measured="2026-12-29", complete=False, frames=MappingProxyType({"fast_sbm_radar": 40})),)
 
+# fast_sbm_transport (gpuwm/core/fast_sbm_transport.py), 2026-12-30: both vertical orders, the first stages' program and the
+# last one's, through NVRTC 13.4.92 and 12.9.86 for sm_120 and sm_89 without a card: their arrays are shared memory; the first stage
+# keeps 16 B on the stack through 13.4.92 for sm_120.
+KERNEL_LOCAL_FRAME_RECORDINGS += tuple(KernelFrameRecording(
+    box="test host B (compile-only NVRTC)", device=f"sm_{target} compiler target (no GPU execution)",
+    compute_capability=target, nvrtc_build=build, platform_family="linux", measured="2026-12-30", complete=False,
+    frames=MappingProxyType({"fast_sbm_transport": 16 if (target, build) == ("120", "13.4.92") else 0})) for target in ("120", "89") for build in ("13.4.92", "12.9.86"))
+
 # nssl2_prepare_theta, 2026-12-28. NVRTC cubin .nv.info and resource usage
 # give 0 B frame, minimum stack and local memory for fast, strict and exact.
 # The sm_120 fast inline Exner and ice sources also measured 0 B.
@@ -4366,17 +4385,6 @@ NOAHMP_FAST_LIBM_COMPOSED_FRAME_RECORDINGS: tuple[ComposedUnitFrameRecording, ..
     ),
 )
 
-# FAST_SBM_FORECAST_ENTRIES, 2026-12-29.  The fast_sbm rows above were the widest of ten entries, fsbm_tile_f64 (27,488 B on
-# sm_120), which only tools/fast_sbm_host launches; a forecast launches fsbm_columns_f32.  Its program now holds the three
-# launched entries only (fast_sbm_cuda.module_source), and the rows are theirs.  Read on an RTX 5080 through the driver (sm_120,
-# NVRTC 13.4.92, fast: 20,016 B; free memory fell by 2,340 MiB at the first launch, the law gives 2,337) and from the images'
-# .nv.info for the others: sm_120 / 12.9.86 18,048 B, sm_89 / 13.4.92 19,984 B fast and 19,936 B strict.  The strict image of
-# sm_120 is the widest and carries the ceiling.
-KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
-    box="test host B (compile-only NVRTC, strict numerics)", device="sm_120 compiler target (no GPU execution)",
-    compute_capability="120", nvrtc_build="13.4.92", platform_family="linux",
-    measured="2026-12-29", complete=False, frames=MappingProxyType({"fast_sbm": 20304})),)
-
 # Units that need more on the two generations before sm_120. Maxima over NVRTC 12.9.86 and 13.4.92, fast and strict, read
 # without a card from the .nv.info section of the code NVRTC makes for the architecture with the production options.
 KERNEL_LOCAL_FRAME_RECORDINGS += tuple(KernelFrameRecording(
@@ -4389,3 +4397,23 @@ KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
     box="compiled code", device="any sm_120 card", compute_capability="120", nvrtc_build="12.9.86",
     platform_family="linux", measured="2026-12-30", complete=False,
     frames=MappingProxyType({"gfs_rrtmgp_fast": 2592, "ssib": 2080})),)
+
+# FAST_SBM, 2026-12-30. A forecast launches the scheme in parts (kernels/fast_sbm_cells.cuh, fast_sbm_condense.cuh) and only
+# strict numerics walks whole columns, so the two programs have a row each. The rows above that said fast_sbm until then were
+# the widest of ten entries, fsbm_tile_f64, which only tools/fast_sbm_host launches; they now give fsbm_columns_f32 of the
+# same builds. Read from the images' stack records; fsbm_columns_f32 on an RTX 5080 through the driver too (20,016 B, and free
+# memory fell by 2,340 MiB at its first launch where the law gives 2,337).
+KERNEL_LOCAL_FRAME_RECORDINGS += tuple(KernelFrameRecording(
+    box="test host B (compile-only NVRTC)", device=f"sm_{capability} compiler target (no GPU execution)",
+    compute_capability=capability, nvrtc_build=build, platform_family="linux", measured="2026-12-30", complete=False,
+    frames=MappingProxyType(frames)) for capability, build, frames in (
+        ("120", "13.4.92", {"fast_sbm": 2800, "fast_sbm_columns": 20304}), ("120", "12.9.86", {"fast_sbm": 2800}),
+        ("89", "13.4.92", {"fast_sbm": 2512}), ("89", "12.9.86", {"fast_sbm": 2512})))
+
+# The live session patches, 2026-12-31: the largest function of each unit, driver attributes in a fresh process through the
+# production loader, no launch. Fast, strict and exact numerics gave the same bytes. live_air: 1,024 B in live_column and
+# live_edge, 40 B in live_bubble, 0 B in live_mean and live_steer.
+KERNEL_LOCAL_FRAME_RECORDINGS += (KernelFrameRecording(
+    box="lab box (RTX 5070 Ti)", device="NVIDIA GeForce RTX 5070 Ti", compute_capability="120", nvrtc_build="13.4.92",
+    platform_family="linux", measured="2026-12-31", complete=False,
+    frames=MappingProxyType({"live_air": 1024, "live_frame": 0, "surface_guards": 0})),)

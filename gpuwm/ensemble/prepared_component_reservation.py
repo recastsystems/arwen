@@ -292,6 +292,10 @@ def plan_prepared_component_reservation(member_inputs, *, domain_metadata=None,
         return decline("a singleton retains its original runner; there is no member cohort to join")
     if radar:
         return decline("simulated radar retains original member volume writers and native consumers")
+    from gpuwm.wrf_exact import ENABLED
+    if ENABLED:
+        from gpuwm.ensemble.prepared_nested_batch import STRICT_MEMBERS
+        return decline(STRICT_MEMBERS)
     if set(member_inputs) != set(ordinary_forecast_bytes):
         raise ValueError("reserve each original wave member exactly once")
     experiments = [value.experiment for value in member_inputs.values()]

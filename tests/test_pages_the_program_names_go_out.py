@@ -37,6 +37,8 @@ def _named():
 
 
 def _excluded():
+    if not (ROOT / "RELEASE-EXCLUDE.txt").is_file():
+        return []           # the public copy: what is in this tree went out
     return [line.strip() for line in (ROOT / "RELEASE-EXCLUDE.txt").read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.startswith("#")]
 

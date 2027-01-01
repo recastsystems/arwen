@@ -441,7 +441,7 @@ def test_full_hrrr_is_admitted_resident_on_one_96gb_card(monkeypatch):
     # At the width the run would walk: the bound, not the ratio (12.1 GiB
     # of margin before).  Since MYNN and the legacy RRTMG engines borrow one
     # transient block (c1754fe13f) the walked width itself fits this card:
-    # 94.37 GiB against 94.47, read on this tree, where it was over the card
+    # 91.82 GiB against 94.47 on 31 Dec 2026, where it was over the card
     # by the wide workspace.
     walked = pf.admission_estimate(exp, machine=card96, source="rap-native")
     assert walked.pool_residue_cap_active
@@ -450,6 +450,16 @@ def test_full_hrrr_is_admitted_resident_on_one_96gb_card(monkeypatch):
     assert walked.peak_envelope_bytes <= FREE_96GB
     record = admit_resident_road(exp, None, machine=card96, source="rap-native")
     assert record is not None and "mynn_column_chunk" not in record
+    # Where it fits but leaves less than the margin for other programs, the run takes narrower pieces.
+    margin = pf.EXTERNAL_MARGIN_BYTES
+    close = SimpleNamespace(vram_bytes=walked.peak_envelope_bytes + margin - (128 << 20), device_profile=RTX_PRO_6000)
+    try:
+        width = admit_resident_road(exp, None, machine=close, source="rap-native")["mynn_column_chunk"]
+        assert width < mynn_pbl_scratch.MYNN_PBL_COLUMN_CHUNK_DEFAULT
+        assert pf.admission_estimate(exp, machine=close, source="rap-native", mynn_column_chunk=width
+                                     ).peak_envelope_bytes <= close.vram_bytes - margin
+    finally:
+        mynn_pbl_scratch.pin_mynn_column_chunk(None)
     # At the narrowest width, the need (1.72 GiB under the walked price with
     # the block borrowed, 4.9 GiB before it).
     need = pf.admission_estimate(
@@ -469,11 +479,11 @@ def test_full_hrrr_is_admitted_resident_on_one_96gb_card(monkeypatch):
             mynn_pbl_scratch.MYNN_PBL_COLUMN_CHUNK_DEFAULT)
         assert pf.admission_estimate(
             exp, machine=card, source="rap-native",
-            mynn_column_chunk=width).peak_envelope_bytes <= card.vram_bytes
+            mynn_column_chunk=width).peak_envelope_bytes <= card.vram_bytes - margin
         assert pf.admission_estimate(
             exp, machine=card, source="rap-native",
             mynn_column_chunk=width + mynn_pbl_scratch.MYNN_PBL_CHUNK_VRAM_QUANTUM
-        ).peak_envelope_bytes > card.vram_bytes
+        ).peak_envelope_bytes > card.vram_bytes - margin
     finally:
         mynn_pbl_scratch.pin_mynn_column_chunk(None)
     # An 80 GB card does not hold even the need: still refused resident.

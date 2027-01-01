@@ -8,15 +8,47 @@
 //!
 //! The frame is `tests/data/iowa_20260728_06z.nc`: columns of that run, every 18th cell each way, the variables the
 //! three paths read. `RW_PARCEL_WRFOUT` names another history file to run the same check on.
+//!
+//! On a grid finer than 2 km all three start from the lowest level's pressure at the ground, on any other the map and the
+//! file from PSFC.
 use rw_post::group_e::history::OwnedCarriers;
 use rw_post::severe::{self, ColumnState, plane_index};
 use rw_post::surface::SurfaceField;
 use rw_soundings::analysis::{self, AnalysisOpts};
-use rw_soundings::input;
+use rw_soundings::{cape, input};
 use rw_soundings::store::{RawColumn, Sfc};
 use rustwx_sounding::SoundingMetadata;
 use std::path::PathBuf;
 use wrf_core::met::thermo::cape_cin_lfc_el_core;
+
+/// The column of cell `i` with the surface row the map and the file of an ordinary grid start from: PSFC and the 2 m dewpoint
+/// at it. A sounding that is read starts at the ground under its own levels instead (tests/surface_row.rs); what is held here
+/// is that one column gives one parcel, so all three are handed the same row.
+fn at_psfc(grid: &input::WrfGrid, i: usize) -> RawColumn {
+    let c = grid.column((i % grid.nx) as f64, (i / grid.nx) as f64);
+    RawColumn { sfc: Sfc { psfc_hpa: grid.ps[i] / 100.0, td2_c: grid.td2(i), ..c.sfc }, ..c }
+}
+
+/// Whether the maps of the frame start from its lowest level's pressure.
+fn is_fine(f: &wrf_core::WrfFile) -> bool {
+    f.global_attr_f64("DX").is_ok_and(wrf_core::ground::starts_from_lowest_level)
+}
+
+/// The column of cell `i` with the surface row the map has: on a fine grid the sounding's own as it is read.
+fn as_the_map_has_it(f: &wrf_core::WrfFile, grid: &input::WrfGrid, i: usize) -> RawColumn {
+    if is_fine(f) { grid.column((i % grid.nx) as f64, (i / grid.nx) as f64) } else { at_psfc(grid, i) }
+}
+
+/// The committed frame as a 1 km grid's: its DX attribute (classic netCDF: name, one float) written over in a copy.
+fn as_a_1_km_grid(name: &str) -> PathBuf {
+    let mut bytes = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/iowa_20260728_06z.nc")).unwrap();
+    let head = [&2u32.to_be_bytes()[..], b"DX\0\0", &5u32.to_be_bytes(), &1u32.to_be_bytes()].concat();
+    let at = bytes.windows(head.len()).position(|w| w == head).expect("DX is one float") + head.len();
+    bytes[at..at + 4].copy_from_slice(&1000.0f32.to_be_bytes());
+    let path = std::env::temp_dir().join(format!("rw-soundings-{name}-{}.nc", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
 
 /// (map, sounding, file) for each of sb, ml, mu: CAPE then CIN, per column.
 struct Three {
@@ -36,8 +68,10 @@ fn three(path: &std::path::Path, every: usize) -> Vec<Three> {
     let a = rw_post::group_a_cpu(&mut frame).unwrap();
     let surf = |s: SurfaceField| &a.surface[s as usize * n..(s as usize + 1) * n];
     let v = &owned.vars;
+    let ground: Vec<f32> = f.ground_pressure(0).unwrap().iter().map(|p| *p as f32).collect();
+    assert!(is_fine(&f) || ground == v["PSFC"], "an ordinary grid starts from PSFC");
     let state = ColumnState::from_shared(
-        &a.state, &v["HGT"], &v["PSFC"], surf(SurfaceField::T2), &v["Q2"], surf(SurfaceField::ShelterPressure), &v["U10"], &v["V10"],
+        &a.state, &v["HGT"], &ground, surf(SurfaceField::T2), &v["Q2"], surf(SurfaceField::ShelterPressure), &v["U10"], &v["V10"],
     );
     let file = severe::compute_cpu(&state).unwrap();
     let file = |name: &str, i: usize| f64::from(file.planes[plane_index(name).unwrap() * n + i]);
@@ -45,7 +79,7 @@ fn three(path: &std::path::Path, every: usize) -> Vec<Three> {
     let grid = input::wrf_grid(&f, path, 0).unwrap();
     let mut out: Vec<Three> = ["sbcape", "sbcin", "mlcape", "mlcin", "mucape", "mucin"].map(|name| Three { name, rows: vec![] }).into();
     for i in (0..n).step_by(every) {
-        let raw = grid.column((i % f.nx) as f64, (i / f.nx) as f64);
+        let raw = as_the_map_has_it(&f, &grid, i);
         let a = analysis::analyze(analysis::to_column(&raw, SoundingMetadata::default()).unwrap(), &AnalysisOpts::default()).unwrap();
         for (k, parcel) in [&a.prof.sfcpcl, &a.prof.mlpcl, &a.prof.mupcl].into_iter().enumerate() {
             for (c, sounding) in [parcel.bplus, parcel.bminus].into_iter().enumerate() {
@@ -63,8 +97,36 @@ fn the_map_the_sounding_and_the_file_lift_one_parcel() {
     let given = std::env::var("RW_PARCEL_WRFOUT").ok();
     let path = given.as_ref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/iowa_20260728_06z.nc"));
     let every = std::env::var("RW_PARCEL_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    one_parcel(&path, every);
+}
+
+/// THE BREAKAGE THIS PREVENTS: on a 111 m grid the sounding started at the ground under its levels and the map at PSFC: 11 to
+/// 12 J/kg of surface CAPE apart on average, up to 630 in a storm. The map and the sounding are now one number, not near.
+#[test]
+fn on_a_fine_grid_all_three_start_at_the_ground_under_the_levels() {
+    let path = as_a_1_km_grid("one-parcel");
+    one_parcel(&path, 1);
+    for t in three(&path, 1) {
+        let apart = t.rows.iter().filter(|r| r[0].is_finite() && r[1].is_finite()).map(|r| (r[0] - r[1]).abs()).fold(0.0, f64::max);
+        assert!(apart < 1e-3, "{}: the map and the sounding are {apart} J/kg apart", t.name);
+    }
+    let f = wrf_core::WrfFile::open(&path).unwrap();
+    let grid = input::wrf_grid(&f, &path, 0).unwrap();
+    let ground = f.ground_pressure(0).unwrap();
+    let moved = ground.iter().zip(&grid.ps).map(|(g, p)| (g - p).abs()).fold(0.0, f64::max);
+    assert!(moved > 1.0, "PSFC and the pressure at the ground are one here, so nothing was tried");
+    // The column store's planes are the map's.
+    let store = path.with_extension("wcol");
+    rw_soundings::columns::write_file(&store, &grid, "d01", "det", 1_785_218_400, 16, true, &input::RunInfo::default()).unwrap();
+    let map = wrf_core::getvar(&f, "sbcape", Some(0), &wrf_core::ComputeOpts::default()).unwrap().data;
+    let planes = cape::planes(&grid.p, &grid.t, &f.qvapor(0).unwrap(), &f.height_agl(0).unwrap(), &ground, &grid.t2, &grid.q2, ground.len(), grid.nz).unwrap();
+    assert_eq!(planes.sbcape.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), map.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    let _ = (std::fs::remove_file(&store), std::fs::remove_file(&path));
+}
+
+fn one_parcel(path: &std::path::Path, every: usize) {
     let mut failed = vec![];
-    for t in three(&path, every) {
+    for t in three(path, every) {
         let mean = |k: usize| {
             let v: Vec<f64> = t.rows.iter().map(|r| r[k]).filter(|x| x.is_finite()).collect();
             v.iter().sum::<f64>() / v.len().max(1) as f64
@@ -84,6 +146,30 @@ fn the_map_the_sounding_and_the_file_lift_one_parcel() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// What the surface row's own pressure does to the numbers of a click on a 3 km grid: little, and never a lost level.
+#[test]
+fn the_ground_under_the_levels_moves_a_3_km_click_by_little() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/iowa_20260728_06z.nc");
+    let f = wrf_core::WrfFile::open(&path).unwrap();
+    let grid = input::wrf_grid(&f, &path, 0).unwrap();
+    let read = |raw: &RawColumn| {
+        let column = analysis::to_column(raw, SoundingMetadata::default()).unwrap();
+        assert_eq!(column.len(), grid.nz + 1);
+        let a = analysis::analyze(column, &AnalysisOpts::default()).unwrap();
+        [a.prof.sfcpcl.bplus, a.prof.mlpcl.bplus, a.prof.mupcl.bplus, a.prof.sfcpcl.lclhght, a.derived.srh1km]
+    };
+    let n = grid.nx * grid.ny;
+    let mut largest = [0.0_f64; 5];
+    for i in 0..n {
+        let (new, old) = (read(&grid.column((i % grid.nx) as f64, (i / grid.nx) as f64)), read(&at_psfc(&grid, i)));
+        for (most, (a, b)) in largest.iter_mut().zip(new.iter().zip(&old)) {
+            *most = most.max((a - b).abs());
+        }
+    }
+    println!("largest moves: SBCAPE {:.1}, MLCAPE {:.1}, MUCAPE {:.1} J/kg, LCL {:.1} m, 0-1 km helicity {:.2} m2/s2", largest[0], largest[1], largest[2], largest[3], largest[4]);
+    assert!(largest[..3].iter().all(|x| *x < 25.0) && largest[3] < 10.0 && largest[4] < 1.0, "{largest:?}");
 }
 
 /// The fixed-layer significant tornado parameter a click prints is the one of the map under it, and of the ensemble
@@ -107,8 +193,9 @@ fn a_click_reads_the_maps_tornado_parameter_at_capped_cells() {
     let a = rw_post::group_a_cpu(&mut frame).unwrap();
     let surf = |s: SurfaceField| &a.surface[s as usize * n..(s as usize + 1) * n];
     let v = &owned.vars;
+    let ground: Vec<f32> = f.ground_pressure(0).unwrap().iter().map(|p| *p as f32).collect();
     let state = ColumnState::from_shared(
-        &a.state, &v["HGT"], &v["PSFC"], surf(SurfaceField::T2), &v["Q2"], surf(SurfaceField::ShelterPressure), &v["U10"], &v["V10"],
+        &a.state, &v["HGT"], &ground, surf(SurfaceField::T2), &v["Q2"], surf(SurfaceField::ShelterPressure), &v["U10"], &v["V10"],
     );
     let file = severe::compute_cpu(&state).unwrap();
     let file = file.plane("stp").unwrap();
@@ -121,7 +208,7 @@ fn a_click_reads_the_maps_tornado_parameter_at_capped_cells() {
         if !stp[i].is_finite() {
             continue;
         }
-        let raw = grid.column((i % f.nx) as f64, (i / f.nx) as f64);
+        let raw = as_the_map_has_it(&f, &grid, i);
         let a = analysis::analyze(analysis::to_column(&raw, SoundingMetadata::default()).unwrap(), &AnalysisOpts::default()).unwrap();
         let three = [f64::from(stp[i]), a.derived.stp_fixed, f64::from(file[i])];
         worst = worst.max((three[0] - three[1]).abs());

@@ -16,6 +16,10 @@ forecast, so a slower release was found by the people who ran it. One launcher f
 names what is missing leave nothing to copy.
 
 Standard library only: it runs before anything of the package is trusted.
+
+For an archive-backed card leg set GPUWM_BRIDGE_DIR to the staged directory and
+GPUWM_GATE_NATIVE_ARCHIVE to its ZIP. The gate verifies the files before stamping
+the log. A source build without an archive supplies no proof for a native carry.
 """
 from __future__ import annotations
 
@@ -24,11 +28,13 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import socket
 import statistics
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 LEG_SCHEMA = "arwen.gate-leg.v1"
@@ -79,6 +85,45 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def native_stamp(env: dict) -> str:
+    """The archive line gate_carry reads in the host log, or an explicit non-archive build."""
+    archive = env.get("GPUWM_GATE_NATIVE_ARCHIVE")
+    if not archive:
+        return "natives: no archive declared"
+    path = Path(archive)
+    if not env.get("GPUWM_BRIDGE_DIR") or not re.fullmatch(r"[\w.+-]+\.zip", path.name):
+        raise LegRefused("a card archive needs GPUWM_BRIDGE_DIR and a ZIP name without spaces")
+    root = Path(env["GPUWM_BRIDGE_DIR"]).resolve()
+    try:
+        with path.open("rb") as raw, zipfile.ZipFile(raw) as bundle:
+            members = [item.filename for item in bundle.infolist() if not item.is_dir()]
+            if not members or len(set(members)) != len(members):
+                raise LegRefused("the card archive is empty or repeats a member")
+            for name in members:
+                installed = root / name
+                if ("\\" in name or not installed.resolve().is_relative_to(root)
+                        or installed.relative_to(root).as_posix() != name or not installed.is_file()):
+                    raise LegRefused(f"no staged card archive member {name}")
+                with installed.open("rb") as local, bundle.open(name) as expected:
+                    for block in iter(lambda: expected.read(1 << 20), b""):
+                        if local.read(len(block)) != block:
+                            raise LegRefused(f"staged {name} differs from {path.name}")
+                    if local.read(1):
+                        raise LegRefused(f"staged {name} differs from {path.name}")
+            for key, value in env.items():
+                if key.startswith("GPUWM_") and key.endswith("_BRIDGE") and value:
+                    target = Path(value).resolve()
+                    if not target.is_relative_to(root) or target.relative_to(root).as_posix() not in members:
+                        raise LegRefused(f"{key} points outside the declared card archive")
+            raw.seek(0)
+            digest = hashlib.sha256()
+            for block in iter(lambda: raw.read(1 << 20), b""):
+                digest.update(block)
+    except (OSError, zipfile.BadZipFile) as error:
+        raise LegRefused(f"cannot verify card archive {path.name}: {error}") from error
+    return f"natives archive {path.name} sha256 {digest.hexdigest()}"
 
 
 def listed(path: Path) -> list[str]:
@@ -158,6 +203,8 @@ def run_leg(args) -> int:
         command += ["-n", str(args.workers), "--dist", "loadfile"]
     started = utc()
     with open(log, "wb") as handle:
+        handle.write((native_stamp(env) + "\n").encode())
+        handle.flush()
         code = subprocess.run([*command, *files], cwd=tree, env=env, stdout=handle, stderr=subprocess.STDOUT).returncode
     if code not in (0, 1) or not junit.is_file():
         print(log.read_text(encoding="utf-8", errors="replace")[-3000:])
@@ -199,17 +246,27 @@ def speed_verdict(before: list[float], now: list[float], *, limit: float = SPEED
     old, new = statistics.median(before), statistics.median(now)
     ratio = new / old
     return {"before_s_per_fh": round(old, 3), "now_s_per_fh": round(new, 3), "ratio": round(ratio, 4),
-            "limit": limit, "within": round(ratio, 4) <= limit}
+            "limit": limit, "within": round(ratio, 4) <= limit,
+            "overlap": max(min(before), min(now)) <= min(max(before), max(now))}
 
 
 def speed_sentence(record: dict) -> str:
     """The line the release notes carry."""
+    if "no_figure" in record:
+        reason = record["no_figure"]
+        if (not isinstance(reason, str) or not reason.strip() or "%" in reason
+                or len(reason.splitlines()) != 1):
+            raise LegRefused("Give a one-line reason without a percentage for --no-figure")
+        return f"Speed comparison omitted (no figure, {reason.strip()})."
     case = record["case"]
     change = (record["ratio"] - 1) * 100
-    how = "as fast as" if abs(change) < 0.5 else f"{abs(change):.1f} % {'slower' if change > 0 else 'faster'} than"
-    return (f"Speed: {record['now_s_per_fh']:g} seconds per forecast hour on a {case['nx']} x {case['ny']} x {case['nz']} "
-            f"grid at {case['dx_m'] / 1000:g} km (one {record['card']['name']}), {how} {record['before']['version']} "
-            f"({record['before_s_per_fh']:g}) on the same card.")
+    if record.get("overlap") or abs(change) < 0.5:
+        how = "takes as long as"
+    else:
+        how = f"takes {abs(change):.1f} % {'more' if change > 0 else 'less'} time per forecast hour than"
+    return (f"On a {case['nx']} x {case['ny']} x {case['nz']} grid at {case['dx_m'] / 1000:g} km "
+            f"(one {record['card']['name']}), this release {how} {record['before']['version']} "
+            f"({record['now_s_per_fh']:g} versus {record['before_s_per_fh']:g} seconds per forecast hour).")
 
 
 def run_speed(args) -> int:
@@ -218,6 +275,9 @@ def run_speed(args) -> int:
     if verdict.exists():
         raise LegRefused(f"gate_legs: {verdict} exists; each attempt keeps its own folder")
     out.mkdir(parents=True, exist_ok=True)
+    reason = getattr(args, "no_figure", None)
+    if reason is not None:
+        speed_sentence({"no_figure": reason})  # reject an empty reason before running either arm
     config = Path(args.config).resolve()
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("GPUWM_WRF_EXACT") and key != "GPUWM_NUMERICS"}
@@ -236,6 +296,11 @@ def run_speed(args) -> int:
     # One untimed run each first: the first run of a build on a card compiles its kernels.
     order = ["before", "now"] + ["before", "now", "now", "before"] * args.repeats
     walls, facts = {"before": [], "now": []}, {}
+    # Load is machine-wide, so compare it with all online processors, even
+    # when this launcher has a smaller affinity mask. Keep every timing for
+    # the regression gate, including a pair too busy for a public claim.
+    loads = []
+    processors = os.cpu_count()
     for number, arm in enumerate(order):
         run = out / f"run-{number:02d}-{arm}"
         _go(arms[arm], ["go", str(config), "--prepared-root", str(prepared[arm]), "--geog-root", args.geog_root,
@@ -251,6 +316,10 @@ def run_speed(args) -> int:
         facts[arm] = report["run"]
         if number >= 2:
             walls[arm].append(report["s_per_fh"])
+            try:
+                loads.append(os.getloadavg()[0])
+            except (AttributeError, OSError):
+                pass  # --no-figure remains available on systems without load averages
         print(f"{arm} {report['run']['version']}: {report['s_per_fh']} s per forecast hour"
               + ("" if number >= 2 else " (warm-up, not counted)"), flush=True)
         for frame in run.rglob("wrfout_*"):
@@ -268,12 +337,16 @@ def run_speed(args) -> int:
     if grid != facts["before"]["grid"] or facts["now"]["dt_s"] != facts["before"]["dt_s"]:
         raise LegRefused("gate_legs: the two releases ran different grids or time steps; that is no comparison: "
                          f"{facts['before']['grid']} at {facts['before']['dt_s']} s, {grid} at {facts['now']['dt_s']} s")
+    if reason is None and processors and loads and max(loads) > processors:
+        reason = f"one-minute load reached {max(loads):g} on {processors} logical processors"
+    if reason is not None:
+        record["no_figure"] = reason.strip()
     record["sentence"] = speed_sentence(record)
     verdict.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     print(record["sentence"])
     print(verdict)
     if not record["within"]:
-        print(f"STOP: {(record['ratio'] - 1) * 100:.1f} % slower than {record['before']['version']}; the limit is "
+        print(f"STOP: {(record['ratio'] - 1) * 100:.1f} % more time than {record['before']['version']}; the limit is "
               f"{(record['limit'] - 1) * 100:g} %")
     return 0 if record["within"] else 1
 
@@ -281,6 +354,7 @@ def run_speed(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     actions = parser.add_subparsers(dest="command", required=True)
+    actions.add_parser("native-stamp", help="verify the staged archive and print its GPU shard log line")
     run = actions.add_parser("run", help="run the strict or the fast leg and write its verdict")
     run.add_argument("--leg", choices=sorted(LEGS), required=True)
     run.add_argument("--out", required=True)
@@ -293,6 +367,8 @@ def main(argv=None) -> int:
     speed.add_argument("--before", required=True, metavar="GPUWM", help="gpuwm of the last release")
     speed.add_argument("--now", required=True, metavar="GPUWM", help="gpuwm of the wheels being released")
     speed.add_argument("--geog-root", required=True)
+    speed.add_argument("--no-figure", metavar="REASON",
+                       help="withhold the public timing for this reason, keeping both runs and the slowdown check")
     speed.add_argument("--data-dir", help="the case's downloaded files")
     speed.add_argument("--repeats", type=int, default=1, help="rounds of before, now, now, before (default 1)")
     speed.add_argument("--revision", help="the commit --now was built from (default: the tree's)")
@@ -300,6 +376,9 @@ def main(argv=None) -> int:
     speed.add_argument("--python")
     speed.add_argument("--out", required=True)
     args = parser.parse_args(argv)
+    if args.command == "native-stamp":
+        print(native_stamp(os.environ))
+        return 0
     return {"run": run_leg, "speed": run_speed}[args.command](args)
 
 

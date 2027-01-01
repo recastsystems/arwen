@@ -491,7 +491,7 @@ def execute_initialized_member_execution(inputs, node, request, collector, *, ev
                                          device_scope=None, native_runner=None, lease_factory=None,
                                          progress_callback=None, validation_callback=None,
                                          output_metadata=None, model_factory=None,
-                                         step_observer=None, on_decline=None):
+                                         step_observer=None, on_decline=None, on_lost=None):
     """Run admitted waves, or decline before mutation for the ordinary path.
 
     ``ordinary_executor`` receives a single original prepared member, global
@@ -505,6 +505,9 @@ def execute_initialized_member_execution(inputs, node, request, collector, *, ev
     the wave's own allocations are returned and the retained ordinary source
     is verified unchanged. ``on_decline`` receives the reasons of every
     decline. ``step_observer`` follows the pack that holds the first member.
+    ``on_lost``, where the caller can run every member by itself afterwards,
+    receives the sentence of a pack that lost stability; without it that ends
+    the run.
     """
     request = EnsembleRequest.from_mapping(request)
     def decline(*reasons):
@@ -623,6 +626,24 @@ def execute_initialized_member_execution(inputs, node, request, collector, *, ev
         print("ensemble: the native member pack declined and every member runs through "
               f"the ordinary runner: {declined.reason}", file=sys.stderr, flush=True)
         return decline(declined.reason)
+    except Exception as error:
+        from gpuwm.stability_retry import pack_goes_on_alone
+        if on_lost is None or not pack_goes_on_alone(error, collector):
+            raise
+        lost = str(error)
+    else:
+        lost = None
+    if lost is not None:
+        # The retained root is as it was initialized: a pack steps copies. Every member begins again by its own runner.
+        from gpuwm.ensemble.step_back import packs_members_back
+        for lease in leases.values():
+            lease.require_unchanged()
+        said = (f"a pack of members lost stability ({lost}); every member begins again by itself, and takes shorter steps "
+                "where its own state is lost")
+        print(f"ensemble: {said}", file=sys.stderr, flush=True)
+        packs_members_back(collector, plan.global_member_ids, observer=progress_callback, reason=said)
+        on_lost(said)
+        return None
     records = [{"batch": batch.receipt(), "global_member_ids": [plan.global_member_ids[slot] for slot in batch.member_indices],
                 "result": result} for batch, result in results]
     if any(not isinstance(row["result"], dict) or row["result"].get("status") != "PASS" for row in records):
@@ -733,6 +754,8 @@ def make_automatic_prepared_executor(runner, *, request, collector, output_direc
             if initialized_member_binding is not None:
                 initialized_member_binding(inputs=inputs, model=model, node=node,
                     member_id=first_id, seed=first_seed, prepared_member=first_source)
+            if admission is not None:
+                return None                     # decided in the first attempt; this one goes on after it on shorter steps
             reasons = _fallback_reasons(inputs, node, request, roster=member_roster,
                 input_provider=input_provider, stochastic_enabled=stochastic_enabled,
                 require_member_sources=False)
@@ -797,13 +820,16 @@ def make_automatic_prepared_executor(runner, *, request, collector, output_direc
                     "fallback": "ordinary_member_runner", "fallback_reasons": list(reasons),
                     "first_member_id": first_id, "first_member_seed": first_seed,
                     "member_bootstraps": bootstrap_receipts}
+            def lost(said):
+                declined((said,))
+                admission["lost_stability"] = said
             completed_native = execute_initialized_member_execution(inputs, node, request, collector,
                 evidence=sample, card_bootstraps=additional, roster=member_roster,
                 input_provider=input_provider, ordinary_executor=ordinary, initializer=initializer,
                 stochastic_enabled=stochastic_enabled, array_module=array_module,
                 device_scope=device_scope, model_factory=model_factory, lease_factory=lease_factory,
                 native_runner=native_runner, progress_callback=observer, output_metadata=output_metadata,
-                step_observer=step_observer, on_decline=declined)
+                step_observer=step_observer, on_decline=declined, on_lost=lost)
             if completed_native is not None:
                 admission = dict(completed_native["admission"], member_bootstraps=bootstrap_receipts)
                 completed_native["admission"] = admission

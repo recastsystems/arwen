@@ -86,10 +86,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
-        # Three disjoint shards of the selection on each system (tools/battery/run_stage1.py --shard, dealt by the
+        # Five disjoint shards of the selection on each system (tools/battery/run_stage1.py --shard, dealt by the
         # recorded seconds in tools/battery/stage1_file_seconds.json): every public ci run from 3.0.12 to 3.0.19
-        # cancelled the single ubuntu job at its 300-minute limit before the selection ended.
-        shard: ["1/3", "2/3", "3/3"]
+        # cancelled the single ubuntu job at its 300-minute limit before the selection ended. Three until 3.1.4; five
+        # since the Windows leg builds our Rust libraries (59 min there, public ci 52830427603) and runs what needs them.
+        shard: ["1/5", "2/5", "3/5", "4/5", "5/5"]
+        # The declared floor. The newest released Python runs the same selection on ubuntu (the last five rows of
+        # include). THE BREAKAGE THIS PREVENTS: 3.1.4 stopped a child fed by its parent's strip on 3.11 alone, and
+        # nothing here would have shown a stop on a newer one.
+        python: ["3.11"]
         include:
           # Four on both legs: the hosted runners have 4 vCPU. The ubuntu leg ran two until 3.0.14; with two it was
           # cancelled at its 300-minute limit at [ 96%] in public ci 48102746724. The memory-heavy files run alone
@@ -102,6 +107,11 @@ jobs:
             workers: 4
             numpy: "2.2.6"
             platform: windows
+          - {os: ubuntu-24.04, python: "3.15", shard: "1/5", workers: 4, numpy: "2.6.0", platform: linux}
+          - {os: ubuntu-24.04, python: "3.15", shard: "2/5", workers: 4, numpy: "2.6.0", platform: linux}
+          - {os: ubuntu-24.04, python: "3.15", shard: "3/5", workers: 4, numpy: "2.6.0", platform: linux}
+          - {os: ubuntu-24.04, python: "3.15", shard: "4/5", workers: 4, numpy: "2.6.0", platform: linux}
+          - {os: ubuntu-24.04, python: "3.15", shard: "5/5", workers: 4, numpy: "2.6.0", platform: linux}
     runs-on: ${{ matrix.os }}
     # Stage 1 on the two-worker ubuntu runner took just over 120 min at 2.9.0 (public ci run 38684507300 was
     # cancelled at 99% with no failure), so the bound became 180. It outgrew 180 too: the 3.0.10 push run
@@ -112,7 +122,7 @@ jobs:
     # files run test by test (tools/battery/stage1_by_test_files.txt) and ubuntu runs four workers, which is meant
     # to bring both legs under 200 min; the bound stays at 300 so a slow runner day is not a red.
     # It did not: every run from 3.0.12 to 3.0.19 (public ci 50659329589: native build 38 min, by-test pass 84,
-    # by-file pass past 168 at [ 99%]) cancelled the ubuntu leg at 300, so the legs run as three shards each.
+    # by-file pass past 168 at [ 99%]) cancelled the ubuntu leg at 300, so the legs run in shards.
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -122,26 +132,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - name: install matching editable packages from this checkout
         run: python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]" numpy==${{ matrix.numpy }}
+      # Both systems. THE BREAKAGE THIS PREVENTS: up to 3.1.4 the Windows leg built none of our Rust libraries, so nothing
+      # hosted ran the Python side of them on Windows, and 3,741 tests of one shard were red for their absence.
       - uses: ./.github/actions/build-native
-        if: matrix.platform == 'linux'
-      # Every staged table and static asset is pin-checked by rw_fetch (its
-      # hash and asset commands) since 2.8.9, not by Python, and this Windows
-      # leg builds no other natives: without a fetcher fetch-tables refused
-      # every table (exit 2) and stopped the job before Stage 1, and 58
-      # staging cases in six Stage 1 files refused the same way. The leg
-      # builds the fetcher alone, outside the tree, and names it by
-      # GPUWM_RW_FETCH to the staging step and to Stage 1, the way a Windows
-      # install's bridge bundle carries rw_fetch.exe.
-      - name: the table fetcher for the leg that builds no natives
-        if: matrix.platform == 'windows'
-        run: |
-          rustup toolchain install 1.94.0 --profile minimal
-          cd tools/rustwx && rustup run 1.94.0 cargo build --release --locked --offline -p rw-fetch
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/rw-fetch-target
       # Thompson validation checks the declared table pins before preparation.
       # The large freezeH2O table is fetched separately from the companion;
       # this command keeps matching staged files and verifies downloads.
@@ -149,25 +145,24 @@ jobs:
         run: python -m gpuwm.cli fetch-tables
         env:
           GPUWM_NO_LOCAL_GPU: "1"
-          GPUWM_RW_FETCH: ${{ matrix.platform == 'windows' && format('{0}/rw-fetch-target/release/rw_fetch.exe', runner.temp) || '' }}
       # The release Stage 1 list, publication files and CI selection controls
       # run together. Its maintained census guards detect lost file coverage.
-      # Linux runs the full list and all Python/native integration. Windows
-      # excludes only the annotated native-dependent entries and retains the
-      # publication/CI controls, with the table fetcher above as its one
-      # native; the separate Windows native Rust job remains.
+      # Both systems run the full list and all Python/native integration, but
+      # for the files the native list marks [linux only]: they build a C++
+      # library Python on Windows cannot load. The separate Windows native Rust
+      # job remains.
       # The extra static marker exclusion is accounted for by the separate
       # static_qualification job, which executes and reports those exact tests.
       - name: the CPU-runnable estate
         run: |
           python tools/battery/run_stage1.py --manifest tools/battery/stage1_files.txt \
             --native-manifest tools/battery/stage1_native_files.txt --platform ${{ matrix.platform }} --minimum 389 --shard ${{ matrix.shard }} -- \
-            -q -p no:cacheprovider -n ${{ matrix.workers }} --dist loadfile \
+            -q -p no:cacheprovider -p tools.battery.time_limit -n ${{ matrix.workers }} --dist loadfile \
+            --durations=40 --durations-min=60 \
             -m "not gpu and not slow and not network and not static_platform_qualification" \
             --junitxml="$RUNNER_TEMP/stage1.xml" --basetemp="$RUNNER_TEMP/b"
         env:
           GPUWM_NO_LOCAL_GPU: "1"
-          GPUWM_RW_FETCH: ${{ matrix.platform == 'windows' && format('{0}/rw-fetch-target/release/rw_fetch.exe', runner.temp) || '' }}
 
   oracles:
     strategy:
@@ -216,7 +211,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Windows took 59 min for 3.1.2 and was cancelled at 120 for 3.1.4 with no failure: that runner built at half the
+    # speed (public ci 52830427603, prebuild 131 s against 72 s, fingerprints 2,197 s against 1,105 s).
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

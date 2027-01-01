@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sys
 from pathlib import Path
 from dataclasses import dataclass
 from functools import lru_cache
@@ -85,7 +86,9 @@ def _windows_basic_info():
 def _revision(handle) -> FileRevision:
     info = os.fstat(handle.fileno())
     changed = info.st_ctime_ns
-    reusable = bool(info.st_ino)
+    # An open descriptor survives an unlink. On coarse clocks the change
+    # time can still equal the writer's stamp after the last name is gone.
+    reusable = bool(info.st_ino and info.st_nlink)
     if os.name == "nt":
         # st_ctime is creation time on Windows. FILE_BASIC_INFO.ChangeTime
         # observes metadata changes, including restoration of LastWriteTime.
@@ -191,6 +194,36 @@ def open_publication_file(path):
         raise
 
 
+def _watch_writes(handle):
+    """Watch the inode through the rename, including writes within one ctime tick."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None)
+        watch = libc.inotify_add_watch
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    except (AttributeError, OSError):
+        return None
+    if fd < 0:
+        return None
+    # IN_MODIFY watches the bytes. IN_ATTRIB would also fire on harmless
+    # hard links, and the rename itself can change the file's ctime.
+    if watch(fd, os.fsencode(f"/proc/self/fd/{handle.fileno()}"), 0x00000002) < 0:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _write_seen(fd):
+    # Treat any event (including queue overflow) as a reason to recheck.
+    try:
+        os.read(fd, 4096)
+    except BlockingIOError:
+        return False
+    return True
+
+
 class PublicationFile:
     """Own the validated file until its publication and digest complete."""
 
@@ -199,7 +232,9 @@ class PublicationFile:
         self.handle = open_publication_file(path)
         #: The receipt's digest of this file, once taken (bind_digest).
         self.proof = None
+        self._watch = None
         try:
+            self._watch = _watch_writes(self.handle)
             self.written = _revision(self.handle)
             self.check_validated()
         except BaseException:
@@ -226,7 +261,10 @@ class PublicationFile:
         if (not _same_content(current, self.written)
                 or not _address_matches(self.path, self.written)):
             raise _changed(self.path)
-        if self.proof is not None and current != self.proof.revision:
+        # A rewrite can restore mtime without ever moving ctime. Where
+        # there is no event source, verify the bytes before publication.
+        if self.proof is not None and (self._watch is None or _write_seen(self._watch)
+                                       or current != self.proof.revision):
             self._bytes_still_hashed(self.path)
 
     def published(self, path, *, allow_missing=False):
@@ -266,7 +304,8 @@ class PublicationFile:
             if allow_missing and not os.path.lexists(path):
                 return _revision(self.handle)
             raise _changed(path, "the address stopped naming the validated file")
-        if self.proof is not None and latest != current:
+        if self.proof is not None and (latest != current
+                                       or (self._watch is not None and _write_seen(self._watch))):
             # The change time moved after this rename (another program's
             # link to the published name, the record's case): accept it
             # only with the bytes the receipt hashed.
@@ -274,6 +313,9 @@ class PublicationFile:
         return revision
 
     def close(self):
+        if self._watch is not None:
+            os.close(self._watch)
+            self._watch = None
         self.handle.close()
 
 

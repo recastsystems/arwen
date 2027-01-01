@@ -117,7 +117,7 @@ def test_ring_save_slots_are_priced_for_every_scheme(mp):
     not only for the three a GPU fixture exists for.  A scheme priced
     short allocates ``mp_ring_save_*`` buffers behind the allocation gate
     on its first guarded call."""
-    from gpuwm.core.physics_inventory import (ring_guard_row,
+    from gpuwm.core.physics_inventory import (ring_guard_row, ring_kept_fields,
                                               spec_zone_ring_save_slots)
 
     cfg = RunConfig(nx=9, ny=8, nz=40, dx=1000.0, dy=1000.0, ztop=10000.0,
@@ -125,6 +125,9 @@ def test_ring_save_slots_are_priced_for_every_scheme(mp):
                     specified=True)
     slots = spec_zone_ring_save_slots(cfg)
     row = ring_guard_row(mp)
+    # Fast SBM's launches leave its bins in the ring as they are: no copy of those.
+    assert bool(ring_kept_fields() & set(row["state_fields"])) == (mp == 30)
+    row["state_fields"] = [name for name in row["state_fields"] if name not in ring_kept_fields()]
     # This geometry (9 x 8, sz = 1) has all four ring edges non-empty, so
     # every captured array is priced exactly four times.
     edges = 4

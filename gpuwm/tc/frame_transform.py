@@ -218,5 +218,5 @@ def relocate_frame(*,library,input_directory,output_directory,valid_time,
         output_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
         stage_wall_seconds=stages,total_wall_seconds=time.perf_counter()-started,
         timing='host wall; asynchronous dispatch stages finish at required publication download; no timing-only synchronization')
-    (Path(output_directory)/'tc-transform.json').write_text(json.dumps(receipt,indent=2,allow_nan=False)+'\n')
+    (Path(output_directory)/'tc-transform.json').write_text(json.dumps(receipt,indent=2,allow_nan=False)+'\n', encoding="utf-8")
     return manifest,receipt

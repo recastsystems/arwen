@@ -257,12 +257,14 @@ def _child(tmp_path, monkeypatch, *, table="", lon=-90.0, **options):
 
 
 def test_a_child_fetches_the_tiles_under_itself(tmp_path, monkeypatch, fetched):
-    from gpuwm.offline_child_geography import child_geography_note, stage_child_geography
+    from gpuwm.offline_child_geography import _selection_to_fetch, child_geography_note, stage_child_geography
     policy, grid, cfg = _child(tmp_path, monkeypatch)
     root = geog_assets.default_geog_root()
     plan, note = child_geography_note(policy, grid, cfg)
     assert plan.geog_root == root / "regional" and "fetches this child's own tiles first" in note and "MiB" in note
     assert not root.exists() and not fetched    # a plan downloads nothing
+    selection = _selection_to_fetch(policy, grid, cfg)
+    assert geog_area.child_tree(root, selection, grid) is None and not fetched
     lines = []
     assert stage_child_geography(policy, grid, cfg, progress=lines.append).geog_root == root / "regional"
     assert "fetching this child's own tiles" in lines[0]
@@ -270,6 +272,7 @@ def test_a_child_fetches_the_tiles_under_itself(tmp_path, monkeypatch, fetched):
     assert [path.name for path in root.iterdir()] == ["regional"]
     fetched.clear()
     assert stage_child_geography(policy, grid, cfg).geog_root == root / "regional" and not fetched
+    assert geog_area.child_tree(root, selection, grid) == root / "regional" and not fetched
     assert child_geography_note(policy, grid, cfg)[1] == f"geography: this child's tiles are in {root / 'regional'}"
     # What it prevents: the folder holds every dataset's index by now, and a child over other ground took it as whole.
     policy, elsewhere, cfg = _child(tmp_path, monkeypatch, lon=10.0)
@@ -351,6 +354,45 @@ def partly_unpacked(missouri, tmp_path):
     plan, corners = geog_area._footprints(missouri)
     under = geog_area.tiles_under("topo_gmted2010_30s", need.tiles, [corners[1]], margin_cells=0)
     return root, root / under[0]
+
+
+def test_only_the_perimeter_is_projected_to_name_a_missing_tile(missouri, partly_unpacked, monkeypatch):
+    from gpuwm.static.build import HALO
+    from gpuwm.static.lambert import LambertGrid
+
+    root, tile = partly_unpacked
+    tile.unlink()
+    grid = geog_assets.geography_for_run(missouri, footprints=True)["grids"][1]
+    sizes = []
+    project = LambertGrid.ij_to_latlon
+
+    def count(self, x, y):
+        sizes.append(np.broadcast(x, y).size)
+        return project(self, x, y)
+
+    monkeypatch.setattr(LambertGrid, "ij_to_latlon", count)
+    assert geog_area.run_lacks(root, missouri) == {tile.parent.name: [tile.relative_to(root).as_posix()]}
+    assert max(sizes) == 2 * (grid.e_we + grid.e_sn + 4 * HALO - 2)
+
+
+@pytest.mark.parametrize("lat, lon, dx, moved", [
+    (41., -94., 3000., False), (-33., 150., 3000., False), (41., 0., 3000., False),
+    (41., 179.9, 3000., False), (41., -94., 333., True), (87., 20., 27000., False),
+])
+def test_missing_tiles_match_the_full_corner_mesh(lat, lon, dx, moved):
+    from gpuwm.static.build import _DomainSampler
+    from gpuwm.static.lambert import LambertGrid
+
+    grid = LambertGrid(ref_lat=lat, ref_lon=lon, truelat1=np.copysign(30., lat), truelat2=np.copysign(60., lat),
+                       stand_lon=lon, dx=dx, dy=dx, e_we=161, e_sn=145)
+    if moved:
+        grid = grid.translated(13, -7)
+    mesh = _DomainSampler(grid)
+    bounds = geog_area._TileBounds(grid)
+    for dataset in ("topo_gmted2010_30s", "soilgrids/texture_top"):
+        published = geog_area.table(geog_area._archive_of(dataset).filename)
+        expected = geog_area.tiles_under(dataset, published, [(mesh.lat_c, mesh.lon_c)], margin_cells=0)
+        assert expected and geog_area.tiles_under(dataset, published, [bounds], margin_cells=0) == expected
 
 
 def test_a_run_does_not_start_on_a_tree_whose_tiles_are_missing_under_it(missouri, partly_unpacked, fetched):

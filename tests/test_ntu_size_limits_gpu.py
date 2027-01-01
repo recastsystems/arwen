@@ -8,6 +8,8 @@ by its mass and number alone, without a spread of sizes, shows it whole: WRF kee
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -52,3 +54,47 @@ def test_what_is_held_at_a_limit_is_divided_as_wrf_divides_it(monkeypatch):
     print("share over the limit (hail by mass and number, hail with a spread, cloud): strict", strict, "plain", plain)
     assert strict[0] < 0.02 and 0.1 < strict[1] < 0.9, strict      # the last bit decides, and WRF keeps the first kind as hail
     assert all(abs(a - b) < 0.05 for a, b in zip(plain, strict)), (plain, strict)
+
+
+SEARCHES = """
+extern "C" __global__ void searches(const double* activated, const float* a, const float* x, double* xa, double* rc, float* out, const int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float mode[3] = {-1.5f + 0.1f * (i % 7), -0.5f, 0.6f}, wide[3] = {0.6f, 0.7f, 0.9f}, share[3] = {0.5f, 0.3f, 0.2f};
+    for (int m = 0; m < 3; ++m) mode[m] = expf(mode[m]);
+    float radius = 0.0f, low = 0.0f, high = 0.0f, gln = 0.0f;
+    ntu_find_rc0(activated[i], mode, wide, share, radius, xa, rc);
+    if (x[i] < a[i] + 1.0f) ntu_gser(low, a[i], x[i], gln); else ntu_cfg(high, a[i], x[i], gln);
+    out[4 * i] = radius; out[4 * i + 1] = low; out[4 * i + 2] = high; out[4 * i + 3] = (float)ntu_guess_rc(activated[i], xa, rc);
+}
+"""
+
+
+@pytest.mark.parametrize("mode", ["strict", "fast"])
+def test_the_searches_give_the_same_words_however_their_loops_end(monkeypatch, mode):
+    import cupy as cp
+    from gpuwm import numerics
+    from gpuwm.core import ntu, ntu_corrections
+    monkeypatch.setattr(numerics, "mode", lambda: mode)
+    new = ntu.module_source(64)
+    monkeypatch.setattr(ntu_corrections, "loops_end_by_their_condition", lambda source: source)
+    old = ntu.module_source(64)
+    assert old != new
+    # The table of first guesses: the share activated at 25 radii (logarithms) of the size distribution in SEARCHES.
+    radii = np.linspace(-2.5, 5.5, 25)
+    part = lambda x, middle, wide: 0.5 * (1 + math.erf((x - middle) / wide / math.sqrt(2)))
+    share = np.array([0.5 * part(x, -1.2 + 3 * 0.6 ** 2, 0.6) + 0.3 * part(x, -0.5 + 3 * 0.7 ** 2, 0.7)
+                      + 0.2 * part(x, 0.6 + 3 * 0.9 ** 2, 0.9) for x in radii])
+    n, r = 65536, np.random.default_rng(2)
+    given = [cp.asarray(r.uniform(1e-9, 1 - 1e-9, n)), cp.asarray(r.uniform(1, 9, n).astype(np.float32)),
+             cp.asarray(r.uniform(0.01, 20, n).astype(np.float32)),
+             cp.asarray(share), cp.asarray(radii)]
+    out = []
+    for source in (old, new):
+        out.append(cp.full(4 * n, -1, cp.float32))
+        kernel = cp.RawModule(code=source + SEARCHES, options=ntu.MODULE_OPTIONS).get_function("searches")
+        kernel((n // 64,), (64,), (*given, out[-1], np.int32(n)))
+    was, now = (cp.asnumpy(a).view(np.uint32) for a in out)
+    assert np.array_equal(was, now), int((was != now).sum())
+    assert all(len(np.unique(now[k::4])) > n // 8 for k in range(3))
+

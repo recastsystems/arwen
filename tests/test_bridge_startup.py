@@ -147,7 +147,7 @@ def test_bad_release_pin_blocks_loading_and_refresh(folders, monkeypatch, capsys
     _, shared = folders
     cpu = shared / cpu_backend._library_names()[0]
     cpu.touch()
-    platform = "linux-x86_64"
+    platform = "win-x86_64" if cpu.suffix == ".dll" else "linux-x86_64"
     pin = bridge_assets.BinaryPin(CPU, cpu.name, 0, "a" * 64)
     bundle = bridge_assets.BundlePin(platform, "bundle.zip", 1, "b" * 64, (pin,))
     pins = bridge_assets.BridgePins("v1", {platform: bundle})

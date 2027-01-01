@@ -178,14 +178,16 @@ def test_process_sets_gate_a_process_to_the_named_sets(tmp_path):
     assert "wetdep.ls" in both.processes
 
 
-def test_the_packaged_so2_row_is_oxidized_only_by_the_gocart_sulfur_sets():
+def test_packaged_sulfur_rows_include_three_prescribed_oxidants():
     """cams_aq carries SO2 without chemistry; GOCART's sulfur sets oxidize it;
     every set deposits it through Wesely (one row, gated by process_sets)."""
     cams = chem_table.load_sets(["cams_aq"])
     assert "chem.sulfur" not in cams.processes
     assert "so2" in [r.name for r in cams.rows_for("drydep.wesely")]
     lite = chem_table.load_sets(["gocart_lite"])
-    assert [r.name for r in lite.rows_for("chem.sulfur")] == ["so2", "sulf"]
+    assert [r.name for r in lite.rows_for("chem.sulfur") if r.transported] == ["so2", "sulf"]
+    assert [r.name for r in lite.rows_for("chem.sulfur")] == [
+        "so2", "sulf", "backg_oh", "backg_h2o2", "backg_no3"]
     assert [r.name for r in lite.rows_for("drydep.wesely")] == ["so2"]
     assert chem_table.catalog().species["so2"].sets == (
         "gocart_simple", "gocart_lite", "cams_aq")
@@ -224,3 +226,17 @@ def test_arena_order_is_first_appearance_over_sets_then_files(tmp_path):
     _species_file(root, "aaa.json", rows=[_row(name="early", output_name="E")])
     table = chem_table.load_sets(["tracer_test"], root=root)
     assert table.names == ("early", "passive_1", "passive_2")
+
+
+@pytest.mark.usefixtures("catalog_without_oxidants")
+def test_the_packaged_so2_row_is_oxidized_only_by_the_gocart_sulfur_sets():
+    """cams_aq carries SO2 without chemistry; GOCART's sulfur sets oxidize it;
+    every set deposits it through Wesely (one row, gated by process_sets)."""
+    cams = chem_table.load_sets(["cams_aq"])
+    assert "chem.sulfur" not in cams.processes
+    assert "so2" in [r.name for r in cams.rows_for("drydep.wesely")]
+    lite = chem_table.load_sets(["gocart_lite"])
+    assert [r.name for r in lite.rows_for("chem.sulfur")] == ["so2", "sulf"]
+    assert [r.name for r in lite.rows_for("drydep.wesely")] == ["so2"]
+    assert chem_table.catalog().species["so2"].sets == (
+        "gocart_simple", "gocart_lite", "cams_aq")

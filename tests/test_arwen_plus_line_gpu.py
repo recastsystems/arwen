@@ -1,7 +1,7 @@
 """The line "ArWen+ on d01" names the parts that run (gpuwm/core/arwen_plus.py, ``domain_line``).
 
 THE BREAKAGE (30 Dec 2026): an HRRR suite with moist theta was said to take the joined advection.  Its vertical order
-is 5, the joined moist form has the third order only, and every step advected with the ordinary kernels.  A scheme
+was 5, the mapped moist form had the third order only, and every step advected with the ordinary kernels.  A scheme
 with more scalars than a joined launch holds was said to take the joined scalar transport, and nothing said it did not.
 
 Each row steps a small domain twice on the card, asks the launches themselves whether they ran, and compares that with
@@ -25,17 +25,17 @@ IMPLICIT = dict(zadvect_implicit=1)
 #: name: (cloud scheme, settings, the parts that stay ordinary and the word their reason has to hold)
 ROWS = {
     "moist, third order": (10, MOIST, {}),
-    "moist, fifth order, implicit": (10, MOIST | FIFTH | IMPLICIT, {"advection": "v_sca_adv_order = 5"}),
+    "moist, fifth order, implicit": (10, MOIST | FIFTH | IMPLICIT, {}),
     # The joined Runge-Kutta stage advects in the fifth vertical order too (gpuwm.core.rk_stage_fused, 30 Dec 2026).
     "moist, fifth order": (10, MOIST | FIFTH, {"scalar transport": "zadvect_implicit = 0"}),
     "moist, u and v fifth order": (10, MOIST | dict(v_mom_adv_order=5), {}),
     "moist, fifth order, WENO scalars": (10, MOIST | FIFTH | dict(moist_adv_opt=4, scalar_adv_opt=4),
                                          {"advection": "v_sca_adv_order = 5", "scalar transport": "moist_adv_opt = 4"}),
     "moist, scalars fifth order": (10, MOIST | dict(v_sca_adv_order=5) | IMPLICIT,
-                                   {"advection": "v_sca_adv_order = 5", "scalar transport": "v_sca_adv_order = 5"}),
+                                   {"scalar transport": "v_sca_adv_order = 5"}),
     "moist, third order, implicit": (10, MOIST | IMPLICIT, {"scalar transport": "zadvect_implicit = 1"}),
     "moist, WENO scalars": (10, MOIST | dict(moist_adv_opt=4, scalar_adv_opt=4), {"scalar transport": "moist_adv_opt = 4"}),
-    "moist Thompson, fifth order": (8, MOIST | FIFTH | IMPLICIT, {"advection": "v_sca_adv_order = 5"}),
+    "moist Thompson, fifth order": (8, MOIST | FIFTH | IMPLICIT, {}),
     "moist, many scalars": (56, MOIST, {"scalar transport": "scalars (it takes 16)"}),
     "moist, Eta Ferrier": (95, MOIST, {"scalar transport": "mp_physics = 95"}),
     "dry, fifth order, implicit": (10, FIFTH | IMPLICIT, {}),

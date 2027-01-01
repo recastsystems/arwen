@@ -6,17 +6,11 @@ cards, each holding its slab whole.  A domain larger than all its cards
 together fitted neither: one card could stream it while the others stood idle,
 and several cards could not hold it.
 
-Here each card sweeps its own share of ONE tile plan out of the same host
-store.  The tiles of a sweep are independent by construction (each reads the
-store at time t and writes only its own interior), so sharing them out across
-cards changes no arithmetic: every tile is stepped exactly as the one-card
-sweep steps it, from the same window, with the same buffer contents.  What
-cards share is the time-t store and a whole second (shadow) store each card
-writes its interiors into; a ring arena cannot serve here, because it keeps
-time t only for the bands its OWN run overwrites, and a card's tiles read the
-other cards' bands.  After every card has scattered, the shadow is copied home
-once, so the store the forecast's writers and checkpoints read is the store it
-always was.
+Each worker has its own copy-in, compute and copy-out streams. The common
+ring (tilestream.card_ring) protects old-time neighbours on either side of a
+cut. Only a consumer of another card's band or interior waits for its event.
+A full shadow remains available for explicit requests and schemes with
+domain-wide passes. Both modes write only disjoint interiors.
 
 What is the domain's and not a tile's (the random patterns of a stochastic
 member, the increment of an analysis, the analyses a forecast is nudged to) has
@@ -37,6 +31,7 @@ import contextvars
 import time as _time
 from concurrent.futures import ThreadPoolExecutor
 
+from tilestream import card_ring
 from tilestream import driver as _driver
 from tilestream import spec as _spec
 
@@ -81,6 +76,13 @@ def refuse_unsupported(cfg) -> None:
             f"grid_id = {grid} follows firebrands (fs_firebrand_gen_lim = {cfg.fs_firebrand_gen_lim}), which one card moves "
             "for the whole domain.  Stream it on that card ([devices] count = 1), or give each card its own part of the "
             "domain ([tiles] mode = \"off\").")
+
+
+def can_ring(cfg) -> bool:
+    """Whole-domain passes and fire's separate grid still require a full snapshot."""
+    from tilestream import whole_values
+    return not (getattr(cfg, "ifire", 0) or getattr(cfg, "chem_sets", "")
+                or getattr(cfg, "grid_fdda", 0) or whole_values.wanted(cfg))
 
 
 def cards_that_share(cfg, cards) -> tuple:
@@ -153,7 +155,8 @@ class CardsTiledRun:
                  check_geography=True, tile_hook=None, post_step_hook=None,
                  global_keys=(), boundaries=None, boundary_clock=None,
                  balance_edges: bool = False, poison: bool = True,
-                 align_writeback: bool = False, ocean=None):
+                 align_writeback: bool = False, ocean=None, write_mode=None,
+                 host_duplex=False, workspace_factory=None):
         import cupy as cp
 
         from gpuwm.core import wind_windows
@@ -184,7 +187,14 @@ class CardsTiledRun:
         _spec.validate_plan(plan, ny, nx)
         self.specs = plan
         self.plan_size = len(plan)
-        self.shares = shares = share_tiles(len(plan), len(devices))
+        if write_mode not in (None, "ring", "shadow"):
+            raise CardsRefused(f"unknown write mode {write_mode!r} for streaming over cards")
+        use_ring = write_mode != "shadow" and can_ring(cfg)
+        self.write_mode = "ring" if use_ring else "shadow"
+        shares = share_tiles(len(plan), len(devices))
+        if use_ring:
+            shares = card_ring.shares_for(plan, len(devices))
+        self.shares = shares
         #: Plan index -> the card that sweeps it.
         self.tile_devices = {}
         for dev, share in zip(devices, shares):
@@ -192,28 +202,45 @@ class CardsTiledRun:
                 self.tile_devices[index] = dev
         home = _driver._arrays_of(store, None, inventory_fn)
         keys = tuple(global_keys)
-        shadow = _driver._empty_like_store(
-            {name: arr for name, arr in home.items() if name not in keys},
-            poison=poison)
+        fields = {name: arr for name, arr in home.items() if name not in keys}
+        self._exchange = (card_ring.Exchange(plan, shares, nbuffers, fields, nz or cfg.nz)
+                          if use_ring else None)
+        shadow = None if use_ring else _driver._empty_like_store(fields, poison=poison)
         self._home = home
         self._shadow = shadow
         self.runs = []
         try:
             for dev, share in zip(devices, shares):
                 with cp.cuda.Device(dev), wind_windows.building_on(len(self.runs)):
+                    shared = workspace_factory() if workspace_factory is not None else None
+                    factory = tile_state_factory
+                    if shared is not None:
+                        def factory(tc, workspace=shared):
+                            return tile_state_factory(tc, shared=workspace)
+                    take = inventory_fn
+                    if hasattr(take, "worker_inventory"):
+                        take = take.worker_inventory()
                     run = _driver.TiledRun(
                         store, cfg, int(tile_nx), int(tile_ny), int(halo),
                         int(nbuffers), periodic_x=periodic_x,
-                        periodic_y=periodic_y, write_mode="shadow",
-                        shadow=shadow, tile_state_factory=tile_state_factory,
-                        inventory_fn=inventory_fn, nz=nz,
+                        periodic_y=periodic_y, write_mode=self.write_mode,
+                        card_ring=self._exchange.worker(share) if use_ring else None,
+                        host_duplex=host_duplex and use_ring, shared=shared,
+                        shadow=shadow, tile_state_factory=factory,
+                        inventory_fn=take, nz=nz,
                         scalars=None if scalars is None else dict(scalars),
                         geography=geography,
                         check_geography=check_geography and not self.runs,
                         tile_hook=tile_hook, post_step_hook=post_step_hook,
                         global_keys=keys, tile_indices=share,
                         align_writeback=align_writeback, balance_edges=balance_edges,
-                        copy_back=False, outer_domain_step=True, ocean=ocean)
+                        copy_back=use_ring, outer_domain_step=True, ocean=ocean)
+                if use_ring and host_duplex:
+                    # Only a detached child has a rollback record for
+                    # deferred errors. Start the next gather while the
+                    # current step's checks finish, as a single root does.
+                    run._defer_check = False
+                    run._may_gather_ahead = len(share) >= 2
                 self.runs.append(run)
         except BaseException:
             for run in self.runs:
@@ -244,11 +271,13 @@ class CardsTiledRun:
         self.setup_seconds = max(run.setup_seconds for run in self.runs)
         self.factory_seconds = max(run.factory_seconds for run in self.runs)
         self._ledgers = {}
-        self._pool = ThreadPoolExecutor(max_workers=len(devices),
-                                        thread_name_prefix="tiles-card")
+        # Bind one persistent submission thread to each card. Driver caches
+        # and thread-local staging never migrate to another CUDA context.
+        self._workers = [ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"tiles-card-{i}")
+                         for i in range(len(devices))]
         print(f"[tiles] {len(plan)} tiles over cards {devices} "
               f"({', '.join(str(len(s)) for s in shares)} each), one host store "
-              "and its shadow", flush=True)
+              f"and {self.write_mode}, {self.runs[0].nbuffers} buffer(s) per card", flush=True)
 
     # -- the TiledRun surface ------------------------------------------------
 
@@ -320,11 +349,27 @@ class CardsTiledRun:
 
     @property
     def store(self):
+        home = self.read_store()
+        self.store_written()
+        return home
+
+    def read_store(self):
         self._require_open()
         self.drain()
         return self._home
 
+    def store_keys(self):
+        return self._home.keys()
+
+    def store_written(self):
+        # History resets and checkpoint restores invalidate windows that
+        # may already be on the way up for the next step.
+        for run in self.runs:
+            run.store_written()
+
     def _require_open(self):
+        if self._exchange is not None and self._exchange.failed:
+            raise _driver.TiledRunError("a failed worker left a partial sweep; restore a checkpoint before reuse")
         if self._closed:
             raise _driver.TiledRunError(
                 "this several-card run is closed; rebuild its owner before reuse")
@@ -354,7 +399,9 @@ class CardsTiledRun:
             except BaseException as exc:
                 failure = failure or exc
         self._forget_ledgers()
-        self._pool.shutdown(wait=True)
+        for worker in self._workers:
+            worker.shutdown(wait=True)
+        self._exchange = None
         self._closed = True
         if failure is not None:
             raise failure
@@ -433,7 +480,14 @@ class CardsTiledRun:
             else:
                 np.copyto(dst, src)
 
-        list(self._pool.map(copy, names))
+        def part(subset):
+            for name in subset:
+                copy(name)
+
+        futures = [worker.submit(part, names[i::len(self._workers)])
+                   for i, worker in enumerate(self._workers)]
+        for future in futures:
+            future.result()
 
     def _owners_of_the_domain(self) -> list:
         """The owners that serve every card's tiles, each run with its view of them."""
@@ -481,6 +535,8 @@ class CardsTiledRun:
                 nudging.windows.step_begins()
             reports = [None if report is None else {} for _ in self.runs]
             dycore.begin_wrf_cfl_domain_step(self.cfg, devices=self.devices)
+            if self._exchange is not None:
+                self._exchange.begin()
             if self._closure is not None:
                 self._closure.reset()
             if self._whole_values is not None:
@@ -495,6 +551,8 @@ class CardsTiledRun:
                                       physics_control=physics_control,
                                       step_function=step_function)
                     except BaseException:
+                        if self._exchange is not None:
+                            self._exchange.abort()
                         if nudging is not None:
                             # The other cards may be waiting for this one's part of the waves.
                             nudging.windows.abort()
@@ -504,8 +562,8 @@ class CardsTiledRun:
                         if self._whole_values is not None:
                             self._whole_values.meeting.abort()
                         raise
-                futures = [self._pool.submit(contextvars.copy_context().run, one, i)
-                           for i in range(len(self.runs))]
+                futures = [worker.submit(contextvars.copy_context().run, one, i)
+                           for i, worker in enumerate(self._workers)]
                 errors = []
                 for index, future in enumerate(futures):
                     try:
@@ -515,7 +573,6 @@ class CardsTiledRun:
                 if errors:
                     from tilestream.closure_sums import ClosureAborted
                     # A card let go from the meeting reports that; the failure is the other's.
-                    errors.sort(key=lambda row: isinstance(row[1], ClosureAborted))
                     for run in self.runs:
                         try:
                             run.drain()
@@ -524,14 +581,18 @@ class CardsTiledRun:
                     # A card that waited for another reports only that; the other's error is the one to read.
                     from tilestream.nudging_windows import MeetingAborted
                     index, exc = min(errors, key=lambda row: (
-                        isinstance(row[1], MeetingAborted) or isinstance(row[1].__cause__, MeetingAborted), row[0]))
+                        isinstance(row[1], (MeetingAborted, ClosureAborted, card_ring.PeerFailed))
+                        or isinstance(row[1].__cause__, MeetingAborted), row[0]))
                     raise _driver.TiledRunError(
                         f"card {self.devices[index]} failed its share of the "
                         f"sweep: {exc}") from exc
                 if self.ocean is not None:
                     self.ocean.step()
-                for run in self.runs:
-                    run.drain()
+                # The ring orders the next sweep by neighbour events. A
+                # domain consumer or a shadow copy does need the full store.
+                if self._exchange is None or self.ocean is not None:
+                    for run in self.runs:
+                        run.drain()
                 dycore.finish_wrf_cfl_domain_step(self.cfg.grid_id)
                 if stochastic is not None:
                     stochastic.finish()
@@ -539,9 +600,11 @@ class CardsTiledRun:
                     iau.finish()
             finally:
                 dycore.finish_wrf_cfl_domain_step(self.cfg.grid_id, commit=False)
-            copy_started = _time.perf_counter()
-            self._copy_home()
-            copy_seconds = _time.perf_counter() - copy_started
+            copy_seconds = 0.0
+            if self._shadow is not None:
+                copy_started = _time.perf_counter()
+                self._copy_home()
+                copy_seconds = _time.perf_counter() - copy_started
             if self._whole_values is not None:
                 import cupy as cp
 
@@ -576,7 +639,13 @@ class CardsTiledRun:
                     tiles=self.plan_size, cards=list(self.devices),
                     tiles_per_card=[len(run.specs) for run in self.runs],
                     nbuffers=int(reports[0].get("nbuffers", 0)),
-                    halo=int(reports[0].get("halo", 0)), write_mode="shadow",
+                    halo=int(reports[0].get("halo", 0)), write_mode=self.write_mode,
+                    overlap=[r.get("overlap") for r in reports],
+                    duplex=[run._duplex_on for run in self.runs],
+                    prefetched=[run._gathered_ahead is not None for run in self.runs],
+                    recorded_transfers=[hasattr(run.inventory_fn, "before_step") for run in self.runs],
+                    ring_bytes=int(reports[0].get("ring_bytes", 0)),
+                    second_store_bytes=int(reports[0].get("second_store_bytes", 0)),
                     steps=1,
                     gathered_bytes=sum(int(r.get("gathered_bytes", 0)) for r in reports),
                     scattered_bytes=sum(int(r.get("scattered_bytes", 0)) for r in reports),

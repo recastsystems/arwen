@@ -32,7 +32,7 @@ _PWP = "3-D PWP ocean (`sf_ocean_physics = 2`): "
 _NOT_EXACT = " `false` is WRF's arithmetic, which `mode = \"exact\"` uses."
 
 SENTENCES = {
-    "enable_severe_diagnostics": "`true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, with their maxima since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)).",
+    "enable_severe_diagnostics": "`true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, their maxima and the lowest and highest sea-level pressure since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)).",
     "severe_diagnostics_start_minutes": "Minutes after a cold start before the maxima of `enable_severe_diagnostics` begin to count, so that the start-up shock is not in them.",
     "open_x": "`true` opens the west and east edges of an idealised run; `false` joins them.",
     "open_y": "`true` opens the south and north edges of an idealised run; `false` joins them.",

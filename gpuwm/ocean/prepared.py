@@ -11,7 +11,7 @@ from pathlib import Path
 class PreparedWaves:
     def __init__(self, path):
         self.path=Path(path).resolve()
-        self.manifest=json.loads((self.path/"manifest.json").read_text())
+        self.manifest=json.loads((self.path/"manifest.json").read_text(encoding="utf-8"))
         m=self.manifest
         if m.get("schema")!="gpuwm.waves.prepared/v1" or m.get("status")!="complete":
             raise ValueError("waves need a complete gpuwm.waves.prepared/v1 manifest")
@@ -52,7 +52,7 @@ class PreparedWaves:
                         m["bathymetry_datum"],str(self.path/"manifest.json"))
         grid.validate();validate_fields(bathy,grid)
         table_path=Path(__file__).parent/"waves"/"partition_shapes.v1.json"
-        table=json.loads(table_path.read_text())
+        table=json.loads(table_path.read_text(encoding="utf-8"))
         solver=create_solver(grid,bathy,config={
             "backend":g["kind"],"map_factor":plane("map_factor"),
             "spectral":{"frequencies":options["nf"],"directions":options["nd"]},

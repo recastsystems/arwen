@@ -778,7 +778,7 @@ def _check_cache(spec: NormalizationSpec, directory: Path, request: dict) -> dic
     if (provenance_path.is_symlink()
             or provenance_path.stat().st_size > 32 * 1024 * 1024):
         raise ValueError("symlink or oversized normalization provenance")
-    provenance = json.loads(provenance_path.read_text())
+    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
     normalization = (provenance.get("normalization")
                      if isinstance(provenance, dict) else None)
     if not isinstance(normalization, dict) or normalization.get("request") != request:
@@ -961,7 +961,7 @@ def normalize(spec: NormalizationSpec, objects: tuple[InputObject, ...],
         # authority it was produced under -- including the document it
         # extends -- so the forecast can check the extension rather than
         # having to refuse it.
-        provenance = json.loads(Path(authorities["provenance"]).read_text())
+        provenance = json.loads(Path(authorities["provenance"]).read_text(encoding="utf-8"))
         provenance[NORMALIZATION_RECEIPT_KEY] = {
             "request": request, "outputs": rows,
             "plan": {"bytes": plan_path.stat().st_size, "sha256": _sha(plan_path)},

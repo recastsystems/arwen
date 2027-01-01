@@ -545,6 +545,7 @@ def test_no_existing_profile_changed_its_microphysics():
         "thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1": 28,
         # NOAA's RRFS v2 schemes, the first suite with TEMPO.
         "tempo-mynn-mynn-ruc-rte-rrtmgp-v1": 900,
+        "nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1": 18,
         "thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1": 28,
     }
     for profile, mp_physics in thompson_mynn_ruc_siblings.items():

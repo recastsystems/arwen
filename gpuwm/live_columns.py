@@ -212,14 +212,15 @@ def _column_history(frame: Path, restart):
     # private parent. Adding or removing a hard link changes the published
     # ctime of the frame while the receipt worker may be hashing it. Keep only
     # the current frame private. Earlier files may be on other disks.
+    from gpuwm.filesystem_paths import second_name
     with tempfile.TemporaryDirectory(dir=frame.parent, prefix=".columns-") as folder:
         target = Path(folder) / frame.name
         shutil.copyfile(frame, target)
         for path in before:
-            (target.parent / path.name).symlink_to(path.resolve())
+            second_name(path, target.parent / path.name)
         for when, path in histories(frame.parent):
             if seal.groups() < when < current.groups():
-                (target.parent / path.name).symlink_to(path.resolve())
+                second_name(path, target.parent / path.name)
         yield target
 
 
@@ -609,24 +610,42 @@ def sounding_frame(*, state=None, streamed_fields=None, metadata=None, extra=Non
     (the caller has it apart), so no resident member's store had one and an ensemble's point forecast could never say
     "thunderstorm": 0 of 22,829 stormy member hours of a ten-member run over Oklahoma (22 Dec 2026). A frame that
     carries the echo volume keeps the volume alone."""
+    return _select_columns(state, streamed_fields, metadata, extra, staged=False)
+
+
+def _select_columns(state, streamed_fields, metadata, extra, *, staged):
+    """Select before download. The staged caller owns the transfer of every selected array."""
+    def capture(value):
+        # Slicing a borrowed field is safe until the producer enqueues the copy.
+        if staged and hasattr(value, "ndim"):
+            return value
+        return _host(value)
+
     if streamed_fields is not None:
         source = {str(k).upper(): v for k, v in dict(streamed_fields).items()}
     else:
-        from gpuwm.io.wrfout import state_frame
-        source = state_frame(state, include_diagnostic_pressure=True)
+        from gpuwm.io import wrfout
+        if staged:
+            source = wrfout._device_state_frame(state, include_diagnostic_pressure=True)
+        else:
+            source = wrfout.state_frame(state, include_diagnostic_pressure=True)
         # The rain that fell, as a streamed member's fields already hold it (batch_product_output). THE BREAKAGE: the
         # frame keeps no counter, so with bucket_mm on a resident member's point rain was what its buckets still held.
         from gpuwm.core.bucket_totals import MM, size_of, whole
         for name, counter in MM.items():
             counts = state.existing_scratch(counter.lower()) if size_of(state) is not None else None
             if source.get(name) is not None and counts is not None:
-                source[name] = whole(_host(source[name]), _host(counts), size_of(state))
+                if staged and hasattr(source[name], "__cuda_array_interface__") and hasattr(counts, "__cuda_array_interface__"):
+                    source[name] = whole(source[name].astype("float32", copy=False), counts.astype("float32", copy=False),
+                                         size_of(state))
+                else:
+                    source[name] = whole(_host(source[name]), _host(counts), size_of(state))
     for name, value in (metadata or {}).items():
         source.setdefault(str(name).upper(), value)
     frame = {}
     for name in SOUNDING_FIELDS + SURFACE_FIELDS:
         if source.get(name) is not None:
-            array = _host(source[name])
+            array = capture(source[name])
             if (name in _SURFACE_GRID or name in _SURFACE_2D) and array.ndim == 3 and array.shape[0] == 1:
                 array = array[0]
             frame[name] = array
@@ -638,12 +657,38 @@ def sounding_frame(*, state=None, streamed_fields=None, metadata=None, extra=Non
         name = str(name).upper()
         if value is None or name not in (*WINTER_TOTALS.values(), "REFC") or (name == "REFC" and "REFL_10CM" in frame):
             continue
-        array = _host(value)
+        array = capture(value)
         if array.ndim == 3 and array.shape[0] == 1:
             array = array[0]
         if tuple(array.shape) == shape:
             frame[name] = array
     return frame
+
+
+def _capture_columns(state, streamed_fields, metadata, extra):
+    """Queue the selected resident fields on their producer stream before the state can change."""
+    from gpuwm.io import wrfout
+    if (streamed_fields is not None or not hasattr(getattr(state, "mup", None), "__cuda_array_interface__")
+            or wrfout._WRF_EXACT or getattr(state, "_moving_frame_velocity", None)):
+        # The strict device writer can round-trip a nest for its history. The
+        # column store has always used the unmodified member in that case.
+        return sounding_frame(state=state, streamed_fields=streamed_fields, metadata=metadata, extra=extra), None
+
+    import numpy as np
+    from gpuwm.io.checkpoint_staging import StagedSnapshot
+
+    with wrfout._state_device_context(state):
+        selected = _select_columns(state, None, metadata, extra, staged=True)
+        # The slab preserves the input dtype. Non-f32 values therefore take
+        # the ordinary owning conversion before the frame goes to the writer.
+        transfer = {k: v for k, v in selected.items() if v.dtype == np.float32}
+        stage = StagedSnapshot()
+        try:
+            copied = stage.stage(transfer, owned_host=_host)
+            return {k: copied[k] if k in copied else _host(v) for k, v in selected.items()}, stage
+        except BaseException:
+            stage.release()
+            raise
 
 
 class MemberColumns:
@@ -706,13 +751,13 @@ class MemberColumns:
             return False
         started = time.perf_counter()
         try:
-            frame = sounding_frame(state=state, streamed_fields=streamed_fields, metadata=metadata, extra=extra)
+            frame, stage = _capture_columns(state, streamed_fields, metadata, extra)
         except Exception as error:  # a store never stops a member
             self._fail(member, domain, valid_time, error)
             return False
         with self._lock:
             self._capture_seconds += time.perf_counter() - started
-        self._queue.put((member, domain, valid_time, frame))
+        self._queue.put((member, domain, valid_time, frame, stage))
         return True
 
     def _fail(self, member, domain, valid_time, error) -> None:
@@ -777,7 +822,18 @@ class MemberColumns:
             item = self._queue.get()
             if item is None:
                 return
-            self._write(*item)
+            member, domain, valid_time, frame, stage = item
+            try:
+                if stage is not None:
+                    stage.wait()
+                self._write(member, domain, valid_time, frame)
+            except Exception as error:
+                self._fail(member, domain, valid_time, error)
+            finally:
+                if stage is not None:
+                    stage.release()
+                # The next queue.get can wait for an entire forecast hour.
+                del item, frame, stage
 
     def stop(self, timeout: float | None = None) -> dict:
         """Write what is queued, then say what was written. Bounded as :meth:`LiveColumns.stop` is: a writer still

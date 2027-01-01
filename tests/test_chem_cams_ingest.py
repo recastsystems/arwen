@@ -204,6 +204,41 @@ def test_a_vertically_constant_field_stays_constant(frames):
     assert np.all(got >= lo * (1 - 1e-6)) and np.all(got <= hi * (1 + 1e-6))
 
 
+def test_sulfur_averages_the_eight_converted_oxidant_frames(frames):
+    from gpuwm.chem_boundary_remap import SourceFrames
+
+    table = chem_table.load_sets(["gocart_simple"], ["cams-oxidants"])
+    source = table.sources["cams-oxidants"]
+    # Keep the fixture's L137 coordinates and surface pressure. Let the
+    # mixing ratio and humidity vary together to distinguish the order
+    # of conversion and averaging.
+    sample = frames.frames[CYCLE]
+    like = sample["ozone"]
+    species = {"hydroxyl_radical": ("backg_oh", 17.007),
+               "hydrogen_peroxide": ("backg_h2o2", 34.014),
+               "nitrate_radical": ("backg_no3", 62.004)}
+    day = {}
+    for n in range(1, 9):
+        when = CYCLE + timedelta(hours=3 * (n - 1))
+        slot = {"surface_pressure": sample["surface_pressure"]}
+        values = {key: n * 1.e-11 for key in species}
+        values["specific_humidity"] = n * .002
+        for key, value in values.items():
+            slot[key] = SimpleNamespace(
+                key=key, valid_time=when, levels=like.levels, latitude=like.latitude,
+                longitude=like.longitude, coordinate_values=like.coordinate_values,
+                array=np.full(like.array.shape, value, np.float32))
+        day[when] = slot
+    fields, receipt = boundary_fields_for_grid(
+        table, source, SourceFrames(source.name, day), _target(frames),
+        CYCLE + timedelta(hours=14), backend=_backend())
+    assert receipt["weights"] == [1 / 8] * 8
+    average = sum(n * 1.e-11 / (1 - n * .002) for n in range(1, 9)) / 8
+    for name, mass in species.values():
+        np.testing.assert_allclose(fields[name], average * MWDRY_G_MOL / mass,
+                                   rtol=2.e-6, atol=0.)
+
+
 def test_a_valid_time_outside_the_frames_is_refused(frames):
     backend = _backend()
     table = _table()

@@ -1,6 +1,7 @@
 """Resident restoration reuses verified maps without exposing aliases."""
 from types import SimpleNamespace
 import json
+import os
 
 import numpy as np
 import pytest
@@ -42,6 +43,8 @@ def test_resident_rebinding_refuses_changed_authority(sealed, change):
     if change == "replace":
         other = path.parent / "replacement.npy"
         np.save(other, inputs.cache_reader.read_array("state/u") + 1, allow_pickle=False)
+        if os.name == "nt":
+            pytest.skip("Windows does not replace a file that is mapped")
         other.replace(filename)
     elif change == "in_place":
         with filename.open("r+b") as handle:

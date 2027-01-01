@@ -55,18 +55,23 @@ def fused_only(source: str, options=()) -> str:
     return "".join(kept) + source[end:]
 
 
-def _smag_module(index32: bool):
+def _smag_module(index32: bool, group: bool = False):
+    """The mixing unit; ``group`` is the one whose scalar launch writes into a group of spectral bins."""
     import cupy as cp
     from gpuwm.core import kernels as kmod
     dev = int(cp.cuda.Device().id)
-    key = ("smag_v4", dev, bool(index32))
+    key = ("smag_v4", dev, bool(index32), group)
     mod = _MOD_CACHE.get(key)
     if mod is not None:
         return mod
     defines = (("GPUWM_SMAG_INDEX32", 1),) if index32 else ()
     base_src = (kmod.module_source_int_defines("smag2d", defines)
                 if defines else kmod.module_source("smag2d"))
-    extra_src = "\n#define ARWEN_PLUS_SMAG_SECTION 1\n" + _CUDA
+    text = _CUDA
+    if group:
+        from gpuwm.core.fast_sbm_transport import group_mixing_source
+        text = group_mixing_source(text)
+    extra_src = "\n#define ARWEN_PLUS_SMAG_SECTION 1\n" + text
     src = base_src + extra_src
     opts = kmod.module_options("smag2d")
     src = fused_only(src, opts)
@@ -392,8 +397,7 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
               mu_t, state.c1h, state.c2h, d6_phb_arg, dt_buf)
     shared = _can_share_metrics(scalar_rows, inputs, km.shape)
 
-    for base_idx in range(0, len(scalar_rows), 32):
-        sub = scalar_rows[base_idx:base_idx + 32]
+    def launch(sub, k_fused, grid_fused, *extra):
         n_sub = len(sub)
         desc = np.zeros(1, dtype=_SCALAR_DESC_V4)
         for m, (f_arr, t_arr, is_fth, slot, c1, c2) in enumerate(sub):
@@ -420,7 +424,6 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
         desc["count"][0] = np.int32(n_sub)
         desc_param = desc.view(np.dtype(("V", desc.nbytes)))
 
-        k_fused, grid_fused = _scalar_launch(mod, n_sub, km.shape, shared)
         k_fused(
             grid_fused, block2d,
             (desc_param, *inputs,
@@ -429,10 +432,78 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
              np.int32(d6_clamp),
              rdx, rdy, cf1, cf2, cf3,
              np.int32(thb3d), np.int32(nz), np.int32(ny), np.int32(nx),
-             np.int32(bx), np.int32(by)),
+             np.int32(bx), np.int32(by), *extra),
         )
 
+    for base_idx in range(0, len(scalar_rows), 32):
+        sub = scalar_rows[base_idx:base_idx + 32]
+        launch(sub, *_scalar_launch(mod, len(sub), km.shape, shared))
+    if cfg.mp_physics == 30:
+        from gpuwm.core import fast_sbm_transport
+
+        def group(first, bins, spare, value, rate, box, marks, before_value, before_rate, blocks):
+            """Mix the spectral bins from ``first`` on with the same metrics (:mod:`gpuwm.core.fast_sbm_transport`)."""
+            names = fast_sbm_transport.BIN_SPECIES[first:first + len(bins)]
+            rows = [(q, out, False, "smag_r" + name, state.c1h, state.c2h) for q, out, name in zip(bins, spare, names)]
+            plain, grid = _scalar_launch(mod, len(rows), km.shape, shared)
+            if not shared:
+                launch(rows, plain, grid)
+                return False
+            launch(rows, _smag_module(index32, True).get_function("arwen_plus_smag_s_group_v4"), grid,
+                   value, rate, box, marks, before_value, before_rate, blocks)
+            return True
+        fast_sbm_transport.keep_mixing(state, group)
+
     return fused_d6_slots
+
+
+class _TimeT:
+    """The state as this step's mixing saw it: ``kept`` holds the fields the stages write, ``rows`` where a row's rates go."""
+
+    def __init__(self, state, kept):
+        self.__dict__.update(kept)
+        self._state, self.rows = state, {}
+
+    def __getattr__(self, name):
+        return getattr(self._state, name)
+
+    def scratch(self, shape, name, *dtype):
+        row = self.rows.get(name)
+        return self._state.scratch(shape, name, *dtype) if row is None else row
+
+
+def _keep_ordered_bins(state, cfg, kh, fuse, mix2_exempt, diff6_fuse_ctx):
+    """Leave the spectral bins, which come behind the stages, the same launches on what they read now."""
+    from gpuwm.core import dycore as dy, fast_sbm_groups, fast_sbm_transport, mixing_ordered as ordered
+    step = fast_sbm_groups.step_of(state)
+    if step is None:
+        return
+    kept = {}
+    for name, slot in fast_sbm_groups.MIXED_WITH:
+        now = getattr(state, name)
+        kept[name] = step.scratch(now.shape, slot)
+        kept[name][...] = now
+    then = _TimeT(state, kept)
+
+    def group(first, bins, spare, *_):
+        names = fast_sbm_transport.BIN_SPECIES[first:first + len(bins)]
+        then.rows = {"smag_r" + name: out for name, out in zip(names, spare)}
+        if fuse:
+            ordered.launch_bins(then, cfg, kh, bins, spare)
+        else:
+            for field, (slot, out) in zip(bins, then.rows.items()):
+                out[...] = 0
+                if slot not in mix2_exempt:
+                    dy.launch_wrf_smag2d_hd(then, cfg, field, kh, out, stagger="", time_t=True)
+                    dy._zero_open_strips(out, cfg, 1)
+        if diff6_fuse_ctx and diff6_enabled(cfg):
+            to_edge = bool(diff6_fuse_ctx["to_edge"])
+            rows = [(field, None, kh, state.c1h, state.c2h, slot, "") for field, slot in zip(bins, then.rows)
+                    if slot not in diff6_fuse_ctx["exempt"] and (to_edge or dy._diff6_factor(cfg, slot))]
+            apply_diff6_rows_batched(then, cfg, rows, diff6_fuse_ctx["mu_t"], to_edge=to_edge, edge=None,
+                                     maps=dict(phb=state.phb, msfu=state.msfu, msfv=state.msfv, msft=state.msft))
+        return False
+    fast_sbm_transport.keep_mixing(state, group)
 
 
 def _ordered_hd(state, cfg, specs, deformation, *, time_t, mix2_exempt, diff6_fuse_ctx):
@@ -467,6 +538,9 @@ def _ordered_hd(state, cfg, specs, deformation, *, time_t, mix2_exempt, diff6_fu
         dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
                                 time_t=time_t, full_theta=2 if slot == "smag_rth" else 0)
         dy._zero_open_strips(buf, cfg, 1)
+
+    if cfg.mp_physics == 30 and time_t:
+        _keep_ordered_bins(state, cfg, specs[3][2], fuse, mix2_exempt, diff6_fuse_ctx)
 
     if not diff6_fuse_ctx or not diff6_enabled(cfg):
         return set()

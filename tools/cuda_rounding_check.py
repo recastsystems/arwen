@@ -401,6 +401,8 @@ def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit
                  # Appended to rrtmg_mcica_wrf.cu (rrtmg_mcica._mcica_overlap_kernel) and to the divided
                  # pd_advection and lbc_state units (scalar_pack.unit_source); composed_units has both.
                  "rrtmg_mcica_overlap", "scalar_pack",
+                 # Behind shinhong_480.cu (gpuwm.core.shinhong_storm.one_pass_source), once for each WRF release.
+                 "shinhong_480_one_pass",
                  # The 3.0.12 nest and relaxation kernels, composed after lbc_state.cu
                  # (gpuwm.core.lbc_nest_units) and nest.cu (gpuwm.core.nest_interp's FORCE
                  # module); composed_units compiles them as they run.
@@ -555,6 +557,9 @@ def composed_units(root: Path) -> list[Unit]:
                           tuple(options)))
     units.append(Unit("composed:nest_microphysics_fast", transition.fast_edge_source(),
                       tuple(transition.FAST_EDGE_OPTIONS) + RAW_MODULE_ROUTE_OPTIONS[1:]))
+    shinhong = module("shinhong_storm")
+    units += [Unit(f"composed:shinhong_480_one_pass[{generation}]", shinhong.one_pass_source(generation),
+                   tuple(module("kernels").module_options("shinhong_480"))) for generation in ("wrf_480", "wrf_481")]
     ruc = module("ruc_spp")
     units.append(Unit("direct:ruc_spp", (kdir / "ruc_spp.cu").read_text(encoding="utf-8"),
                       tuple(ruc.MODULE_OPTIONS)))

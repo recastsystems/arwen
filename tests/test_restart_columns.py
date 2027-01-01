@@ -1,4 +1,6 @@
 """A point forecast needs older history to split precipitation by type."""
+import pytest
+
 from gpuwm.live_columns import LiveColumns
 
 
@@ -32,8 +34,16 @@ def test_prefix_visible_only_to_column_diagnostics(tmp_path):
     assert (old / name(6)).read_text() == "old-6"
 
 
-def test_column_reader_can_finish_during_frame_hash(tmp_path):
+@pytest.mark.parametrize("system", ["symbolic links", "no symbolic links", "no links"])
+def test_column_reader_can_finish_during_frame_hash(tmp_path, monkeypatch, system):
     """Finishing a restart column must not change the published inode."""
+    # An ordinary Windows account may make no symbolic link, and exFAT has no hard ones.
+    def refused(*_args, **_kwargs):
+        raise OSError(1, "a required privilege is not held by the client")
+    if system != "symbolic links":
+        monkeypatch.setattr("os.symlink", refused)
+    if system == "no links":
+        monkeypatch.setattr("os.link", refused)
     from gpuwm.live_columns import _column_history
     from gpuwm.output_identity import _hash_open_file, _revision
 

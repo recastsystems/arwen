@@ -145,9 +145,9 @@ def register_cli(sub):
 def decay_main(args):
     import csv
     from .diagnostics import inland_decay
-    with args.input.open() as f:
+    with args.input.open(encoding="utf-8") as f:
         rows=inland_decay(csv.DictReader(f))
-    with args.out.open('x') as f:
+    with args.out.open('x', encoding="utf-8") as f:
         json.dump(dict(schema='gpuwm-tc-decay.v1',rows=rows),f,indent=2)
         f.write('\n')
     return 0
@@ -164,7 +164,7 @@ def vortices_main(args):
                            latitude=args.latitude,xp=cp)
     # Only the small final candidate index product crosses to the host.
     indices=cp.argwhere(mask).get().tolist()
-    with args.out.open('x') as f:
+    with args.out.open('x', encoding="utf-8") as f:
         json.dump(dict(schema='gpuwm-tc-vortex-candidates.v1', source=str(args.input),
             height_m=args.height, grid_m=[args.dy,args.dx], indices_yx=indices,
             interpretation='Threshold candidates; review 1--2 km circulation diameter '
@@ -189,7 +189,7 @@ def initialize(args):
     build_experiment_from_config_tables(tomllib.loads(text),source=str(args.out),
                                        base_dir=args.out.resolve().parent)
     args.out.parent.mkdir(parents=True,exist_ok=True)
-    with args.out.open("x") as f:
+    with args.out.open("x", encoding="utf-8") as f:
         f.write(text)
     print(f"Wrote {args.out}; prepare and run with gpuwm go {shell_word(args.out)}")
     return 0

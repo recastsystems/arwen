@@ -20,6 +20,25 @@ def second_fits(size, budget):
     return 0 < 2 * size <= budget and 4 * size < available_host_bytes()
 
 
+#: What a third frame and those after it leave free at least beside the system's own share.
+BACKLOG_LEAVES_BYTES = 8 * 1024 ** 3
+
+
+def another_fits(held, size, budget):
+    """Whether a frame beyond the second may stand in system memory while the disk takes the ones before it.
+
+    The room is the least of what the computer has free, what a container
+    or a job may still take and what the user lets the run have.  Breakage
+    it prevents: two frames filled the queue, and on a disk that was busy
+    for a while every step after an output waited for it (320 x 320 x 49
+    cells, a frame every 15 minutes: 88 of 131 s) with tens of GiB free.
+    """
+    from tilestream.hoststore import spare_room
+    if size <= 0 or held + size > budget:
+        return False
+    return size + max(4 * size, BACKLOG_LEAVES_BYTES) <= spare_room()
+
+
 class HistoryPace:
     """A late publication can change the level, never a solver setting.
 
@@ -45,6 +64,25 @@ class HistoryPace:
             print("gpuwm: history still pending at the next output. "
                   "Using lossless deflate level 1 for subsequent frames.",
                   file=sys.stderr, flush=True)
+
+    # The domains of a run share the stop event, and with it what holds for the whole run.
+    @property
+    def two_frames_only(self):
+        """A domain of this run is in tiles: its state fills the same memory, and the run was priced with two frames."""
+        return getattr(self.stop_event, "in_tiles", False)
+
+    def in_tiles(self):
+        self.stop_event.in_tiles = True
+
+    def waited(self, seconds, folder):
+        """Say once in a run that the steps wait for the disk, from ten seconds on."""
+        run = self.stop_event
+        run.waited_s = getattr(run, "waited_s", 0.0) + seconds
+        if run.waited_s >= 10.0 and not getattr(run, "waiting_said", False):
+            run.waiting_said = True
+            print(f"note: history: the steps have waited {run.waited_s:.0f} s so far for the frames to be written to "
+                  f"{folder}. A faster disk for the output, a longer time between frames or fewer variables "
+                  "([output]) shortens the run.", file=sys.stderr, flush=True)
 
     def __enter__(self):
         # Only the publisher enters, including the inline fallback.

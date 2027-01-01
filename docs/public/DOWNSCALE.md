@@ -109,24 +109,18 @@ terrain the way WRF's `ndown` moves it (WRF v4.7.1 `main/ndown_em.F`):
    rows keep the parent's terrain, so the boundary data are applied on the
    terrain they were made on; the next 5 rows blend; the interior is the
    child's own.
-3. The state is rebalanced onto the blended terrain (WRF's `rebalance`): the
-   base state is rebuilt on it, each level's potential temperature keeps its
-   departure from the reference atmosphere, the column's dry-mass
-   perturbation is kept, and pressure and geopotential are integrated
-   hydrostatically down and up the new column. That column weighs dry air and
-   vapour alone. Both fixed and moving children use this balance by default.
-   With `--parent-pressure`, the child carries the departure of the parent's
-   pressure from that balance onto its own terrain, at the start, at the edge
-   and at every move, and computes the heights from it: the weight of rain,
-   ice and cloud and a storm's own pressure stay. Tested on a nest at rest
-   with 64 levels under a parent of 49, and on a nest with its parent's
-   levels through one move.
-   With `--all-water-pressure`, the column also weighs rain, ice and cloud, at
-   the start, at the edge and on new ground after a move, as WRF's balance of a
-   cycled start does (`rebalance_cycl` in WRF v4.6.1 `dyn_em/start_em.F`).
-   Without it a nest under a storm or its anvil starts too low in pressure by
-   the weight of that water. A storm's own pressure is not a weight and is not
-   in either balance.
+3. The child rebuilds its base on that terrain. It keeps the potential
+   temperature departure and the dry-mass perturbation. In fast mode a
+   fixed child with microphysics at 1 km or finer defaults to
+   `--parent-pressure` on its own terrain. It transfers the parent pressure
+   departure from dry-air and vapour balance, including condensate loading
+   and storm dynamics. The moist equation of state then gives the new layer
+   thicknesses. This also applies when the child uses a different ladder.
+   `--no-parent-pressure` selects dry-air and vapour balance, the default
+   for moving children, coarser grids and strict numerics.
+   `--all-water-pressure` includes cloud and precipitation weight in the
+   hydrostatic integration. The two hydrostatic settings discard dynamic
+   pressure departures.
 
 The initial state and every boundary frame take the same steps. The land
 surface is the child's own land use and soil, with the parent's land state
@@ -135,8 +129,11 @@ interpolator and moved to the child's terrain with `real.exe`'s soil lapse
 (-6.5 K per km). `--child-surface-from` still wins for the land surface when
 it is given.
 
-Both steps match WRF v4.7.1's own Fortran on column checks
-(`tools/ndown_wrf471_oracle`, `tests/test_offline_child_geography.py`).
+The WRF v4.7.1 column checks cover the terrain blend and the dry-air and
+vapour balance (`tools/ndown_wrf471_oracle` and
+`tests/test_offline_child_geography.py`). The runner checks acoustic
+substeps again on the final terrain, which can resolve ridges absent
+from the archived parent.
 
 The plan and the run say which terrain the child is on:
 
@@ -149,7 +146,7 @@ and the derived child config carries it in a `[static]` table:
 ```toml
 [static]
 terrain = "own"            # or "parent"
-# pressure = "balanced"            or "parent": see --parent-pressure, or "all-water": see --all-water-pressure (both opt in)
+# pressure = "parent"              alternatives are "balanced" and "all-water"
 # geog_root = "/data/WPS_GEOG"     the WPS_GEOG tree (default: the staged one)
 # geog_data_res = "default"        WPS geog_data_res tokens
 # smooth_option = "1-2-1"          terrain smoothing, as [[domain]] static takes it
@@ -169,6 +166,39 @@ prints the same reason and continues so the plan can be read.
 
 A downscaled run is itself a parent, and its grandchild builds its own
 terrain the same way.
+
+## Experimental storm initialization
+
+Set `nest_storm_start = true` in the child configuration's `[run]` table
+and pass the file with `--child-config`. A live tree can set the same
+key on a delayed or triggered child in its `[[domain]]` table. The
+default is off. Use a resident, one-way grid in fast mode. A live child
+requires its parent's vertical levels, thermal variable and microphysics.
+
+At birth the live child takes winds, moisture and moments from the running
+parent and reconstructs layer thickness from the adjusted pressure.
+Downscaling uses the archived fields and the pressure selection above.
+Within cloudy updrafts a limited inverse box filter restores vertical
+mass flux, with compensating fluxes on the staggered horizontal faces.
+The child leaves the rain totals and lateral forcing rules alone.
+
+Where the parent supplies boundary-layer depth, the child draws one
+temperature pattern on 8 by 8 blocks below 90% of that depth, capped
+at 0.2 K. This adapts the [cell perturbation method](https://doi.org/10.3390/atmos12010055)
+to a single initial draw. Layer thickness changes at fixed pressure.
+`inflow_perturbation_seed` selects the draw. This treatment supplies
+initial variability and makes no claim to resolve turbulence at 1 km.
+
+The first minute uses at least six sound steps and scales divergence
+damping to keep the same pressure extrapolation time. When this raises
+the substep count, the vertical acoustic solve uses full off-centering
+during that minute to damp the initial pulse. The kinematic lower
+boundary and land temperature lapse take three minutes to reach the
+fine terrain. The underlying vertical grid stays fixed. Then the ordinary
+solver runs directly. A warm transplant or a resumed forecast keeps its
+own storm state. A downscale checkpoint in the first three minutes
+continues the remaining surface adjustment.
+
 
 ## Which route builds your parent -- ask the registry
 
@@ -564,6 +594,19 @@ All four are ordinary `[run]` keys ([CONFIGURATION.md](CONFIGURATION.md))
 and can be edited in the reviewed settings like any other. A `--child-config`
 you write yourself keeps whatever it says.
 
+With fast numerics and the default `lbc_outflow = "model"`, the parent
+supplies cloud and precipitation particles on the specified rows.
+Advection carries those particles and their number and volume moments
+into the child. Where the wind leaves the child, the outer face carries
+the child's own particles, so a storm passes out instead of raining
+itself out along the edge. Replenishing the same storm throughout the relaxation
+zone between parent records could replace rain as fast as it fell out.
+The relaxation of water vapor, winds and temperature continues throughout
+the zone, as do microphysics and precipitation accumulation outside the
+specified rows. The run report lists the advected fields under
+`lateral_boundary_hydrometeors.advection_only`. Strict numerics and
+`lbc_outflow = "forcing"` keep their previous boundary handling.
+
 When changing a child's grid spacing or time step, review
 `relax_timescale_s` as well. For example, a 3 km child with a 12 s step
 gets 150 s from the grid rule. Setting `relax_timescale_s = 0` instead
@@ -844,6 +887,12 @@ A move is a restart on moved ground, not a new start:
 * a move larger than the child shares no ground and starts from the parent
   there;
 * places that do not change are run in one piece.
+
+With `--follow-path-again` the file is read again as each move begins, so a
+program that watches the run can write a corrected path beside it and rename
+it. Moves that have begun stay where they are, the others are placed anew, and
+one line says so: `{"event": "path_read", "segment": 7, "changed": true, ...}`.
+`--carry-on` then takes the finished moves where they ran.
 
 A child of a following child works the same way: name its folder as the parent.
 The outer rows of such a parent carry the coarser terrain of the run around it

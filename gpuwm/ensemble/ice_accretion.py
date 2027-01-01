@@ -44,11 +44,11 @@ class SavedFrameIce:
         prior = self.history.get(key)
         if prior is not None:
             for name in FIELDS:
-                prior[name].fill(np.nan)
+                prior[name] = np.full_like(prior[name], np.nan)      # a member's marks keep the old plane (step_back)
 
     def _kernel(self, device):
         if device not in self.kernels:
-            source = (Path(__file__).parents[1] / "core/kernels/ice_accretion.cu").read_text()
+            source = (Path(__file__).parents[1] / "core/kernels/ice_accretion.cu").read_text(encoding="utf-8")
             module = self.xp.RawModule(code=source, options=("--std=c++17",))
             self.kernels[device] = module.get_function("saved_frame_ice")
             record_module("gpuwm.ensemble.ice_accretion:saved-frame", source=source,

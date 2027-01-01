@@ -124,7 +124,33 @@ pub(crate) fn dewpoint(p_pa: f64, q: f64) -> f64 {
     let l = (e / 6.112).ln();
     243.5 * l / (17.67 - l)
 }
+/// The water-vapour mixing ratio (kg/kg) of [`dewpoint`].
+pub(crate) fn mixing_ratio(p_pa: f64, td_c: f64) -> f64 {
+    let e = 611.2 * (17.67 * td_c / (243.5 + td_c)).exp();
+    0.622 * e / (p_pa - e)
+}
+/// The dewpoint (C) of the same vapour at `ratio` times the pressure: the vapour pressure changes in that ratio.
+pub(crate) fn dewpoint_at_another_pressure(td_c: f64, ratio: f64) -> f64 {
+    let l = 17.67 * td_c / (243.5 + td_c) + ratio.ln();
+    243.5 * l / (17.67 - l)
+}
+/// A model column with its surface row at the ground, where the 2 m dewpoint is that of the file's own 2 m vapour `q2`
+/// (kg/kg), as the maps have it.
+fn on_the_ground(mut column: RawColumn, q2: f64) -> RawColumn {
+    column.stand_on_the_lowest_level();
+    column.sfc.td2_c = screen_dewpoint(column.sfc.t2_c + 273.15, column.sfc.psfc_hpa * 100.0, q2);
+    column
+}
+/// The columns of a file at the points, each with its surface row at the ground under its own levels
+/// ([`RawColumn::stand_on_the_lowest_level`]), whichever kind of file they come from.
 pub fn read(source: &Source, points: &[Point]) -> Res<Vec<Frame>> {
+    let mut frames = read_as_filed(source, points)?;
+    for column in frames.iter_mut().flat_map(|frame| frame.columns.iter_mut().flatten()) {
+        column.stand_on_the_lowest_level();
+    }
+    Ok(frames)
+}
+fn read_as_filed(source: &Source, points: &[Point]) -> Res<Vec<Frame>> {
     if source.path.extension().is_some_and(|x| x == "rws") {
         let r = HourReader::open(&source.path).map_err(err)?;
         // Whole-hour stores encode their UTC origin in the run key.
@@ -382,6 +408,7 @@ fn column(f: &WrfFile, s: &Stencil, read: &Reader) -> Res<RawColumn> {
             u10: s.sample(|i, j| earth_u(v("U10", 0, j, i), v("V10", 0, j, i), j, i)),
             v10: s.sample(|i, j| earth_v(v("U10", 0, j, i), v("V10", 0, j, i), j, i)),
         },
+        above_ground_m: Some(s.sample(|i, j| 0.5 * (geopt(1, j, i) - geopt(0, j, i)) / G)),
         ..Default::default()
     };
     for k in 0..nz {
@@ -393,7 +420,7 @@ fn column(f: &WrfFile, s: &Stencil, read: &Reader) -> Res<RawColumn> {
         c.v.push(s.sample(|i, j| earth_v(u_grid(k, j, i), v_grid(k, j, i), j, i)));
         c.omega.push(s.sample(|i, j| omega(k, j, i)));
     }
-    Ok(c)
+    Ok(on_the_ground(c, sfc("Q2")))
 }
 
 /// One WRF-shaped history time on its whole grid, in bridge units, ready to sample: pressure in Pa, heights m MSL,
@@ -413,6 +440,8 @@ pub struct WrfGrid {
     pub v: Vec<f64>,
     pub omega: Vec<f64>,
     pub ps: Vec<f64>,
+    /// Height of the lowest mass level above the ground (m): half its layer's geopotential thickness, over 9.80665.
+    pub above: Vec<f64>,
     pub terrain: Vec<f64>,
     pub t2: Vec<f64>,
     pub q2: Vec<f64>,
@@ -747,6 +776,9 @@ pub fn wrf_grid(f: &WrfFile, path: &std::path::Path, ti: usize) -> Res<WrfGrid> 
         })
     })?;
     let [p, z, t, td, u, v, omega] = out;
+    // The lowest layer's two faces, for the height its level stands above the ground (the sea-level pressure's start).
+    let (ph, phb) = (raw.window("PH", (0, 2), (0, ny), cols)?, raw.window("PHB", (0, 2), (0, ny), cols)?);
+    let above: Vec<f64> = (0..n).map(|c| 0.5 * ((ph[n + c] + phb[n + c]) - (ph[c] + phb[c])) / G).collect();
     Ok(WrfGrid {
         nx,
         ny,
@@ -761,6 +793,7 @@ pub fn wrf_grid(f: &WrfFile, path: &std::path::Path, ti: usize) -> Res<WrfGrid> 
         v,
         omega,
         ps: take("PSFC")?,
+        above,
         terrain: take("HGT")?,
         t2: take("T2")?,
         q2: take("Q2")?,
@@ -815,6 +848,10 @@ pub(crate) fn wrf_grid_serial(f: &WrfFile, ti: usize) -> Res<WrfGrid> {
         v,
         omega,
         ps: f.psfc(ti).map_err(err)?.to_vec(),
+        above: {
+            let faces = f.geopotential_stag(ti).map_err(err)?;
+            (0..n).map(|c| 0.5 * (faces[n + c] - faces[c]) / G).collect()
+        },
         terrain: f.terrain(ti).map_err(err)?.to_vec(),
         t2: f.t2(ti).map_err(err)?.to_vec(),
         q2: f.q2(ti).map_err(err)?.to_vec(),
@@ -840,7 +877,7 @@ impl WrfGrid {
     pub fn td2(&self, i: usize) -> f64 {
         screen_dewpoint(self.t2[i], self.ps[i], self.q2[i])
     }
-    /// The bilinear column at fractional grid position (x, y).
+    /// The bilinear column at fractional grid position (x, y), its surface row as [`read`] gives it.
     pub fn column(&self, x: f64, y: f64) -> RawColumn {
         let n = self.nx * self.ny;
         let sample = |a: &[f64], k: usize| {
@@ -863,6 +900,7 @@ impl WrfGrid {
                 u10: sample(&self.u10, 0),
                 v10: sample(&self.v10, 0),
             },
+            above_ground_m: Some(sample(&self.above, 0)),
             ..Default::default()
         };
         // Derive Td on the grid before bilinear sampling, like the site store.
@@ -875,7 +913,7 @@ impl WrfGrid {
             c.v.push(sample(&self.v, k));
             c.omega.push(sample(&self.omega, k));
         }
-        c
+        on_the_ground(c, sample(&self.q2, 0))
     }
 }
 
@@ -936,6 +974,7 @@ fn read_column_store(source: &Source, points: &[Point]) -> Res<Vec<Frame>> {
             u: prof(iu),
             v: prof(iv),
             sfc: Sfc { psfc_hpa: s[0], orog_m: s[1], t2_c: s[2], td2_c: s[3], u10: s[4], v10: s[5] },
+            above_ground_m: None,
         }));
     }
     // The writer's record of its run (`meta.run`: init, model, shape, source), for the label.
@@ -1018,6 +1057,7 @@ mod tests {
             u: vec![3., 8., 15., 22., 30., 40.],
             v: vec![5., 7., 10., 15., 20., 25.],
             omega: vec![f64::NAN; 6],
+            above_ground_m: None,
             sfc: Sfc {
                 psfc_hpa: 980.,
                 orog_m: 250.,

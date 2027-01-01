@@ -737,7 +737,9 @@ class NativeDiagnosticSpool:
         slug = hashlib.sha256(valid.encode("utf-8")).hexdigest()[:24]
         directory = self.root / ".ensemble-diagnostics" / self.domain / slug
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"pack-{len(frame['packs']):06d}.nc"
+        # After the highest number in use: a member that went back may have taken its pack out of the middle (give_back).
+        number = 1 + max((int(Path(row["path"]).stem.rsplit("-", 1)[1]) for row in frame["packs"]), default=-1)
+        path = directory / f"pack-{number:06d}.nc"
         if path.exists():
             raise FileExistsError("diagnostic scratch path already exists; an unowned file cannot be replaced")
         pending = path.with_suffix(".nc.pending")
@@ -778,6 +780,35 @@ class NativeDiagnosticSpool:
         frame["members_received"] = sorted(frame["members_received"] + list(ids))
         self._manifest()
         return len(frame["members_received"]) == self.members
+
+    def give_back(self, member, valid_time):
+        """Take one member's words out of an hour that waits for others; False when they came in a pack with others'.
+
+        The member goes back to a checkpoint and files the hour again (gpuwm.ensemble.step_back)."""
+        import shutil
+        valid = str(valid_time)
+        with self._lock:
+            frame = self.frames[valid]
+            pack = next((row for row in frame["packs"] if tuple(row["member_ids"]) == (member,)), None)
+            if pack is None:
+                return False
+            frame["packs"].remove(pack)
+            frame["members_received"].remove(member)
+            path = Path(pack["path"])
+            path = path if path.is_absolute() else self.root / path
+            path.unlink(missing_ok=True)
+            if not frame["members_received"]:
+                del self.frames[valid]
+                shutil.rmtree(path.parent, ignore_errors=True)
+            self._manifest()
+            return True
+
+    def forget_member_files(self, paths):
+        with self._lock:
+            kept = [row for row in self.member_files if row["path"] not in paths]
+            if len(kept) != len(self.member_files):
+                self.member_files = kept
+                self._manifest()
 
     def drop_undrawn_frame(self, valid_time):
         """Forget an hour that was filed but never drawn (its draw failed or was stopped), so it can be filed again.
@@ -1642,6 +1673,8 @@ class HeadlineDiagnosticCollector:
         self._kernels = {}
         self._events = {}
         self._resume_output_ticks, self._resume_rain_ticks = set(), {}
+        #: ``(domain, hour, member)`` of the hours drawn before the member went back past them (gpuwm.ensemble.step_back).
+        self.drawn_before = set()
         from gpuwm.ensemble.product_consumer import DiagnosticProductConsumer
         from gpuwm.ensemble.history_ledger import EnsembleHistoryLedger
         self.gpu_replay = bool(gpu_replay)
@@ -1829,7 +1862,7 @@ class HeadlineDiagnosticCollector:
             spool.gust_unavailable = self.gust_unavailable
         _note_once(self, "gust", f"ensemble gust: off for the rest of this run: {self.gust_unavailable}")
 
-    def _member_severe(self, *, state, fields, streamed, latitude, longitude, geometry, device):
+    def _member_severe(self, *, state, fields, streamed, latitude, longitude, geometry, device, grid_id=None):
         """This member frame's severe and pressure planes on the device (gpuwm.ensemble.severe), {} without its rows."""
         from gpuwm.ensemble.severe import diagnose, member_inputs, memory_plan as severe_memory_plan, pressure_grid
         found = member_inputs(state=state, fields=fields, streamed=streamed)
@@ -1850,7 +1883,8 @@ class HeadlineDiagnosticCollector:
                 held.pop(next(iter(held)))
             held[geometry] = pressure_grid(latitude, longitude)
         return diagnose(rows, latitude=latitude, grid=held[geometry], workspace=workspaces[key].arrays,
-                        array_module=self.xp, shift=shift)
+                        array_module=self.xp, shift=shift,
+                        spacing_m=getattr(self, "grid_spacings", {}).get(grid_id))
 
     def _makes_severe(self):
         """Whether this run asks for a field of gpuwm.ensemble.severe and makes them."""
@@ -2340,16 +2374,29 @@ class HeadlineDiagnosticCollector:
 
     def _take_map_attributes(self, model):
         """Each domain's map projection, off the first member's model, for every combined file of that domain (the spools
-        a restart had already rebuilt take it too). A model without a tree of domains names no projection."""
+        a restart had already rebuilt take it too), and its grid spacing. A model without a tree of domains names neither."""
         with self._lock:                    # members start on threads of their own, and one may be opening its files
             held = self.__dict__.setdefault("map_attributes", {})
             for node in getattr(model, "walk_parent_first", tuple)():
                 grid = int(node.cfg.grid_id)
-                rows = domain_map_attributes(getattr(node, "grid", None), getattr(node.cfg, "run", None))
+                run = getattr(node.cfg, "run", None)
+                if getattr(run, "dx", None) is not None:
+                    self.__dict__.setdefault("grid_spacings", {}).setdefault(grid, float(run.dx))
+                rows = domain_map_attributes(getattr(node, "grid", None), run)
                 if rows and grid not in held:
                     held[grid] = rows
                     for spool in (s for (name, _), s in self.spools.items() if name.split("-", 1)[0] == f"d{grid:02d}"):
                         spool.map_attributes = dict(rows)
+
+    def member_mark(self, member_id, seconds):
+        """What the collector holds of a member at its checkpoint, for :meth:`member_take_back`, or None."""
+        from gpuwm.ensemble import step_back
+        return step_back.mark(self, index(member_id), seconds)
+
+    def member_take_back(self, member_id, held):
+        """Put a member back to a mark (None: to its start); the hours whose maps stay as they were drawn."""
+        from gpuwm.ensemble import step_back
+        return step_back.take_back(self, index(member_id), held)
 
     def committed_step(self, *, node, model):
         """Keep each original member's extrema before its nest can move."""
@@ -2749,7 +2796,7 @@ class HeadlineDiagnosticCollector:
             try:
                 diagnosed.update(self._member_severe(state=state, fields=fields, streamed=streamed is not None,
                                                      latitude=latitude, longitude=longitude, geometry=geometry,
-                                                     device=device))
+                                                     device=device, grid_id=index(grid_id)))
             except Exception as error:  # noqa: BLE001 - the member and every other product go on without them
                 self._contain_severe_failure(error)
         if tick:
@@ -2799,10 +2846,11 @@ class HeadlineDiagnosticCollector:
         else:
             began = maxima_periods.closed_before(self.member_window_times.get(member_id), supplied, valid_time)
         maxima = {name: totals_stamp(since) for name, since in began.items()}
-        complete = spool.submit(supplied, member_ids=(member_id,), valid_time=valid,
+        drawn = (spool.domain, valid, index(member_id)) in self.drawn_before
+        complete = not drawn and spool.submit(supplied, member_ids=(member_id,), valid_time=valid,
                                 unavailable_fields=requested - set(supplied), array_module=xp,
                                 **({"maxima_since": maxima} if maxima else {}))
-        if any(name in supplied for name in ("ice_accretion", "freezing_rain_total")):
+        if not drawn and any(name in supplied for name in ("ice_accretion", "freezing_rain_total")):
             with spool._lock:
                 frame = spool.frames[valid]
                 used = set(frame.get("ice_sampling_intervals_hours", []))

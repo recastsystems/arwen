@@ -609,6 +609,21 @@ def test_a_nest_stating_no_cumulus_keeps_it_off_when_the_root_gets_one(tmp_path,
     assert _runs(mixed, "cu_physics") == [1, 0]
 
 
+def test_a_family_by_itself_is_a_choice_and_any_other_word_is_refused(tmp_path):
+    """The breakage: the form `gpuwm domain --physics-choices` takes was dropped word by word, and the check answered that the
+    default suite runs."""
+    nested = pc.check({"choices": {"microphysics": "nssl2-mp18", "pbl": "mynn"}, "dx_km": 3})
+    flat = pc.check({"microphysics": "nssl2-mp18", "pbl": "mynn", "dx_km": 3})
+    assert flat == nested and "mp_physics = 18" in flat["experiment_toml"]
+    assert pc.check({"microphysics": "nssl2-mp18", "choices": {"pbl": "mynn"}, "dx_km": 3}) == nested
+    with pytest.raises(pc.CatalogError, match="has no 'nonsense'"):
+        pc.check({"nonsense": {"a": "b"}})
+    with pytest.raises(pc.CatalogError, match="did you mean microphysics"):
+        pc.check({"microphysic": "nssl2-mp18"})
+    with pytest.raises(pc.CatalogError, match="names microphysics twice"):
+        pc.check({"microphysics": "nssl2-mp18", "choices": {"microphysics": "thompson-mp8"}})
+
+
 def test_a_misspelled_setting_is_refused_by_name_and_nothing_is_written(tmp_path):
     with pytest.raises(pc.CatalogError, match=r"No setting called 'mp_physcs'; did you mean mp_physics\?"):
         pc.check({"settings": {"mp_physcs": 50}})
@@ -1049,3 +1064,12 @@ def test_the_printed_list_names_the_suites_the_domain_command_writes(capsys, sou
     written = {row["id"]: row["components"] for row in pc.catalog(source=source)["suites"] if row["id"] in (fine, coarse)}
     assert marked == {(family, scheme) for parts in written.values() for family, scheme in parts.items()
                       if family in families}
+
+
+def test_the_json_names_the_suite_gpuwm_domain_writes_at_each_spacing():
+    document = pc.catalog()
+    written = {row["profile_id"] for row in document["spacing_defaults"] if row["admitted"] or row["admitted_nested"]}
+    assert {row["id"] for row in document["suites"] if row["default_at"]} == written
+    marked = {scheme["id"] for family in document["families"] if family["id"] == "microphysics"
+              for scheme in family["schemes"] if scheme["default_at"]}
+    assert marked == {row["components"]["microphysics"] for row in document["suites"] if row["id"] in written}

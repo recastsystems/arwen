@@ -141,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             process.write("\n")
             process.flush()
             os.fsync(process.fileno())
-        with (directory / "ready").open("x") as ready:
+        with (directory / "ready").open("x", encoding="utf-8") as ready:
             ready.flush()
             os.fsync(ready.fileno())
         # Bound an abandoned pre-launch handshake. This does not set a limit

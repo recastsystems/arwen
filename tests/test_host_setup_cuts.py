@@ -263,3 +263,34 @@ def test_retained_plan_and_receipt_allocation_inventory_is_inside_priced_margin(
     assert not pp.SourceInventory.from_shapes(shapes).hydrometeor_replays
     shapes['QR'] = (3, 4, 7)
     assert pp.SourceInventory.from_shapes(shapes).hydrometeor_replays
+
+
+@pytest.mark.parametrize("length", [1, 127, 16383, 32506, 65274, 65536, 131073])
+def test_hydrometeor_text_is_the_exact_level_nine_stream(length):
+    import base64
+    import zlib
+    from gpuwm.ingest import host_arrays
+
+    rng = np.random.default_rng(length)
+    # Arbitrary packed mask bytes, long runs, and sparse species labels.
+    sparse = np.zeros(length, np.uint8)
+    sparse[::31] = rng.integers(0, 6, size=sparse[::31].size, dtype=np.uint8)
+    for data in (rng.integers(0, 256, size=length, dtype=np.uint8), np.zeros_like(sparse), sparse):
+        text = host_arrays.encode_hrrr_labels(data)
+        assert text == base64.b64encode(zlib.compress(data, level=9)).decode("ascii")
+        restored = real._decode_hrrr_disposition_labels(text, expected_bytes=length)
+        assert not restored.flags.writeable
+        assert restored.tobytes() == data.tobytes()
+
+
+def test_hydrometeor_receipt_rejects_truncation_trailing_members_and_bad_checksums():
+    import base64
+    import zlib
+
+    data = zlib.compress(bytes(range(16)), level=9)
+    for bad in (data[:-1], data + b"!", data + data, data[:-1] + bytes([data[-1] ^ 1])):
+        with pytest.raises(ValueError):
+            real._decode_hrrr_disposition_labels(base64.b64encode(bad).decode(), expected_bytes=16)
+    for size in (1, 15, 17):
+        with pytest.raises(ValueError, match="wrong length"):
+            real._decode_hrrr_disposition_labels(base64.b64encode(data).decode(), expected_bytes=size)

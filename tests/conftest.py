@@ -28,6 +28,7 @@ import os
 import pathlib
 import sys
 import re
+import shutil
 
 # Kernel numerics for the battery (owner ruling 2026-10-16: fast is the default, strict the opt-in).  The
 # column oracles grade units word for word against WRF, so the battery names strict before gpuwm loads when
@@ -526,6 +527,85 @@ def _skip_for_the_absent_cupy(item, error: BaseException) -> None:
                 "pip install 'gpuwm[gpu-cu12]'")
 
 
+#: Asked for by the tests that compile kernel text for the processor.
+_HOST_COMPILERS = {"c++", "g++", "cc", "gcc", "clang", "clang++"}
+
+
+def _without_the_host_compilers(which):
+    """``shutil.which`` on Windows: the compilers that build a POSIX shared object are not there.
+
+    THE BREAKAGE (public ci 52830427603, 3.1.4): the hosted Windows runner has a MinGW on its path, and Python cannot load
+    the libraries it builds: 109 tests of kernel text failed for that. The text is the same on Linux, where they run.
+    """
+    def asked(command, *args, **kwargs):
+        return None if str(command).lower().removesuffix(".exe") in _HOST_COMPILERS else which(command, *args, **kwargs)
+    return asked
+
+
+if sys.platform == "win32":
+    shutil.which = _without_the_host_compilers(shutil.which)
+
+
+_ON_WINDOWS = sys.platform == "win32"
+
+#: What Python on Windows does not have, by module.
+_POSIX_ONLY = {
+    "os": {"chown", "fork", "getegid", "geteuid", "getgid", "getloadavg", "getpgid", "getpgrp", "getsid", "getuid", "killpg",
+           "mkfifo", "nice", "openpty", "posix_fadvise", "posix_fallocate", "pread", "sched_getaffinity",
+           "sched_setaffinity", "setpgid", "setsid", "statvfs", "sysconf", "uname", "waitid"},
+    "signal": {"SIGALRM", "SIGCONT", "SIGHUP", "SIGKILL", "SIGQUIT", "SIGSTOP", "SIGUSR1", "alarm", "pthread_sigmask", "setitimer"},
+    "socket": {"AF_UNIX"},
+    "time": {"tzset"},
+}
+_POSIX_MODULES = {"fcntl", "grp", "pty", "pwd", "resource", "termios", "tty"}
+_ASKED_OF_A_MODULE = re.compile(r"module '(\w+)'(?: from [^>]*>| \([^)]*\)>)? has no attribute '(\w+)'")
+_REPOSITORY = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _what_windows_lacks(error: BaseException) -> str | None:
+    """What a test itself asks for that Windows does not have, or None for everything else.
+
+    A program's own line that asks for it is a fault on Windows, so the last line of this repository in the traceback has
+    to be a test's: a call of POSIX, a file name with a colon (a met_em or wrfout file as Linux names it), or a script with
+    ``#!`` that stands in for a program.
+    """
+    steps, walk = [], error.__traceback__
+    while walk is not None:
+        steps.append(walk.tb_frame)
+        walk = walk.tb_next
+    own = [path for path in (pathlib.Path(step.f_code.co_filename) for step in steps)
+           if path.is_relative_to(_REPOSITORY) and "site-packages" not in path.parts]
+    if isinstance(error, OSError):
+        for step in steps:
+            if step.f_code.co_name == "__init__" and pathlib.Path(step.f_code.co_filename).name == "subprocess.py":
+                given = step.f_locals.get("executable") or step.f_locals.get("args")
+                given = given if isinstance(given, (str, bytes)) or hasattr(given, "__fspath__") else (list(given or ()) or [""])[0]
+                try:
+                    with open(given, "rb") as script:
+                        return "stands a script in for a program" if script.read(2) == b"#!" else None
+                except OSError:
+                    return None
+    if not own or own[-1].parent != _REPOSITORY / "tests" and not own[-1].name.startswith("test_"):
+        return None
+    if isinstance(error, ModuleNotFoundError):
+        return f"imports {error.name}" if error.name in _POSIX_MODULES else None
+    if isinstance(error, AttributeError):
+        asked = _ASKED_OF_A_MODULE.search(str(error))
+        return f"calls {asked[1]}.{asked[2]}" if asked and asked[2] in _POSIX_ONLY.get(asked[1], ()) else None
+    if isinstance(error, OSError) and any(
+            ":" in re.sub(r"^[A-Za-z]:(?=[\\/])", "", name)
+            for name in (error.filename, error.filename2) if isinstance(name, str)):
+        return "writes a file name with a colon"
+    return None
+
+
+def _skip_for_windows(error: BaseException) -> None:
+    """Skip a test that asks for what Windows does not have, or return so that the caller raises."""
+    why = _what_windows_lacks(error) if _ON_WINDOWS else None
+    if why is not None:
+        pytest.skip(f"this test {why}, which Windows does not have; it runs on Linux")
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_setup(item):
     """The same answer during SETUP, where a fixture reaches the device.
@@ -541,6 +621,7 @@ def pytest_runtest_setup(item):
         return (yield)
     except BaseException as error:
         _skip_for_the_absent_cupy(item, error)
+        _skip_for_windows(error)
         raise
 
 
@@ -579,6 +660,7 @@ def pytest_runtest_call(item):
         return (yield)
     except BaseException as error:
         _skip_for_the_absent_cupy(item, error)
+        _skip_for_windows(error)
         raise
 
 
@@ -1254,6 +1336,16 @@ def _reader_probe_answered_by_the_real_reader():
 
 #: The numerics mode the running test found, before its own fixtures.
 _BATTERY_NUMERICS = pytest.StashKey()
+
+
+def without_switches() -> dict[str, str]:
+    """This process's environment without gpuwm's switches, for a program of its own.
+
+    A name that holds the path of a library stays: without it the program took the older library of an installed package
+    and stopped, and the test said nothing about what it tests.
+    """
+    return {name: value for name, value in os.environ.items()
+            if not name.startswith(("GPUWM_", "ARWEN_")) or os.path.isfile(value)}
 
 
 def drop_kernel_handles() -> None:
@@ -2139,3 +2231,25 @@ def _gate_on_case_inputs(items) -> None:
                     reason=f"this machine does not hold the case inputs: "
                            f"{absent}"))
                 break
+
+
+@pytest.fixture
+def catalog_without_oxidants(tmp_path, monkeypatch):
+    """Keep the enabled source and remove just its three prescribed state fields."""
+    import json
+    from gpuwm import chem_table
+
+    root = tmp_path / "chem"
+    root.mkdir()
+    shutil.copyfile(chem_table.CHEM_DATA_ROOT / "schema.v1.json", root / "schema.v1.json")
+    for group in ("species", "sets", "sources", "diagnostics"):
+        (root / group).mkdir()
+        for source in (chem_table.CHEM_DATA_ROOT / group).glob("*.json"):
+            shutil.copyfile(source, root / group / source.name)
+    path = root / "species" / "gocart.json"
+    table = json.loads(path.read_text(encoding="utf-8"))
+    omitted = {"backg_oh", "backg_h2o2", "backg_no3"}
+    assert omitted <= {row["name"] for row in table["rows"]}
+    table["rows"] = [row for row in table["rows"] if row["name"] not in omitted]
+    path.write_text(json.dumps(table), encoding="utf-8")
+    monkeypatch.setattr(chem_table, "CHEM_DATA_ROOT", root)

@@ -488,6 +488,13 @@ def solve_updated(state, q, wwI, mu_new, dt: float, *, ring: int) -> None:
 
 #: The scalars a list holds. The define also asks kernels/ieva.cu for the list's kernel, in a unit of its own.
 IEVA_LIST = 256
+#: Threads that share the scalars of the gathered columns.
+IEVA_THREADS = 1 << 17
+
+
+def columns_shape(ny: int, nx: int) -> tuple[int, int]:
+    """The columns with an implicit flux: their number in the first word, then two words for each (kernels/ieva.cu)."""
+    return (2, ny * nx + 1)
 
 
 def solve_updated_rows(state, rows, wwI, mu_new, dt: float, *, ring: int) -> None:
@@ -501,8 +508,14 @@ def solve_updated_rows(state, rows, wwI, mu_new, dt: float, *, ring: int) -> Non
     nz, ny, nx = state.p.shape
     words = np.zeros(IEVA_LIST, dtype=np.uint64)
     words[:len(rows)] = [q.data.ptr for q in rows]
-    get_kernel_int_defines("ieva", "ieva_update_list", (("IEVA_KMAX", level_tier(nz)), ("IEVA_LIST", IEVA_LIST)))(
-        _blocks(ny * nx), (_TPB,),
-        (words.view(np.dtype(("V", words.nbytes))), np.int32(len(rows)), wwI, state.c1h, state.c2h,
+    sizes = np.int32(nz), np.int32(ny), np.int32(nx)
+    defines = (("IEVA_KMAX", level_tier(nz)), ("IEVA_LIST", IEVA_LIST))
+    columns = state.scratch(columns_shape(ny, nx), "ieva_columns")
+    columns[0, :1].fill(0)
+    get_kernel_int_defines("ieva", "ieva_update_columns", defines)(
+        _blocks(ny * nx), (_TPB,), (wwI, columns, *sizes, np.int32(ring)))
+    get_kernel_int_defines("ieva", "ieva_update_list", defines)(
+        _blocks(min(ny * nx * len(rows), IEVA_THREADS)), (_TPB,),
+        (words.view(np.dtype(("V", words.nbytes))), np.int32(len(rows)), columns, wwI, state.c1h, state.c2h,
          cp.ascontiguousarray(mu_new, dtype=DTYPE), state.rdnw, DTYPE(dt), state.msft, np.int32(state.has_msf),
-         np.int32(nz), np.int32(ny), np.int32(nx), np.int32(ring)))
+         *sizes))

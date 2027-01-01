@@ -35,12 +35,12 @@
 //! Over the ocean (terrain under 5 m) both reductions agree with PRMSL to
 //! 0.14 hPa RMS, because there is no fictitious column to argue about.
 
-/// Dry-air gas constant, J/(kg K), as the NCEP post uses it.
-pub const RD: f64 = 287.04;
-/// Gravity, m/s^2.
-pub const G: f64 = 9.80665;
-/// The standard-atmosphere lapse rate, K/m.
-pub const LAPSE: f64 = 0.0065;
+#[path = "../../../vendor/crates-io/wrf-core/src/ground.rs"]
+mod ground;
+pub use ground::{
+    COLUMN_WEIGHT_FROM_GRID_M, G, LAPSE, LOWEST_LEVEL_MAX_ABOVE_GROUND_M, RD, ground_pressure_pa, starts_from_lowest_level,
+};
+
 /// The Shuell warm-column threshold, K.
 pub const SHUELL_TC: f64 = 290.66;
 
@@ -61,7 +61,8 @@ pub fn shuell_sea_level_temperature(t_ground: f64, terrain_m: f64) -> f64 {
 
 /// Sea-level pressure, Pa, by the NCEP Shuell reduction.
 ///
-/// * `surface_pressure_pa`, `terrain_m`: the column's surface;
+/// * `surface_pressure_pa`, `terrain_m`: the pressure at the ground (the file's surface pressure, on a fine grid
+///   [`ground_pressure_pa`]) and the ground's height;
 /// * `t_lowest_k`, `qv_lowest`, `z_lowest_m`: the lowest model level's
 ///   temperature (K), water-vapour mixing ratio (kg/kg) and height above sea
 ///   level (m).
@@ -143,6 +144,69 @@ mod tests {
         let q = shuell_mslp_pa(90_000.0, 1_000.0, 280.0, 0.0, 990.0);
         let expected = 90_000.0 * (2.0 * G * 1_000.0 / (RD * (280.0 + LAPSE * 1_000.0 + 280.0))).exp();
         assert!((q - expected).abs() < 1e-6);
+    }
+
+    /// A column in balance on ground at `terrain` m, its lowest level `above` m up: (its pressure, temperature, vapour and
+    /// the weight of the whole column).
+    fn balanced(terrain: f64, above: f64) -> (f64, f64, f64, f64) {
+        let weight = 101_300.0 * (1.0 - LAPSE * terrain / 295.0).powf(G / (RD * LAPSE));
+        let (t, q) = (295.0 - LAPSE * (terrain + above), 0.012);
+        let tv = t * (1.0 + 0.608 * q);
+        (weight * (-G * above / (RD * (tv + 0.5 * LAPSE * above))).exp(), t, q, weight)
+    }
+
+    #[test]
+    fn a_column_in_balance_starts_where_its_weight_does() {
+        for (terrain, above) in [(-80.0, 9.0), (0.0, 4.0), (300.0, 25.0), (1_600.0, 30.0), (4_200.0, 60.0), (900.0, 400.0)] {
+            let (p, t, q, weight) = balanced(terrain, above);
+            let ground = ground_pressure_pa(p, t, q, above).unwrap();
+            assert!((ground - weight).abs() < 0.01, "{terrain} m, level {above} m up: {ground} {weight}");
+            let (new, old) = (shuell_mslp_pa(ground, terrain, t, q, terrain + above), shuell_mslp_pa(weight, terrain, t, q, terrain + above));
+            assert!((new - old).abs() < 0.02, "{terrain} m: {new} {old}");
+        }
+    }
+
+    #[test]
+    fn the_low_under_an_updraft_is_on_the_map_and_the_columns_weight_is_not() {
+        // 6 hPa less at the lowest level than the weight of the air above it holds: ground under sea level, low and high.
+        for terrain in [-80.0, 0.0, 350.0, 2_500.0] {
+            let (p, t, q, weight) = balanced(terrain, 12.0);
+            let ground = ground_pressure_pa(p - 600.0, t, q, 12.0).unwrap();
+            assert!((weight - ground - 600.0).abs() < 2.0, "{terrain} m: {ground} {weight}");
+            let z = terrain + 12.0;
+            let (map, by_weight) = (shuell_mslp_pa(ground, terrain, t, q, z), shuell_mslp_pa(weight, terrain, t, q, z));
+            let scale = by_weight / weight;
+            assert!((by_weight - map - 600.0 * scale).abs() < 3.0, "{terrain} m: {map} {by_weight}");
+        }
+    }
+
+    #[test]
+    fn only_a_grid_known_to_be_finer_than_the_limit_starts_from_its_lowest_level() {
+        for fine in [1.0, 37.0, 111.0, 333.0, 1_000.0, 1_999.0] {
+            assert!(starts_from_lowest_level(fine), "{fine} m");
+        }
+        // The limit itself, ordinary grids, a file that names no spacing or one in degrees.
+        for coarse in [COLUMN_WEIGHT_FROM_GRID_M, 3_000.0, 12_000.0, 0.0, 0.25, -111.0, f64::NAN, f64::INFINITY] {
+            assert!(!starts_from_lowest_level(coarse), "{coarse}");
+        }
+    }
+
+    #[test]
+    fn a_level_that_cannot_stand_for_the_ground_gives_no_pressure() {
+        for (p, t, above) in [
+            (f64::NAN, 290.0, 10.0),
+            (0.0, 290.0, 10.0),
+            (95_000.0, f64::NAN, 10.0),
+            (95_000.0, 0.0, 10.0),
+            (95_000.0, 290.0, -1.0),
+            (95_000.0, 290.0, f64::NAN),
+            (50_000.0, 260.0, 5_000.0),
+        ] {
+            assert_eq!(ground_pressure_pa(p, t, 0.01, above), None, "{p} {t} {above}");
+        }
+        // Missing vapour is dry air, as in the reduction.
+        assert_eq!(ground_pressure_pa(95_000.0, 290.0, f64::NAN, 10.0), ground_pressure_pa(95_000.0, 290.0, 0.0, 10.0));
+        assert_eq!(ground_pressure_pa(95_000.0, 290.0, 0.01, 0.0), Some(95_000.0));
     }
 
     #[test]

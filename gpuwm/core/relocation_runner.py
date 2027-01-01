@@ -1104,7 +1104,7 @@ class RelocationRunner:
             scratch_arena=getattr(model, "_scratch_arena", None),
             dycore_state_workspace=getattr(
                 model, "_dycore_state_workspace", None),
-            staging=self.staging,
+            staging=self.staging, release_outgoing=True,
             reground_descendant=self._reground_releasing(before_rebuild),
             earth_fixed_descendants=frozenset(
                 {int(self.config.grid_id)}),
@@ -1483,7 +1483,7 @@ class RelocationRunner:
                 scratch_arena=getattr(model, "_scratch_arena", None),
                 dycore_state_workspace=getattr(
                     model, "_dycore_state_workspace", None),
-                staging=self.staging,
+                staging=self.staging, release_outgoing=True,
                 reground_descendant=self.reground_descendant,
                 restoring_checkpoint=True,
                 **reconstruction_args)
@@ -1687,7 +1687,7 @@ class RelocationRunner:
             scratch_arena=getattr(model, "_scratch_arena", None),
             dycore_state_workspace=getattr(
                 model, "_dycore_state_workspace", None),
-            staging=self.staging,
+            staging=self.staging, release_outgoing=True,
             reground_descendant=self._reground_releasing(before_rebuild),
             echo_watchers=self._echo_watchers(model),
             on_before_release=(

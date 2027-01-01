@@ -466,7 +466,7 @@ def test_the_ground_of_a_nest_born_inside_a_moved_one_ends_where_its_moves_end(a
     own = "moves = [ { at_seconds = 900.0, di_parent_cells = 2, dj_parent_cells = 0 } ]\n"
     experiment = build_experiment(tomllib.loads(head + "[[domain]]\n" + inner.rstrip("\n") + "\n" + own), source="x")
     today, plan = planned_corridor(experiment, experiment.domain(3)), wg.MovingGround(experiment).plans[3]
-    assert today.reach["whole_frame"]
+    assert not today.reach["whole_frame"]   # its birth has a time, so its ground has an end in either case
     if not bounded:
         assert plan == today
         return

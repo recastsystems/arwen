@@ -169,7 +169,8 @@ def test_snow_melts_with_the_heat_it_is_given(built, snow):
             heat_in += float(run.c.out["snoh"][0]) * run.dt
         ratio[heat] = heat_in / 3.35e5 / float(run.c.field["snom"][0])
     assert ratio[True] == pytest.approx(1.0, abs=0.01), ratio
-    assert snow == "wrf_461" or ratio[False] < 0.7, ratio
+    # RUC's own heat step pays for it to a tenth since ruc_tier.snow_melt_share (3.1.5); before, HRRR's form paid less than 0.7.
+    assert ratio[False] == pytest.approx(1.0, abs=0.1), ratio
 
 
 #: air C, ground C, snow mm, sky W/m2: the ground's temperature lies within the range of the air's

@@ -53,7 +53,7 @@ def test_card_and_cpp_agree(tmp_path, monkeypatch, pbl, mp):
         a, b = cp.asnumpy(card._scratch[slot]).astype("f8"), plain._scratch[slot].astype("f8")
         off = np.abs(a - b).max() / max(np.abs(b).max(), 1e-30)
         print(slot, "largest", b.max(), "off by", off)
-        assert off < 2e-5, slot
+        assert off < (5e-7 if slot in severe.PRESSURE_SLOTS else 2e-5), slot     # a twentieth of a pascal
 
 
 def test_helicity_is_up_heli_max_on_the_card(monkeypatch):

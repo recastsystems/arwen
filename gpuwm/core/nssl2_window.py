@@ -61,7 +61,7 @@ def source(text, function):
     body = text[start:]
     if function == "nssl2_sediment_all_parallel_64":
         import re
-        columns = list(re.finditer(r"    const int col = blockIdx\.x \* ([48]) \+ threadIdx\.x;", body))
+        columns = list(re.finditer(r"    const int col = blockIdx\.x \* ([248]) \+ threadIdx\.x;", body))
         if len(columns) != 1 or body.index("if (category == 6)") > columns[0].start():
             raise RuntimeError("NSSL grouped fallout layout changed")
         marker, width = columns[0].group(0, 1)

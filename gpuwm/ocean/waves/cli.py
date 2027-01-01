@@ -54,13 +54,13 @@ def validate_config(config):
 
 def run(config_path):
     candidate = Path(config_path)
-    document={} if candidate.suffix.lower()==".toml" else json.loads(candidate.read_text())
+    document={} if candidate.suffix.lower()==".toml" else json.loads(candidate.read_text(encoding="utf-8"))
     if candidate.suffix.lower() == ".toml" or "prepared" in document.get("waves",document):
         from .prepared_run import run as run_prepared
         return run_prepared(config_path)
     import cupy as cp
     config_path = Path(config_path).resolve()
-    config = json.loads(config_path.read_text())
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     validate_config(config)
     resolve = lambda value: (config_path.parent / value).resolve()
     output = resolve(config["output"])
@@ -89,7 +89,7 @@ def run(config_path):
         subprocess.run([str(binary), "pack", str(resolve(config["forcing"])),
                         str(resolve(config["bathymetry"])), str(packed)], check=True, timeout=600)
         receipt["stages"]["prepare"] = {"wall_seconds": time.monotonic() - stage, "parallelism": "Rust scoped workers; NetCDF-C boundary serialized", "workers": int(os.environ.get("WAVES_IO_THREADS", 8))}
-        manifest = json.loads((packed / "manifest.json").read_text())
+        manifest = json.loads((packed / "manifest.json").read_text(encoding="utf-8"))
         ny, nx, nt = manifest["ny"], manifest["nx"], manifest["nt"]
         # Byte loading and transfer only. Reorder, units, masks, interpolation and
         # NetCDF serialization are native. No Python field arithmetic.
@@ -170,7 +170,7 @@ def run(config_path):
                     capture_wall += time.monotonic() - capture_start
                 receipt["frames"].append(entry)
                 print(json.dumps({"frame": frame, **entry}), flush=True)
-                receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+                receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
                 frame += 1
                 next_output += interval
             if when >= end - 1e-6:
@@ -203,7 +203,7 @@ def run(config_path):
         raise
     finally:
         receipt["wall_seconds"] = time.monotonic() - start
-        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return 0
 
 def capture_layout(nf, nd):

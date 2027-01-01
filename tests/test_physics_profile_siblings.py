@@ -38,6 +38,7 @@ def test_new_offers_preserve_every_previous_source_order_and_default():
             "morrison-mp10-ysu-mm5-slab-kf-rte-rrtmgp-v1",
             # The HRRR suite with cumulus, for 4 km and coarser.
             "thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1",
+            "nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1",
             # NOAA's RRFS v2 schemes (TEMPO, MYNN, RUC), the sibling of the
             # Thompson MYNN RUC suite since 3bc3e70a95.
             "tempo-mynn-mynn-ruc-rte-rrtmgp-v1"}, (source, added)

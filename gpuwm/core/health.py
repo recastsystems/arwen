@@ -1672,20 +1672,93 @@ class StateHealthValidator:
         for name, words in tables.items():
             getattr(self, "_" + name).set(words)
 
-    def validate(self, *, phase: str | None = None) -> ValidationReport:
-        """Launch the fused gate once and return its compact host result."""
-        import cupy as cp
+    def _launch(self) -> int:
+        """Queue the scan of the state as it is; its two words land in ``self._result``. Returns the number of fields."""
         from gpuwm.core.kernels import get_kernel
 
         self._refresh()
         nfield = len(self.fields)
+        if nfield:
+            kernel = get_kernel("health", "validate_full_state")
+            kernel((self._chunk_count, nfield), (256,), (
+                self._ptr, self._aux, self._size, self._bounds, self._flags,
+                self._planes, self._status, self._rim, self._result, np.int32(nfield),
+                np.uint64(self._chunk)))
+        return nfield
+
+    def queue_scan(self, *, phase: str | None = None):
+        """:meth:`require_healthy` for :mod:`gpuwm.core.late_verdicts`: ``(device bytes, verdict(host bytes))``, or None
+        where there is nothing to scan.
+
+        The same launch and the same rules. The verdict holds the names and shapes of the fields and none of their
+        arrays, which the next step may replace.
+        """
+        import cupy as cp
+
+        if not self._launch():
+            return None
+        moved, words = [], [cp.ravel(self._result).view(cp.uint8)]
+        for number, field in enumerate(self.fields):
+            if field.rule.rim_shift is not None:
+                # As in validate(): the floor of a field whose rim has moved, once per move.
+                bad = _bad_mask(field.values, field.rule).reshape(-1)
+                moved.append(number)
+                words += [cp.ravel(bad.any()).astype(cp.int64).view(cp.uint8),
+                          cp.ravel(bad.argmax()).astype(cp.int64).view(cp.uint8)]
+        known = tuple((field.name, field.rule, tuple(field.values.shape)) for field in self.fields)
+        self.fields = ()
+        self.excluded_integer_fields = ()
+
+        def verdict(host):
+            host = np.asarray(host, dtype=np.uint8)
+            status, packed = (int(word) for word in host[:16].view(np.uint64))
+            for number, (any_bad, first) in zip(moved, host[16:].view(np.int64).reshape(-1, 2)):
+                if any_bad:
+                    status |= known[number][1].status_bit
+                    packed = min(packed, number << 48 | int(first))
+            if packed == (1 << 64) - 1:
+                return
+            number, flat = packed >> 48, packed & _INDEX_MASK
+            if number >= len(known):
+                raise RuntimeError(f"health kernel returned invalid field id {number}")
+            name, rule, shape = known[number]
+            value, reason = self._as_it_is_now(name, rule, shape, flat)
+            raise HealthCheckError(ValidationReport(
+                False, status, name, tuple(int(i) for i in np.unravel_index(flat, shape)), flat, value, reason, phase))
+
+        return cp.concatenate(words), verdict
+
+    def _as_it_is_now(self, name, rule, shape, flat):
+        """The value a late verdict refused and why, read where the run stands now; the scan kept its place only."""
+        collected = (collect_state_fields(self.state, backend="gpu", extra_tables=self.extra_tables)
+                     if self._field_provider is None else self._field_provider())
+        field = next((field for field in collected if field.name == name and tuple(field.values.shape) == shape), None)
+        if field is None:
+            return None, "refused by the scan"
+        value = self._value_at(field, flat)
+        reason = _reason(value, rule, shape=shape, flat=flat)
+        return value, (reason if reason != "unknown invariant failure" else
+                       f"refused by the scan; {value!r} when the scan was read")
+
+    @staticmethod
+    def _value_at(field, flat) -> float:
+        import cupy as cp
+
+        value = float(cp.asnumpy(field.values.reshape(-1)[flat]))
+        if field.auxiliary is not None:
+            if field.aux_mode == "direct":
+                value += float(cp.asnumpy(field.auxiliary.reshape(-1)[flat]))
+            elif field.aux_mode == "level":
+                value += float(cp.asnumpy(field.auxiliary.reshape(-1)[flat // field.plane_size]))
+        return value
+
+    def validate(self, *, phase: str | None = None) -> ValidationReport:
+        """Launch the fused gate once and return its compact host result."""
+        import cupy as cp
+
+        nfield = self._launch()
         if not nfield:
             return ValidationReport(True, 0, phase=phase)
-        kernel = get_kernel("health", "validate_full_state")
-        kernel((self._chunk_count, nfield), (256,), (
-            self._ptr, self._aux, self._size, self._bounds, self._flags,
-            self._planes, self._status, self._rim, self._result, np.int32(nfield),
-            np.uint64(self._chunk)))
         words = cp.asnumpy(self._result).view(np.uint64)
         status, packed = (int(words[0]), int(words[1]))
         # The kernel's rim is the current one. A field whose rim has moved
@@ -1705,14 +1778,7 @@ class StateHealthValidator:
             raise RuntimeError(
                 f"health kernel returned invalid field id {field_number}")
         field = self.fields[field_number]
-        value = float(cp.asnumpy(field.values.reshape(-1)[flat]))
-        if field.auxiliary is not None:
-            if field.aux_mode == "direct":
-                value += float(cp.asnumpy(
-                    field.auxiliary.reshape(-1)[flat]))
-            elif field.aux_mode == "level":
-                value += float(cp.asnumpy(
-                    field.auxiliary.reshape(-1)[flat // field.plane_size]))
+        value = self._value_at(field, flat)
         return ValidationReport(
             False, status, field.name,
             tuple(int(i) for i in np.unravel_index(

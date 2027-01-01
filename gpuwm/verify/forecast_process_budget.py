@@ -105,7 +105,7 @@ def main(argv=None):
             row.update(end_utc=now(),wall_s=time.perf_counter()-a);rec['stages'].append(row)
     def save():
         args.receipt.parent.mkdir(parents=True,exist_ok=True)
-        args.receipt.write_text(json.dumps(rec,indent=2)+'\n')
+        args.receipt.write_text(json.dumps(rec,indent=2)+'\n', encoding="utf-8")
     def snapshot(s):
         return cp.stack([s.thb+s.thp,s.qv,s.qc,s.qi,s.qr,s.qs,s.qg]).astype(cp.float64)
     def reduce(a):
@@ -168,7 +168,7 @@ def main(argv=None):
                 rec['mask_labels']=['interior','model_initial_lt20','model_initial_20_35','model_initial_ge40']
                 rec['mask_provenance']='qualification MODEL masks, not MRMS'
             else:
-                meta=json.loads(args.mask_metadata.read_text())
+                meta=json.loads(args.mask_metadata.read_text(encoding="utf-8"))
                 declared=meta.get('input_authority_sha256',{})
                 if not declared or any(rec['input_authority_sha256'].get(k)!=v for k,v in declared.items()):
                     raise ValueError('mask metadata must match native input-authority hashes')

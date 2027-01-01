@@ -23,6 +23,8 @@ _OTHER_TOOLCHAIN_MARGIN = 256 * _MIB
 # modules and graphs. A card of 84 processors held 42 MiB (566 in all). On one
 # of 70 the bound of the 5070 Ti census, 576 in all, leaves 107.
 _LOADED_MODULES = 108 * _MIB
+# The same for a nest with NSSL and MYNN, whose clock and boundary layer load more of them: 161 MiB at most.
+_MYNN_NEST_MODULES = 200 * _MIB
 
 
 def _up(size, unit=512):
@@ -53,6 +55,7 @@ class ChildWorkspaceEstimate(ExperimentMemoryEstimate):
     shin_scalars: tuple = ()
     aerosol_layout: object | None = None
     mynn_layout: object | None = None
+    whole_beside_bytes: int = 0
 
     @property
     def alloc_estimate_bytes(self):
@@ -61,7 +64,7 @@ class ChildWorkspaceEstimate(ExperimentMemoryEstimate):
 
     @property
     def peak_envelope_bytes(self):
-        return self.alloc_estimate_bytes + self.non_pool_device_bytes
+        return self.alloc_estimate_bytes + self.non_pool_device_bytes + self.whole_beside_bytes
 
     @property
     def envelope_basis(self):
@@ -73,7 +76,7 @@ class ChildWorkspaceEstimate(ExperimentMemoryEstimate):
         return (f"max(build {self.initialization}, step {self.ordinary}, "
                 f"radiation {self.radiation}, history {self.history}, "
                 f"checkpoint {self.checkpoint}) + allocator reserve {self.reserve} "
-                f"+ outside pool {self.non_pool_device_bytes} "
+                f"+ outside pool {self.non_pool_device_bytes + self.whole_beside_bytes} "
                 f"(includes platform allowance {self.toolchain_margin}) "
                 f"= {self.peak_envelope_bytes} bytes")
 
@@ -182,6 +185,27 @@ def _dry_main(cfg, main):
     return bool(main and not cfg.use_theta_m and dry_form(cfg))
 
 
+def listed_child(cfg):
+    """A nest whose blocks are listed one by one here: a planned one, and NSSL with the MYNN of the HRRR recipes (gsd_41).
+
+    THE BREAKAGE: only the MYNN of WRF 4.6.1 was listed. The NSSL suite that ``gpuwm domain`` writes has gsd_41, so its
+    nests got the general price, which counts the borrowed arrays beside the blocks they lie in: 648 x 516 x 49 at 1 km
+    was priced at 21.0 GiB on a card of 16 GB where it takes 11.0, and the size chosen for that card was 390 x 390.
+    Between steps the run holds 9,148 MiB; this list says 9,146 (tests/test_child_prices_as_read.py).
+    """
+    from gpuwm.core import arwen_plus
+
+    if arwen_plus.planned_child(cfg):
+        return True
+    if cfg.mp_physics != 18 or cfg.bl_pbl_physics != 5 or cfg.bl_mynn_version != "gsd_41":
+        return False
+    twin = replace(cfg, bl_mynn_version="wrf_461")
+    if not arwen_plus.planned_child(twin):
+        return False
+    row = arwen_plus._child_set(twin)
+    return row is not None and all(arwen_plus.holds(part, cfg) for part in row[0])
+
+
 def _supported(exp, estimate, profile, *, main=False):
     from gpuwm.config import DEFAULT_COLUMN_CHUNK, radiation_scheme_ids
     from gpuwm.core import arwen_plus, regional_speed, rrtmg_fast
@@ -205,7 +229,7 @@ def _supported(exp, estimate, profile, *, main=False):
             or estimate.column_workspace_bytes != (
                 shinhong_column_workspace_bytes(exp, profile=profile) if shin else 0)
             or estimate.column_chunk != DEFAULT_COLUMN_CHUNK
-            or not (dry or arwen_plus.planned_child(cfg))
+            or not (dry or listed_child(cfg))
             or not regional_speed.fast_defaults_active()
             or regional_speed._mode_now() != "fast"
             or regional_speed.wrf_exact_requested()
@@ -468,6 +492,26 @@ def _outside_pool(exp, profile, *, main=False):
         outside = (profile.cuda_context_bytes + profile.reservation_bytes(max(*frames.values(), stack_bytes(profile)))
                    + SPILL_HEAP_BYTES + CODE_BYTES)
     return _up(outside, _MIB) + margin, margin
+
+
+def _whole_beside_the_pool(exp, profile, outside):
+    """What a whole nest with NSSL and MYNN holds beside the pool above ``outside``, which its tiles were read with.
+
+    THE BREAKAGE: nests of 390 x 390 to 759 x 606 points held 628 to 853 MiB there on a 5070 Ti, and 576 were charged: a
+    nest of 700 x 630 lay 278 MiB above its price. The stack of the solver unit of 128 layers (264 MiB) is there from
+    before the first step to the end, and the loaded modules take the rest. A card of 84 processors held 566 in all with
+    the MYNN of WRF 4.6.1, so its price stays.
+    """
+    from gpuwm.core import preflight
+    from gpuwm.core.child_price_terms import price_checked
+
+    cfg = exp.domains[0].run
+    if cfg.mp_physics != 18 or cfg.bl_pbl_physics != 5 or not (
+            cfg.bl_mynn_version == "gsd_41"
+            or price_checked(profile.compile_platform, "child_pool") and profile.multiprocessor_count == 70):
+        return 0
+    stack = preflight.kernel_local_frame_bytes(exp, profile=profile).get("rrtmgp_rte", 0)
+    return max(0, _up(profile.cuda_context_bytes + profile.reservation_bytes(stack), _MIB) + _MYNN_NEST_MODULES - outside)
 
 
 def cumulus_block_bytes(cfg, profile):
@@ -800,4 +844,4 @@ def estimate_workspace(exp, estimate, profile, *, top_pa, restoring=False, main=
         solver_bytes=rte, toolchain_margin=margin,
         pbl_workspace_bytes=estimate.column_workspace_bytes, private_rate_bytes=private,
         shin_epilogue=epilogue, shin_air_bytes=overlap, shin_nssl=shin_nssl,
-        shin_scalars=scalars, mynn_layout=plan)
+        shin_scalars=scalars, mynn_layout=plan, whole_beside_bytes=0 if main else _whole_beside_the_pool(exp, profile, outside))

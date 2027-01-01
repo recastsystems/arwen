@@ -1167,11 +1167,8 @@ def child_run_name(frame: Path, *, grid_id: int, ratio: int, dx: float) -> str:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+    return npfiles.sha256_file(path)
 
 
 def _file_receipt(path: Path, *, initial=False, final=False) -> dict[str, object]:
@@ -1209,8 +1206,7 @@ def _file_receipts(paths, *, expected=None, label=None, initial=False, final=Fal
     indices = range(len(paths))
     if len(paths) < 2:
         return [read(i) for i in indices]
-    # hashlib releases the GIL for each 1 MiB block. Only one such block
-    # per worker is needed. Consume in history order, including failures.
+    # Consume in history order, including failures.
     try:
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="child-hash") as pool:
             if initial or final:
@@ -1724,7 +1720,7 @@ def _child_boundary_clock(cfg, *, lbc_interval_seconds: float, steps: int,
     seam_ticks = tuple(int(seam * tick_den) for seam in seams)
     from gpuwm.experiment import boundary_seam_inside_a_step
     for told, seam in ([(f"parent frame at {float(seam):g} s", seam) for seam in seams] if seams
-                       else [(f"parent cadence {lbc_interval_seconds:g} s", interval)]) if unit is None else ():
+                       else [(f"parent cadence {float(lbc_interval_seconds):g} s", interval)]) if unit is None else ():
         refusal = boundary_seam_inside_a_step(seam, dt, grid="the child's")
         if refusal is not None:
             raise OfflineChildContractError(f"{told} {refusal}")
@@ -4654,6 +4650,9 @@ def _run(args: argparse.Namespace,
             geography=geography, _initial_donors=initial_donors, batch_levels=batch_levels, _frames=frames,
             **({"_boundary_reads": boundary_reads} if boundary_reads is not None else {}))
     if geography is not None:
+        from gpuwm.offline_child import check_fine_acoustics
+        cfg, acoustic = check_fine_acoustics(cfg, initial, args.child_config)
+        _log("child_fine_acoustics", **acoustic.receipt())
         _log("child_terrain", **_jsonable(dict(initial.receipt["terrain"])))
     if surface_for is not None and surface is not None:
         surface_file_receipts.append(_file_receipt(surface.path, initial=True))
@@ -4732,6 +4731,7 @@ def _run(args: argparse.Namespace,
     continuing = turn is not None and turn.accept(
         cfg, geography, initial, carry, not (devices.enabled or streaming_decision.stream
                                          or strip is not None or child_restart is not None))
+    start_ground = initial.fields.get("START_HGT")
     child = turn.state.child if continuing else build_offline_child_domain_state(initial, cfg)
     # The domain owns the initialized fields now. Keep only what physics
     # setup, output, strip capture and the final report still read. Holding
@@ -4739,17 +4739,10 @@ def _run(args: argparse.Namespace,
     # keep several GiB live alongside the checkpoint buffers.
     initial = replace(initial, microphysics={}, fields={
         key: initial.fields[key] for key in ("XLAT", "XLONG")})
-    if strip is None:
-        edge_report = prepared.edge_receipt
-        if edge_report is None:
-            from dataclasses import replace as replace_prepared
-            boundaries, edge_report = serve_child_edge(
-                prepared.boundaries, cfg, contract.interval_seconds)
-            prepared = replace_prepared(prepared, boundaries=boundaries)
-        elif edge_report["near_zero"]:
-            from gpuwm.explain import tell
-            from gpuwm.ingest.lateral_bc import edge_condensate_words
-            tell(edge_condensate_words(edge_report["near_zero"], "this run"))
+    boundaries, edge_report = serve_child_edge(
+        prepared.boundaries, cfg, contract.interval_seconds,
+        prepared_report=prepared.edge_receipt if strip is None else edge_report)
+    prepared = replace(prepared, boundaries=boundaries)
     if edge.policy == "auto":
         # An archive that already resolves the cores keeps its own linear
         # clock, and the prepared tables' report says so.
@@ -4758,7 +4751,6 @@ def _run(args: argparse.Namespace,
     else:
         edge_report.update(edge_summary)
         edge_seconds = edge.seconds
-    boundaries = prepared.boundaries
     attach_streaming_lateral_boundaries(child, boundaries)
     # Davies clock bind (production semantics): boundary consumers take
     # WRF's post-increment dtbc recurrence from a bound integer-tick
@@ -4814,13 +4806,11 @@ def _run(args: argparse.Namespace,
     if made_species(cfg.mp_physics):
         # The parent's files hold no size bins. They are made before the first step
         # and before anything of an earlier segment or a checkpoint is laid over them.
-        from dataclasses import replace as replace_prepared
-
         from gpuwm import offline_child_bins
         if not continuing and child_restart is None:
             _log("child_bins", **offline_child_bins.start(child, driver.fields["xland"]))
         boundaries = offline_child_bins.edge(boundaries, cfg, child, driver.fields["xland"])
-        prepared = replace_prepared(prepared, boundaries=boundaries)
+        prepared = replace(prepared, boundaries=boundaries)
         attach_streaming_lateral_boundaries(child, boundaries)
         from gpuwm.core.scalar_pack import check_frame
         check_frame(child, cfg)
@@ -4963,6 +4953,24 @@ def _run(args: argparse.Namespace,
         _log("child_restart", **child_restart.receipt(), **({"differs": differs} if differs else {}),
              frames_kept=[str(path) for path in restart_frames])
         publish_start()
+    startup = None
+    if cfg.nest_storm_start and warm is None and not continuing and carry is None:
+        from gpuwm.core.nest_startup import RAMP_SECONDS, begin, resume
+        from gpuwm import wrf_exact
+        if wrf_exact.ENABLED or detached or devices.enabled or streaming_decision.stream:
+            raise OfflineChildContractError(
+                "nest_storm_start reconstructs columns across faces on one resident GPU. "
+                "Use fast numerics, --tiles off and a single device.")
+        lapse = getattr(surface, "terrain_lapse", None)
+        if child_restart is None:
+            depth = None if surface is None else surface.fields.get("PBLH")
+            startup = begin(child, cfg, placement.parent_grid_ratio, pblh=depth,
+                            terrain=start_ground, soil_lapse=lapse)
+            _log("nest_storm_start", seconds=RAMP_SECONDS, boundary_layer=depth is not None,
+                 terrain=start_ground is not None, soil=lapse is not None)
+        elif clock.elapsed_seconds < RAMP_SECONDS:
+            startup = resume(child, cfg, clock.elapsed_seconds, start_ground, lapse)
+    start_ground = None
     # A restart, a move or a warm start is in the driver by now.  What it holds
     # that no window carries goes to the tiles or slabs made below.
     beside_the_store = {}
@@ -5497,6 +5505,12 @@ def _run(args: argparse.Namespace,
     configured = cfg
     try:
         from gpuwm import signal_report
+        if startup is not None:
+            def restore_solver(original):
+                nonlocal stepper
+                stepper = original
+            stepper = startup.wrap(stepper, restore_solver)
+            startup = None
         for step_index in range(first_step, steps + 1) if live is None else live.numbers():
             if signal_report.ASKED is not None:
                 signal_report.stop_now()
@@ -5951,9 +5965,9 @@ def _parser() -> argparse.ArgumentParser:
                         default="auto")
     parser.add_argument("--parent-pressure", action="store_const",
                         const="parent", default=None, dest="child_pressure",
-                        help="keep the parent's pressure, changed by the "
-                             "child's terrain alone, instead of balanced "
-                             "columns (the default)")
+                        help="retain the parent's storm pressure on the child's "
+                             "own terrain. This is the default for fixed moist "
+                             "children at 1 km or finer in fast mode.")
     parser.add_argument("--all-water-pressure", action="store_const",
                         const="all-water", default=None, dest="child_pressure",
                         help="weigh rain, ice and cloud beside dry air and "

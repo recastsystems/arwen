@@ -37,13 +37,13 @@ def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_suffix(path.suffix + '.pending')
-    pending.write_text(json.dumps(value, indent=2, sort_keys=True, default=_json_default) + '\n')
+    pending.write_text(json.dumps(value, indent=2, sort_keys=True, default=_json_default) + '\n', encoding="utf-8")
     pending.replace(path)
 
 
 def load_parents(path):
     path = Path(path).resolve()
-    raw = json.loads(path.read_text())
+    raw = json.loads(path.read_text(encoding="utf-8"))
     rows = raw if isinstance(raw, list) else raw['parents']
     if not rows:
         raise ValueError('--branch-from needs at least one saved parent checkpoint')
@@ -265,6 +265,9 @@ class ThinCapture:
     Copies finish before forecast storage can be reused. No full member
     histories or 3-D fields are retained. Bounded writes provide backpressure.
     """
+    #: A branch that loses stability begins again in a folder of its own with a new capture (gpuwm.stability_retry).
+    one_attempt_only = True
+
     def __init__(self, root, member, pool, cyclone_request=None):
         self.root, self.member, self.pool = Path(root), member, pool
         self.frames, self.pending = [], []
@@ -324,7 +327,7 @@ class ThinCapture:
         if self.cyclone_request is not None:
             from gpuwm.tc.intensity import surface_pressure_hpa
             arrays = {'refl': cp.asnumpy(refl), 'wind10': cp.asnumpy(wind),
-                'mslp': cp.asnumpy(surface_pressure_hpa(state)),
+                'mslp': cp.asnumpy(surface_pressure_hpa(state, self.common.bound_grid.dx)),
                 'latitude': np.asarray(metadata['XLAT'], dtype=np.float32),
                 'longitude': np.asarray(metadata['XLONG'], dtype=np.float32)}
             directory = self.root/'diagnostics'/f'd{grid_id:02d}'/str(episode)/valid_time.strftime('%Y-%m-%d_%H-%M-%S')/f'member-{member_id:05d}'
@@ -510,7 +513,9 @@ def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_
         from gpuwm.prepared_domain_tree_forecast import run_prepared_tree
         from gpuwm.ensemble.runtime_context import MemberOutputCapture, member_output_scope
         from gpuwm.ensemble.production import release_finished_member
+        from gpuwm.prepared_single_domain_forecast import _failure_clock
         from gpuwm.progress_log import ProgressOptions
+        from gpuwm.stability_retry import StepRetry
         # Bound host memory to one parent's archive per card. Prefetch itself
         # reads independent archive arrays in parallel. Keeping all 36 parent
         # archives on each worker exhausts the proof nodes' host RAM.
@@ -522,66 +527,84 @@ def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_
                 started = time.perf_counter()
                 member_root = Path(root)/'members'/f"member-{member['member_id']:05d}"
                 attempt = 1
-                while (member_root/f'attempt-{attempt:03d}').exists():
-                    attempt += 1
-                directory = member_root/f'attempt-{attempt:03d}'
-                directory.mkdir(parents=True, exist_ok=True)
-                capture = ThinCapture(directory, member, writes, cyclone_request)
-                nextgen_capture = None
-                inputs = original = payload = None
-                initializer = BranchInitialization(None, member, amplitude, capture)
-                row = {**member, 'attempt': attempt, 'card': card, 'card_slot': slot,
-                       'status': 'running', 'started_unix': time.time(),
-                       'timing_parallelism': {'parent_archive_read': 'parallel archive prefetch; one-parent bounded cache/card',
-                                              'restore': 'GPU copies + host validation', 'forecast': 'GPU',
-                                              'diagnostic_write': '2 host workers beside forecast'}}
-                atomic_json(directory/'receipt.json', row)
-                try:
-                    if cached_index != member['parent_index']:
-                        cached_inputs = None
-                        cached_index = None
-                        before = time.perf_counter()
-                        cached_inputs = _load_inputs(parents[member['parent_index']],
-                            Path(root)/'parents'/str(member['parent_index']), hours)
-                        cached_index = member['parent_index']
-                        row['parent_preparation_seconds'] = time.perf_counter() - before
-                    inputs, original, payload = cached_inputs
-                    capture.own_nests = own_nest_grids(getattr(inputs, 'experiment', None))
-                    expected = parents[member['parent_index']].get('checkpoint_sha256')
-                    if expected is not None and expected != payload.sha256:
-                        raise ValueError('parent checkpoint changed since its ancestry manifest was sealed')
-                    row['checkpoint_sha256'] = payload.sha256
-                    # Hydro members: bind this member's admitted routing settings and
-                    # capture its reach discharge for the set's NextGen products.
-                    from gpuwm.ensemble.optional_routing import enabled_for, member_settings_scope
-                    inherited = (hydro_settings or {}).get(member['member_id'])
-                    if enabled_for(inputs, inherited_settings=inherited):
-                        from gpuwm.ensemble.nextgen_mass import MemberReachCapture
-                        nextgen_capture = MemberReachCapture(capture, member_id=member['member_id'],
-                            directory=directory, options=hydro_options, array_module=cp)
-                        capture = nextgen_capture
-                    initializer = BranchInitialization(original, member, amplitude, capture)
-                    from gpuwm.io.restart_prefetch import restart_payload_scope
-                    with member_settings_scope(inputs, inherited_settings=inherited), \
-                            restart_payload_scope((payload,)), member_output_scope(MemberOutputCapture(capture, member['member_id'],
-                            keep_member_files=keep_member_files, provenance=member['provenance'])):
-                        report = run_prepared_tree(inputs, output_directory=directory, io_mode='history',
-                            restart=Path(member['checkpoint']), initialization=original, restored_callback=initializer.after_restore,
-                            progress_options=ProgressOptions(progress_every=80))
-                    row.update(status='completed', forecast=report, frames=capture.finish(),
-                               perturbation=initializer.receipt)
-                    if nextgen_capture is not None:
-                        row['nextgen_points'] = nextgen_capture.seal()
-                        row['nextgen_directory'] = str(directory.relative_to(root))
-                    if capture.common is not None:
-                        row['common_wind'] = capture.common.finish(directory/'common-wind')
-                except Exception as error:
-                    row.update(status='failed', error=f'{type(error).__name__}: {error}',
-                               traceback=traceback.format_exc())
+                retry = None
+                while True:
+                    while (member_root/f'attempt-{attempt:03d}').exists():
+                        attempt += 1
+                    directory = member_root/f'attempt-{attempt:03d}'
+                    directory.mkdir(parents=True, exist_ok=True)
+                    again = None
+                    capture = ThinCapture(directory, member, writes, cyclone_request)
+                    nextgen_capture = None
+                    inputs = original = payload = None
+                    initializer = BranchInitialization(None, member, amplitude, capture)
+                    row = {**member, 'attempt': attempt, 'card': card, 'card_slot': slot,
+                           'status': 'running', 'started_unix': time.time(),
+                           'timing_parallelism': {'parent_archive_read': 'parallel archive prefetch; one-parent bounded cache/card',
+                                                  'restore': 'GPU copies + host validation', 'forecast': 'GPU',
+                                                  'diagnostic_write': '2 host workers beside forecast'}}
+                    atomic_json(directory/'receipt.json', row)
                     try:
-                        capture.finish()
-                    except Exception as write_error:
-                        row['diagnostic_finish_error'] = f'{type(write_error).__name__}: {write_error}'
+                        if cached_index != member['parent_index']:
+                            cached_inputs = None
+                            cached_index = None
+                            before = time.perf_counter()
+                            cached_inputs = _load_inputs(parents[member['parent_index']],
+                                Path(root)/'parents'/str(member['parent_index']), hours)
+                            cached_index = member['parent_index']
+                            row['parent_preparation_seconds'] = time.perf_counter() - before
+                        inputs, original, payload = cached_inputs
+                        capture.own_nests = own_nest_grids(getattr(inputs, 'experiment', None))
+                        expected = parents[member['parent_index']].get('checkpoint_sha256')
+                        if expected is not None and expected != payload.sha256:
+                            raise ValueError('parent checkpoint changed since its ancestry manifest was sealed')
+                        row['checkpoint_sha256'] = payload.sha256
+                        # Hydro members: bind this member's admitted routing settings and
+                        # capture its reach discharge for the set's NextGen products.
+                        from gpuwm.ensemble.optional_routing import enabled_for, member_settings_scope
+                        inherited = (hydro_settings or {}).get(member['member_id'])
+                        if enabled_for(inputs, inherited_settings=inherited):
+                            from gpuwm.ensemble.nextgen_mass import MemberReachCapture
+                            nextgen_capture = MemberReachCapture(capture, member_id=member['member_id'],
+                                directory=directory, options=hydro_options, array_module=cp)
+                            capture = nextgen_capture
+                        initializer = BranchInitialization(original, member, amplitude, capture)
+                        if retry is None:
+                            retry = StepRetry(getattr(inputs, 'experiment', None), directory,
+                                              restart=Path(member['checkpoint']))
+                        retry.outdir = directory
+                        from gpuwm.io.restart_prefetch import restart_payload_scope
+                        with member_settings_scope(inputs, inherited_settings=inherited), \
+                                restart_payload_scope((payload,)), retry.leg(), member_output_scope(MemberOutputCapture(capture, member['member_id'],
+                                keep_member_files=keep_member_files, provenance=member['provenance'])):
+                            report = run_prepared_tree(retry.bound(inputs), output_directory=directory, io_mode='history',
+                                restart=Path(member['checkpoint']), initialization=original, restored_callback=initializer.after_restore,
+                                progress_options=ProgressOptions(progress_every=80))
+                        retry.finished()
+                        if retry.attempts:
+                            row['step_retry'] = retry.receipt('RECOVERED')
+                        row.update(status='completed', forecast=report, frames=capture.finish(),
+                                   perturbation=initializer.receipt)
+                        if nextgen_capture is not None:
+                            row['nextgen_points'] = nextgen_capture.seal()
+                            row['nextgen_directory'] = str(directory.relative_to(root))
+                        if capture.common is not None:
+                            row['common_wind'] = capture.common.finish(directory/'common-wind')
+                    except Exception as error:
+                        again = None if retry is None else retry.after(error, _failure_clock(error, 0.))
+                        row.update(status='failed', error=f'{type(error).__name__}: {error}',
+                                   traceback=traceback.format_exc())
+                        try:
+                            capture.finish()
+                        except Exception as write_error:
+                            row['diagnostic_finish_error'] = f'{type(write_error).__name__}: {write_error}'
+                    if again is None:
+                        break
+                    # The member's own branch once more, from its checkpoint with the same perturbation, on shorter steps.
+                    row['goes_on'] = again.said
+                    atomic_json(directory/'receipt.json', row)
+                    del capture, initializer, nextgen_capture
+                    release_finished_member(cp)
                 row['perturbation'] = initializer.receipt
                 row['wall_seconds'] = time.perf_counter()-started
                 row['restore_setup_seconds'] = (None if initializer.restored_at is None else
@@ -614,7 +637,7 @@ def resume_completed(root, receipt, parents, members, hours):
         path = Path(root)/'members'/f"member-{member['member_id']:05d}"/'receipt.json'
         if not path.is_file():
             continue
-        row = json.loads(path.read_text())
+        row = json.loads(path.read_text(encoding="utf-8"))
         if row.get('status') != 'completed':
             continue
         if any(row.get(key) != value for key, value in member.items()):
@@ -740,7 +763,7 @@ def run(args):
     cyclone_request = None
     if getattr(args, 'cyclone_products', None):
         request_path = Path(args.cyclone_products).resolve()
-        cyclone_request = json.loads(request_path.read_text())
+        cyclone_request = json.loads(request_path.read_text(encoding="utf-8"))
         for key in ('best_track', 'observed_radar'):
             if cyclone_request.get(key):
                 cyclone_request[key] = str((request_path.parent/Path(cyclone_request[key])).resolve())
@@ -782,7 +805,7 @@ def run(args):
     if products is not None:
         receipt['nextgen_options'] = products
     if resume:
-        previous = json.loads((root/'ensemble-set.json').read_text())
+        previous = json.loads((root/'ensemble-set.json').read_text(encoding="utf-8"))
         if previous.get('cyclone_products') != cyclone_request:
             raise ValueError('resume needs the same cyclone product request')
         receipt['completed'] = resume_completed(root, previous, parents, members, hours)

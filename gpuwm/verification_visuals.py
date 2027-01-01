@@ -340,19 +340,17 @@ def _reference_covers(arm, bbox) -> bool:
     if bbox is None or arm.get("kind") != "npz":
         return True
     try:
-        import numpy as np
+        from gpuwm.ingest import host_arrays
         from gpuwm.io import npfiles
         with npfiles.load(arm["path"], allow_pickle=False) as data:
             if "lat" not in data.files or "lon" not in data.files:
                 return True
-            lat = np.asarray(data["lat"], dtype=float)
-            lon = (np.asarray(data["lon"], dtype=float) + 180.0) % 360.0 - 180.0
+            coordinates = data.read_many(("lat", "lon"))
+            # An unreadable reference is still offered to the native verifier for diagnosis.
+            lat, lon = (host_arrays.contiguous(coordinates[k]) for k in ("lat", "lon"))
     except (OSError, ValueError, KeyError):
         return True
-    west, south, east, north = (float(v) for v in bbox)
-    west, east = (west + 180.0) % 360.0 - 180.0, (east + 180.0) % 360.0 - 180.0
-    in_lon = (lon >= west) & (lon <= east) if west <= east else (lon >= west) | (lon <= east)
-    return bool(np.any((lat >= south) & (lat <= north) & in_lon))
+    return host_arrays.grid_intersects_box(lat, lon, map(float, bbox))
 
 
 def _reuse_pair(request, entry, selection):
@@ -551,7 +549,7 @@ def _door(door, operation, arguments, schema, *, timeout):
     if _LOCAL_ONLY.get():
         raise RuntimeError("local-only verification cannot invoke a public observation source")
     result = offline.run([str(door.require()), operation, *arguments], program=door.name, error=RuntimeError,
-                         capture_output=True, text=True, errors="replace", timeout=_timeout(timeout))
+                         capture_output=True, text=True, errors="replace", timeout=_timeout(timeout), encoding="utf-8")
     if result.returncode:
         raise RuntimeError(f"{door.name} {operation}: {result.stderr.strip()[-1600:]}")
     record = json.loads(result.stdout)

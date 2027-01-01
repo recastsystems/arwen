@@ -24,11 +24,11 @@ def native_binary():
 
 def invoke(request, *, operation):
     path = Path(request).resolve()
-    document = json.loads(path.read_text())
+    document = json.loads(path.read_text(encoding="utf-8"))
     if document.get("operation") != operation:
         raise ValueError(f"request operation must be {operation}")
     if "sources_file" in document:
-        document["sources"] = json.loads((path.parent / document["sources_file"]).read_text())
+        document["sources"] = json.loads((path.parent / document["sources_file"]).read_text(encoding="utf-8"))
     wave_inputs.hold(document)
     subprocess.run([str(native_binary()), str(path)], check=True, timeout=document.get("timeout_seconds", 7200),
                    **offline.surroundings())
@@ -45,13 +45,13 @@ def load_prepared(path, *, forcing=None):
     """
     import cupy as cp
     path = Path(path)
-    manifest = json.loads((path / "manifest.json").read_text())
+    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("schema") != "gpuwm.waves.prepared/v1":
         raise ValueError("wrong wave prepared schema")
     sources = {name: (path, row) for name, row in manifest["arrays"].items()}
     if forcing is not None:
         forcing = Path(forcing)
-        alternate = json.loads((forcing / "manifest.json").read_text())
+        alternate = json.loads((forcing / "manifest.json").read_text(encoding="utf-8"))
         if alternate.get("schema") != "gpuwm.waves.forcing/v1" or alternate.get("status") != "complete":
             raise ValueError("alternate wave forcing is incomplete")
         with (path / "manifest.json").open("rb") as stream:

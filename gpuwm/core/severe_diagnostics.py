@@ -1,8 +1,9 @@
 """Severe weather fields computed on the card each step (``enable_severe_diagnostics``).
 
 Rotation (UH25, UH03_NOW and the minima UH25_MIN, UH03_MIN, UH02_MIN), a derived 10 m gust (GUST10,
-MAX_GUST10), lightning (LTG_LPI, LTG_RATE, LTG_MAX, LTG_JUMP) and hail size (HAIL_DIAM_2D,
-HAIL_DIAM_MAX). Each has a name no other package writes; the maxima of 2-5 km helicity and of
+MAX_GUST10), lightning (LTG_LPI, LTG_RATE, LTG_MAX, LTG_JUMP), hail size (HAIL_DIAM_2D,
+HAIL_DIAM_MAX) and the extremes of sea-level pressure (MSLP_MIN, MSLP_MAX).
+Each has a name no other package writes; the maxima of 2-5 km helicity and of
 vertical velocity stay with ``nwp_diagnostics = 1`` and those of the low layers with
 ``uh_layers = 1``. All five are made as WRF makes UP_HELI_MAX (:mod:`gpuwm.core.uh_diag`), its nine-point
 smoother included, so UH25 is what this step adds to that maximum. Helicity is positive for the
@@ -15,12 +16,19 @@ air it sinks from, by no more than three quarters of its own speed. It is never 
 wind of the layers it comes from. Only the surface drag, virtual heat flux and ground virtual
 potential temperature use a 5 by 5 neighbourhood. The wind and downdraft stay local.
 
+Sea-level pressure starts from the lowest level's pressure on every grid; the maps' does on grids
+finer than 2 km, and on coarser ones starts from the column's weight. It is reduced with the virtual
+temperature 100 hPa higher at 6.5 K/km (:mod:`gpuwm.core.mslp`) at the end of every step. A pressure
+is never 0, so 0 says that no step has counted yet: a step's value replaces a 0 and is never compared
+with it. Over high ground the reduction swings with the temperature of the ground, and a low there
+need not be a storm's.
+
 Maxima cover the time since the last history write. They begin
 ``severe_diagnostics_start_minutes`` after a domain's cold start, because the first minutes of a
 forecast hold the shock of the start, and a restart does not begin them again. Before that they
 read 0, MAX_GUST10 the gust of the moment, and the history file says from when they count
 (``SEVERE_DIAGNOSTICS_START_MINUTES``). The file at the start is written before any step: its gusts
-are the maps' (:func:`fill_start`).
+are the maps' (:func:`fill_start`), its pressure extremes 0.
 
 Off by default; nothing is allocated, launched or written then.
 """
@@ -30,8 +38,10 @@ import numpy as np
 
 _MAX = " since last history output"
 _UH = ", smoothed as UP_HELI_MAX"
+_HIGH = "; over high ground it swings with the surface temperature; 0: no step counted yet"
 
-#: Every plane the kernel writes, in the order of its arguments: slot -> (name, units, description)
+#: Every plane the kernels write, those of severe_diagnostics_step in the order of its arguments:
+#: slot -> (name, units, description)
 HISTORY: dict[str, tuple[str, str, str]] = {
     "sv_uh25": ("UH25", "m2 s-2", "Updraft helicity 2-5 km AGL" + _UH),
     "sv_uh03": ("UH03_NOW", "m2 s-2", "Updraft helicity 0-3 km AGL" + _UH),
@@ -46,13 +56,18 @@ HISTORY: dict[str, tuple[str, str, str]] = {
     "sv_ltg_jump": ("LTG_JUMP", "1", "Largest lightning jump, in standard deviations," + _MAX),
     "sv_hail_diam_2d": ("HAIL_DIAM_2D", "mm", "Diameter of the largest hail in the column"),
     "sv_hail_diam_max": ("HAIL_DIAM_MAX", "mm", "Maximum diameter of the largest hail in the column" + _MAX),
+    "sv_mslp_min": ("MSLP_MIN", "Pa", "Minimum sea-level pressure" + _MAX + _HIGH),
+    "sv_mslp_max": ("MSLP_MAX", "Pa", "Maximum sea-level pressure" + _MAX + _HIGH),
 }
+
+#: The extremes of sea-level pressure, which a launch of their own folds.
+PRESSURE_SLOTS: tuple[str, ...] = ("sv_mslp_min", "sv_mslp_max")
 
 #: The mean and the variance LTG_JUMP is judged by: carried like the rest, written only to checkpoints.
 FILTER_SLOTS: tuple[str, ...] = ("sv_ltg_ema", "sv_ltg_dvar")
 
 #: Extremes, zeroed after every history write.
-RESET_SLOTS: tuple[str, ...] = tuple(slot for slot, (_, _, text) in HISTORY.items() if text.endswith(_MAX))
+RESET_SLOTS: tuple[str, ...] = tuple(slot for slot, (_, _, text) in HISTORY.items() if _MAX in text)
 
 NAMES: frozenset[str] = frozenset(name for name, _, _ in HISTORY.values())
 PERSISTENT: tuple[str, ...] = (*HISTORY, *FILTER_SLOTS)
@@ -175,6 +190,44 @@ def helicity_maxima(state, cfg, out, low, *targets) -> None:
             out, _ptr(low), _ptr(state.f if own_hemisphere() else None), *map(_ptr, targets), np.int32(nx), np.int32(ny)))
 
 
+def fold_pressure(state, planes, *, counted_only=False, file_t=None) -> None:
+    """Fold the sea-level pressure of ``state`` into ``planes``, its least and its most value.
+
+    ``counted_only``: only where a step has counted already (:func:`after_feedback`).
+    ``file_t``: the T a strict file writes where it is not the state's own: dry theta less 300 K, which strict numerics
+    holds as the base."""
+    from gpuwm.core.kernels import get_kernel
+    nz, ny, nx = state.p.shape
+    i32, phb, thb = np.int32, state.phb, state.thb
+    thp, moist = (state.thp, bool(getattr(state, "use_theta_m", 0))) if file_t is None else (file_t, False)
+    get_kernel("severe_diagnostics", "severe_sea_level_pressure")(
+        ((nx * ny + 127) // 128,), (128,), (
+            state.p, state.php, phb, i32(phb.ndim == 3), thp, thb, i32(thb.ndim == 3),
+            i32(moist), _ptr(getattr(state, "qv", None)),
+            i32(nx), i32(ny), i32(nz), i32(counted_only), *planes))
+
+
+def after_feedback(state) -> None:
+    """Fold the pressure once more where a nest has written into its parent, which has made its own step already.
+
+    THE BREAKAGE THIS PREVENTS: a file is written behind the feedback, and the pressure made from a parent's file lay
+    outside its own extremes under the nest. A column the nest left alone gives its last value again and changes
+    nothing. A parent in tiles is folded with its windows (nest_operands.fold_sea_level_pressure).
+
+    A strict parent's file keeps the T of the end of its step beside vapour and heights from behind the feedback, and so
+    does this fold: with the temperature from behind the feedback all cells under the nest lay outside."""
+    planes = [state.existing_scratch(slot) for slot in PRESSURE_SLOTS]
+    if all(plane is not None for plane in planes):
+        # Not through gpuwm.io.wrfout: the preparation's own wheel carries this module and not the writer.
+        from gpuwm import wrf_exact
+        from gpuwm.state_serialization_contract import strict_history_t
+        file_t = strict_history_t(state) if wrf_exact.ENABLED else None
+        if file_t is not None:
+            import cupy as cp
+            file_t = cp.asarray(file_t)
+        fold_pressure(state, planes, counted_only=True, file_t=file_t)
+
+
 def update(state, cfg, helicity=None) -> None:
     """Compute this step's fields and fold the maxima: the helicity columns, then everything else.
 
@@ -207,6 +260,7 @@ def update(state, cfg, helicity=None) -> None:
     phb, thb = state.phb, state.thb
     i32, f32 = np.int32, np.float32
     category, (density, intercept, shape) = stones(state, cfg)
+    fold = counting(state, cfg)
     if helicity is None:
         helicity = work[:4]
         helicity_columns(state, cfg, helicity)
@@ -223,8 +277,10 @@ def update(state, cfg, helicity=None) -> None:
             f32(density), f32(intercept), i32(shape),
             i32(nx), i32(ny), i32(nz), f32(1.0 / float(cfg.dx)), f32(1.0 / float(cfg.dy)), f32(float(cfg.dt)),
             f32(frame[0]), f32(frame[1]), i32(is_periodic_x(cfg)), i32(is_periodic_y(cfg)),
-            i32(counting(state, cfg)), i32(own_hemisphere()), helicity,
-            *planes.values(), *before))
+            i32(fold), i32(own_hemisphere()), helicity,
+            *(plane for slot, plane in planes.items() if slot not in PRESSURE_SLOTS), *before))
+    if fold:
+        fold_pressure(state, [planes[slot] for slot in PRESSURE_SLOTS])
 
 
 #: Columns whose start gust is made at once: a card can be nearly full at its first frame.

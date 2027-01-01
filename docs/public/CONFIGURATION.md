@@ -472,7 +472,7 @@ mass and its transported number concentration. The default is `false`.
 At 320 m the effect varied by storm. In the second trial both 1 km
 reflectivity power scores moved farther from the WRF values.
 
-**Which keys a `[[domain]]` table may override.** Exactly these 430,
+**Which keys a `[[domain]]` table may override.** Exactly these 431,
 and no others (`gpuwm/experiment.py`'s `_DOMAIN_RUN_OVERRIDES`):
 
     madwrf_opt  madwrf_cldinit  madwrf_dt_relax  madwrf_dt_nudge  ra_call_offset
@@ -515,7 +515,8 @@ and no others (`gpuwm/experiment.py`'s `_DOMAIN_RUN_OVERRIDES`):
     scalar_adv_opt  tracer_opt  tracer_adv_opt  tracer_mix2_off  tracer_mix6_off
     tracer_pblmix  dm_has_traj  trajectory_input  v_sca_adv_order  v_mom_adv_order
     h_mom_adv_order  rk_ord  momentum_adv_opt  tke_budget  sase_flux_diag
-    hmix_k_diag  surface_energy_diag  inflow_perturbation  inflow_perturbation_seed
+    hmix_k_diag  surface_energy_diag  nest_storm_start
+    inflow_perturbation  inflow_perturbation_seed
     inflow_perturbation_amplitude_scale  inflow_perturbation_faces  target_cfl
     target_hcfl  max_step_increase_pct  starting_time_step  starting_time_step_den
     max_time_step  max_time_step_den  min_time_step  min_time_step_den
@@ -777,7 +778,7 @@ for the cells a move adds to such a nest.
 | `relax_timescale_s` | -- (ArWen) | 0.0 | >= 0 | Davies relaxation time scale in seconds on the first relaxed row: `fcx = ramp / relax_timescale_s`, `gcx = ramp / (5 relax_timescale_s)`. 0 is WRF's recipe (`0.1/dt`, `1/(50 dt)`, a time scale of 10 of the domain's own steps). A nest reads it in WRF's nested operation order. `gpuwm downscale --point` sets it to the time a 20 m/s flow takes to cross one child cell, never shorter than 10 child steps |
 | `relax_w` | -- (ArWen) | false | bool | a specified domain relaxes `w` toward its boundary table and takes the table's `w` on the specified rows, as a WRF nest does. False is WRF's root rule: `w` is not relaxed and the specified rows copy the first interior row. Needs a `w` table (an offline child's parent history carries `W`); without one the run stops at its first step saying so. `gpuwm downscale --point` sets it |
 | `lbc_hydrometeor_envelope_km` | -- (ArWen; WRF has no such key) | 25.0 | >= 0 | With fast numerics a root's ring is moved with the wind between its forcing frames, and nothing is capped: each frame keeps a 72 km band inward from every edge with its winds, and between two frames, in pieces of at most 10 minutes, each ring point takes the earlier frame's cloud, rain, ice, snow and graupel (with their numbers) from upwind and the later frame's from downwind along the band's wind at that level, so a cell that crosses the edge in the hour comes through the ring when the wind brings it and a cell an hourly frame caught on the edge moves on instead of standing there. A wind that carries air more than 72 km in one interval (3-hourly frames) reads the band's inner edge. Strict numerics holds water vapour alone at the edges, as wrf.exe does. This key then holds only rings that carry no motion: `GPUWM_RING_MOTION=off` in the environment, WRF input files, ensemble members batched on one card, the passes of a digital filter, a prepared cache written without the motion (by an earlier version, under strict numerics or with the motion off), and the stock-WRF export. For those it is the stretch of edge, in km, whose median caps a lateral-boundary hydrometeor mass (cloud, rain, ice, snow, graupel, with its paired number) on the root's specified ring: each of the two forcing frames bracketing an interval is served at the smaller of its own value and the median, over half this stretch either way along the edge, of the two frames' mean; the ring is linear in time between them. 25 km is a deep convective cell: a cloud deck or snow band that covers most of it comes in as the source has it, and a cell that covers less than half of it is not poured in from a fixed point for the whole interval. 0 feeds the prepared linear table as it is, and turns the motion off. Through 3.0.15 the ring served the smaller frame's minimum over the stretch, which emptied broken cloud: a 3 km winter domain was fed 10% of its source's cloud water. The run record (`lateral_boundary_hydrometeors`) states the rule, the number of intervals moved (`moved_intervals`), the envelope and the fraction of the source's condensate the ring served, the dry run and the run-plan estimate state the rule, and the stock-WRF export writes into `wrfbdy_d01` the tables served at the value the cache was prepared with (read by WRF only under `have_bcs_moist = .true.`; the key does not bind the cache, so a forecast at another value against the same cache is fed differently, and its own run record says so). Read only by a specified root whose source publishes hydrometeors |
-| `lbc_outflow` | -- (ArWen; WRF has no such key) | `"model"` | `"model"`, `"forcing"` | what the forced rows of a specified root hold. `"model"`: the forcing where the wind enters, the model's own air on its way out where it leaves. Below about 4 km a row's temperature and vapour are the frame's plus the departure of the first free row from the frame, all of it where the wind leaves or stands still (the frame's and the model's both), none where either enters at 3 m/s or more, and less where the ground steps between the two rows (none from about 350 m), and the result stays within 1 K and 1.5 g/kg of the frame there and the model on that row; cloud and rain pass out as the model has them; column mass and geopotential are the frame's, moved to what stands hydrostatically under the frame's geopotential at the model lid, so the frames still set the domain's mass; and on every side the frame's wind in the lowest 1.5 km or so is spread over that layer as the model spreads its own on the first free row, within a factor of two of the frame's. `"forcing"`: the frames whichever way the wind blows, WRF's zone; where they have drifted from the model they then hold a strip of other air that sinks, spreads and lifts the outgoing flow on the first free row into a line of storms, and frames from a source on pressure levels leave a calm border with a faster stripe inside it on the 10 m wind map. Strict numerics and a strict WRF process run `"forcing"` whatever the key says, and so do a nest, a digital-filter pass, an attached adjoint tape and a `relax_timescale_s` zone (`gpuwm downscale --point`) |
+| `lbc_outflow` | -- (ArWen; WRF has no such key) | `"model"` | `"model"`, `"forcing"` | what the forced rows of a specified root hold. `"model"`: the forcing where the wind enters, the model's own air on its way out where it leaves. Below about 4 km a row's temperature and vapour are the frame's plus the departure of the first free row from the frame, all of it where the wind leaves or stands still (the frame's and the model's both), none where either enters at 3 m/s or more, and less where the ground steps between the two rows (none from about 350 m), and the result stays within 1 K and 1.5 g/kg of the frame there and the model on that row; cloud and rain pass out as the model has them; column mass and geopotential are the frame's, moved to what stands hydrostatically under the frame's geopotential at the model lid, so the frames still set the domain's mass; and on every side the frame's wind in the lowest 1.5 km or so is spread over that layer as the model spreads its own on the first free row, within a factor of two of the frame's. `"forcing"`: the frames whichever way the wind blows, WRF's zone; where they have drifted from the model they then hold a strip of other air that sinks, spreads and lifts the outgoing flow on the first free row into a line of storms, and frames from a source on pressure levels leave a calm border with a faster stripe inside it on the 10 m wind map. Strict numerics and a strict WRF process run `"forcing"` whatever the key says, and so do a nest, a digital-filter pass, an attached adjoint tape and a `relax_timescale_s` zone for winds and thermodynamic fields. In a downscaled child, `"model"` supplies condensate and its moments by advection from the specified rows. See [the child boundary zone](DOWNSCALE.md) |
 | `relax_theta_inflow_only` | -- (ArWen; WRF has no such key) | false | bool | read with `lbc_outflow = "forcing"` only, whose default replaces it; experimental, opt-in: a specified root relaxes theta on its relaxed rows (spec_zone to relax_zone - 1) only where the wind at that level enters the domain through the owning side; where it leaves, the model's own air is not pulled toward the forcing frames. WRF relaxes every relaxed cell, and frames that drift from the model then hold a strip along an outflow edge that sinks, spreads and lifts the outgoing flow on the first free row (an HRRR-forced 3 km run: a convection line along an outflow edge). The specified row, u, v, phi, mu, w and the moist fields keep WRF's treatment; a nest is untouched. Fast numerics only (refused under strict numerics and in a strict WRF process); a run on the held two-call relaxation (an attached tape) stops saying so, and batched ensemble members refuse it; a domain in tiles or over several cards gives the undivided run's numbers. It is array work after the ordinary relaxation kernel: no kernel text moves. No comparison against observations yet |
 
 ### Physics cadences and scheme knobs
@@ -815,7 +816,7 @@ for the cells a move adds to such a nest.
 | `do_avgflx_cugd` | `do_avgflx_cugd` (&dynamics) | 0 | 0 | 1 is refused: the six convective fluxes WRF 4.6.1 averages come from Grell-Devenyi (`cu_physics=93`), and ArWen's port of that scheme does not produce them. |
 | `nwp_diagnostics` | `nwp_diagnostics` (&time_control) | 0 | 0, 1 | per-step UP_HELI_MAX running max (2-5 km updraft helicity, WRF cal_helicity), reset each history frame, restart-carried, trajectory-inert; the other WRF nwp_output maxima are not carried; wizard configs set 1 |
 | `tke_budget` | `tke_budget` | 0 | 0, 1 | with `km_opt = 2`: every frame carries the budget of the subgrid TKE, one profile over the domain's levels for each term (`TKEB_SHEAR`, `TKEB_BUOYANCY`, `TKEB_DISSIPATION`, `TKEB_LIMITER`, `TKEB_DIFF_H`, `TKEB_DIFF_V`, `TKEB_DIFF_6TH`, `TKEB_TRANSPORT`, `TKEB_CLIP`), the change they add up to (`TKEB_STORAGE`) and what is left over (`TKEB_RESIDUAL`), in m2 s-3. Each is the mass-weighted mean of the level over the `TKEB_STEPS` steps since the start; between two frames a and b the mean is `(b * steps_b - a * steps_a) / (steps_b - steps_a)`. The forecast itself does not change. With `bl_pbl_physics = 5` it is WRF's switch for the MYNN rows `QSHEAR`, `QBUOY`, `QDISS`, `QWT` and `DTKE` |
-| `enable_severe_diagnostics` | `enable_severe_diagnostics` (&time_control) | false | bool | thirteen [severe weather fields](SEVERE-WEATHER-FIELDS.md): rotation, derived gust, lightning and hail size, with their maxima since the last history frame; restart-carried, trajectory-inert |
+| `enable_severe_diagnostics` | `enable_severe_diagnostics` (&time_control) | false | bool | fifteen [severe weather fields](SEVERE-WEATHER-FIELDS.md): rotation, derived gust, lightning and hail size, with their maxima since the last history frame, and the lowest and highest sea-level pressure since then; restart-carried, trajectory-inert |
 | `severe_diagnostics_start_minutes` | `severe_diagnostics_start_minutes` (&time_control) | 15.0 | >= 0 | minutes after a cold start before those maxima begin to count |
 | `isftcflx` | `isftcflx` | 0 | 0, 1, 2, 3 | drag and roughness over water: 1 and 2 are the tropical cyclone drag, which levels off in strong wind; MM5 surface layers (1, 91) read 0-2, MYNN (5) 0-3. `gpuwm cyclone-setup` writes 1 |
 | `iz0tlnd` | `iz0tlnd` | 0 | 0, 1, 2 | MM5 sfclay land thermal roughness |
@@ -832,6 +833,7 @@ for the cells a move adds to such a nest.
 | `aer_opt` | `aer_opt` | 0; 3 in files written for the HRRR suite | 0, 1, 2, 3 | `[shared]` only. Active values require the RRTMG shortwave (`ra_sw_physics = 4`) and act the same way under both forms of it, RTE+RRTMGP and `ra_rrtmg_variant = "rrtmg_legacy"`. 1 uses the six-type Tegen aerosol climatology; in fast numerics each nest evaluates it on its own columns and pressure, where WRF forces domain 1's `aerod` into the nest, and strict numerics refuses a nest. 2 uses prescribed aerosol optical properties; gridded options require auxiliary input 15, whose file covers the domain also when it runs in tiles or over cards. 3 uses Thompson water- and ice-friendly aerosol numbers and requires `mp_physics = 28`. Checkpoints bind it; prepared bundles do not |
 | `alb_sol` | `alb_sol` | 0; 1 in files written for the HRRR suite | 0, 1 | `[shared]` only. 1 updates sun-angle-dependent land albedo `ALBSOL` and background albedo `ALBBCKSOL` on radiation steps. Shortwave uses `ALBSOL`; RUC uses both fields and retains the fractional sea-ice blend. In such a run `ALBSOL` is the albedo of the ground, with the snow that falls or melts; the written `ALBEDO` keeps the start's value, as in HRRR's code. To map it: `gpuwm render ... --products var:wrf_albsol`. Needs active shortwave and the MODIS21 land-use categories. HRRR namelist imports honor the supplied value; the HRRR suite runs 1 from every start, as hrrr_wrf.nl does, and so do the shipped HRRR demos and the solar-albedo monthly RUC legacy-RRTMG template. Other configurations remain at 0. With USGS land classes write 0. Checkpoints bind it when enabled; prepared bundles do not. Stock WRF 4.6.1 export omits this fork-only key, and its comparison receipt records that the stock arm does not apply the correction |
 | `num_soil_layers` | `num_soil_layers` | 4 | scheme-defined | ArWen *refuses* a count the scheme does not define where WRF silently overwrites it |
+| `nest_storm_start` | -- | `false` | boolean | Start a delayed or triggered child from the parent storm in fast mode. Use a resident one-way nest with matching levels, microphysics and thermal variable. See [storm initialization](DOWNSCALE.md#experimental-storm-initialization). |
 | `nest_microphysics_transition` | -- | `same-scheme-only` | + `mp8-to-mp18-mass-diagnosed-v1`, `mp-edge-mass-diagnosed-v1` | ArWen-only, for a nest whose `mp_physics` is not its parent's: which closure turns the parent's species into the nest's, and with `feedback = 1` back. Left at the default, a mixed edge between two ported schemes resolves to the closure that pair takes (`mp8-to-mp18-mass-diagnosed-v1` for Thompson over NSSL-2, the matrix id for every other pair) and the coupler receipt records the requested and the effective policy; naming the pair's own id pins it, and naming the other mixed id is refused. An `mp_physics = 28`, 38 or TEMPO child takes droplet and aerosol numbers from a parent of one of the same schemes, and from any other scheme WRF's own non-aerosol-aware droplet number and aerosol floors, named in the receipt |
 
 The spelling is not part of the selection anywhere, including where a
@@ -1150,15 +1152,25 @@ MRMS composite, for one), and `observed` for a Level II window. An
 `observed` forced period is an analysis period: the forecast proper starts
 when the forced period ends.
 
-A present table binds the restart identity (without the windows path); an
-absent table leaves every fingerprint untouched. Refusals (never silent):
-a nested or tree run (`mp_tend_radar = 1` heats nests that
-stay in place: on `gpuwm run --wrfinput` every domain takes the tendency its
-own WRF input carries); a batched-ensemble state;
-`mp_physics = 0`; a window gridded onto another grid; a missing window or a
-`window_minutes` that does not divide `active_minutes`; resuming from a
-checkpoint inside the forced period; any route other than the prepared door
-(the table would otherwise be dropped). A multi-card (`[devices]`) run
+For a prepared tree of fixed grids that all start together, give each
+domain its own windows. Set `windows = "heating/{domain}"`. The runner
+substitutes `d01`, `d02` and so on. Run `tools/radar_tten_windows.py`
+once for each grid, using `--grid-prepared` with the matching
+`hierarchy-artifacts/domains/dNN` preparation and writing to its own
+`heating/dNN` directory. The runner checks every grid identity and
+window time before it attaches the first tendency. The report records
+the heating calls for each grid under `radar_heating.domains`.
+
+With `feedback = 1` the normal feedback step returns the child's heated
+state to the parent. It applies no additional heating during feedback.
+For WRF input with `mp_tend_radar = 1`, each grid uses the tendencies
+in its own input file.
+
+A present table binds the restart identity without the windows path.
+An absent table leaves every fingerprint unchanged. The runner refuses a
+shared series on a tree, moving or delayed nests, batched ensembles,
+`mp_physics = 0`, missing windows, mismatched grids, an incomplete final
+window and a restart inside the forced period. A multi-card (`[devices]`) run
 builds every slot on the first card and hands each card its slab, so the
 heating is the one-card heating by construction; the box test that proves
 it byte for byte is `tests/test_forecast_heating_gpu.py`.
@@ -1842,6 +1854,46 @@ ordinary forecast door.
   field by driving a distinctive value through the import and
   asserting it reaches the consuming kernel/module -- the tests
   themselves name the per-kernel consumption sites.
+
+## Storm nests (`[storm_nests]`)
+
+One table asks for fine nests that start on storms, follow them and stop on
+their own, or start at a named point and time. Every command that reads a
+configuration (`check`, `fetch-geog`, `prep`, `sim`, `run`, `go`, `resume`,
+`branch`) writes the table out as dormant `[[domain]]` tables into a copy beside
+its outputs, names that copy, and uses it; your file is not changed. `static` and
+`ingest` build the fields of one grid and leave the nests out: a run makes a
+nest's fields when it starts. A `namelist.wps` needs no column for these nests.
+`gpuwm sim` and a run that goes on, in its own folder or with `--restart` in
+another, have as many `"auto"` slots as the run began with. The parent keeps its own
+`history_interval_s`: the nests look at their own times, whether the parent
+writes a file then or not.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `slots` | `3` | automatic nests; `"auto"` takes as many as the card's free memory holds (or `vram_gib`, when it is given), up to `max_slots` (`8`) |
+| `points` | none | nests started on command: `[{ lat = 35.0, lon = -97.5, at_s = 3600.0 }]`, or `at` with a time |
+| `parent` | the finest grid of the chain | grid id the nests start in |
+| `dx_km`, `size_km`, `size_y_km` | `1.0`, `240.0`, `size_km` | grid spacing, width and height of a nest |
+| `time_step_ratio` | the grid ratio | steps of a nest in one step of its parent |
+| `detector` | `"uh"` | what is looked for: `"uh"` (2-5 km updraft helicity) or `"reflectivity"` (dBZ) |
+| `spawn_threshold`, `follow_threshold`, `retire_threshold` | `75`, `50`, `25` | in the detector's units |
+| `fallback_threshold` | `25` | dBZ to follow by where nothing rotates (`"uh"` only) |
+| `cadence_s`, `follow_cadence_s` | `900` | how often a new storm is looked for, and how often a nest follows; whole root steps, rounded up |
+| `follow_cooldown_s` | `follow_cadence_s` | shortest time between two moves |
+| `follow_margin_cells` | `12` | parent cells around the nest in which its storm is looked for |
+| `follow_min_shift_cells`, `follow_max_shift_cells` | `2`, `8` | smallest and largest move, in parent cells |
+| `follow_min_overlap` | `0.7` | part of the nest a move has to keep; it caps the largest move |
+| `search_box` | the whole parent | `[i_first, j_first, i_last, j_last]` in parent cells: only there does a new nest start |
+| `retire_sustained_s`, `min_lifetime_s`, `merge_overlap` | `1800`, `3600`, `0.5` | how long a storm must stay weak, how long a nest lives at least, and at which overlap the younger of two ends |
+| `earliest_s`, `latest_s` | none | first and last time a new nest may start |
+| `max_firings`, `rearm_cooldown_s` | `4`, `1800` | how often one slot may start a nest, and the wait between |
+| `history_interval_s`, `radt` | `900`, `5` | history interval (s) and radiation interval (min) of the nests |
+| `les_below_m`, `les_closure` | `250`, `"smagorinsky"` | nests this fine (m) or finer run a large-eddy closure and no boundary layer scheme, as `gpuwm domain` writes them; `les_below_m = 0` keeps the configuration's scheme; `"tke"` is the prognostic closure |
+
+`[storm_nests.domain]` takes any other `[[domain]]` setting for all the nests,
+for example `epssm = 0.5`. It wins over what the table writes itself: a
+`bl_pbl_physics` there keeps fine nests out of the large-eddy setup.
 
 ## Smoke, dust and air quality (`[shared]`, opt-in)
 

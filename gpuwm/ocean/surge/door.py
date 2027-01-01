@@ -100,11 +100,11 @@ def forecast_case(source: Path, out: Path, *, domain: int, spacing_km: float, ou
     files = [str(path.resolve()) for path in forecast_files(source, domain)]
     folder = out / "inputs"
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "request.json").write_text(json.dumps({"files": files}, indent=2) + "\n")
+    (folder / "request.json").write_text(json.dumps({"files": files}, indent=2) + "\n", encoding="utf-8")
     _say(f"reading wind and pressure from {len(files)} forecast file{'s' if len(files) > 1 else ''}")
     _call([_native("rw_bathy", "GPUWM_RW_BATHY"), "forecast", folder / "request.json", folder],
           log=folder / "forecast.log")
-    found = json.loads((folder / "forecast.json").read_text())
+    found = json.loads((folder / "forecast.json").read_text(encoding="utf-8"))
     grid = found["grid"]
     middle = math.radians(.5 * (grid["south"] + grid["north"]))
     degrees = spacing_km / 111.195
@@ -129,7 +129,7 @@ def forecast_case(source: Path, out: Path, *, domain: int, spacing_km: float, ou
                      source=f"forecast output in {source}", license="the user's own forecast"),
         duration_seconds=found["duration_seconds"], output_interval_seconds=3600. * output_hours,
         initial_water_level_m=water_level)
-    (folder / "case.json").write_text(json.dumps(case, indent=2) + "\n")
+    (folder / "case.json").write_text(json.dumps(case, indent=2) + "\n", encoding="utf-8")
     _say(f"grid {grid['nx']} x {grid['ny']} at {spacing_km:g} km for {found['duration_seconds'] / 3600:g} h")
     return folder / "case.json"
 

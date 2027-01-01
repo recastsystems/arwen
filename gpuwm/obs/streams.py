@@ -941,7 +941,7 @@ def _run_door(name: str, arguments: list[str]) -> dict:
             f"that needs it cannot be fetched: {reason}") from None
     from gpuwm import offline
     result = offline.run([str(binary), *arguments], program=name, error=RuntimeError,
-                         capture_output=True, text=True, errors="replace")
+                         capture_output=True, text=True, errors="replace", encoding="utf-8")
     if result.returncode != 0:
         # rw-http's retry notes ("rw-http: HTTP 429 ... retrying") come before the door's own error.
         tail = [l for l in (result.stderr or "").splitlines() if l.strip() and not l.startswith("rw-http:")]

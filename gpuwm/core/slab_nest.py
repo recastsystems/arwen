@@ -28,7 +28,8 @@ def feedback_slab_surface(parent, child, reg, *, spec_zone=1,
     ilo, ihi, jlo, jhi = feedback_parent_bounds(reg, spec_zone=spec_zone)
     sy, sx = chunk_shape or (reg.nyc, reg.nxc)
     py, px = max(1, sy // reg.nrj), max(1, sx // reg.nri)
-    for name in ("tsk", "tslb", "achfx", "aclhf"):
+    from gpuwm.core.surface_guards import energy_sums
+    for name in ("tsk", "tslb", *(("achfx", "aclhf") if energy_sums() else ())):
         target, source = (field(s, name) for s in sources)
         if target.shape[:-2] != source.shape[:-2]:
             raise ValueError("WRF slab feedback requires the same soil layer count on both domains")

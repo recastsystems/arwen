@@ -60,6 +60,7 @@ gpuwm/gui/server.py: socket                       # listens
 gpuwm/ingest/boundary_stream.py: socket           # this computer's name
 gpuwm/ingest/lake_state.py: socket                # http.client's connection, opened within a time
 gpuwm/ingest/stream_resume.py: socket             # this computer's name
+gpuwm/live/link.py: socket                        # the game's bridge at the address the user names, this computer when none
 gpuwm/nwpsuite/hardware.py: socket                # this computer's name
 gpuwm/ownership.py: socket                        # this computer's name
 gpuwm/probe_connections.py: ssl                   # http.client's connection

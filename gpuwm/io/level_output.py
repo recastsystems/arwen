@@ -110,8 +110,9 @@ class _Stream:
         valid_string = valid.strftime('%Y-%m-%d_%H:%M:%S')
         with writer_session(resolve_wrfout_engine()):
             if self.tape is None:
+                from gpuwm.filesystem_paths import time_in_name
                 template = getattr(cfg, f'auxhist{self.stream}_outname')
-                name = template.replace('<domain>', f'{node.cfg.grid_id:02d}').replace('<date>', valid_string)
+                name = template.replace('<domain>', f'{node.cfg.grid_id:02d}').replace('<date>', time_in_name(valid_string))
                 path = Path(name)
                 if not path.is_absolute():
                     path = self.owner.folder / path
@@ -206,6 +207,6 @@ class LevelOutputWriters:
             path.write_text(json.dumps({'streams': [
                 {'grid_id': s.node.cfg.grid_id, 'stream': s.stream,
                  'frames': s.count, 'paths': [str(p) for p in s.paths]}
-                for s in (*self.archived, *self.streams.values())]}, indent=2)+'\n')
+                for s in (*self.archived, *self.streams.values())]}, indent=2)+'\n', encoding="utf-8")
         if error is not None:
             raise error

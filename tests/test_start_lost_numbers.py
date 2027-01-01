@@ -7,6 +7,7 @@ Iowa on 21 May 2024 18 UTC 100 of the 105 columns above 60 dBZ were such cells (
 import numpy as np
 import pytest
 
+from conftest import requires_gpu
 from gpuwm import correct_mode
 from gpuwm.ingest.handover_numbers import drop_lost_numbers
 
@@ -101,3 +102,39 @@ def test_a_number_at_the_source_models_own_limit_is_kept():
     state.nr[1, 2, 3] = 1.0e-7
     drop_lost_numbers(16, state)
     assert 90.0 < state.nr[1, 2, 3] < 110.0
+
+
+@pytest.mark.gpu
+@requires_gpu
+@pytest.mark.parametrize("mp", [28, 16, 18])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_device_number_repair_matches_the_level_rule_on_strided_fields(mp, dtype):
+    from types import SimpleNamespace
+    import cupy as cp
+    from gpuwm.ingest.handover_numbers import _thompson_least_number
+
+    state = SimpleNamespace()
+    expected, counts = {}, {}
+    pairs = (("qr", "nr", "rain"), ("qc", "nc", "cloud"), ("qi", "ni", "ice"))
+    for i, (mass, name, species) in enumerate(pairs):
+        if mp == 18:
+            name = {"nr": "qnr", "nc": "qndrop", "ni": "qni"}[name]
+        q = np.full((3, 5, 8), 1.0e-4, dtype)
+        least = np.float32(_thompson_least_number(species))
+        half = np.float32(0.5) * least * q
+        n = half.copy()
+        n[i, :, 1] = np.nextafter(half[i, :, 1], dtype(0))
+        n[:, i, 2] = -0.0
+        n[:i, :, 5] = 1.0e-7
+        n[:, 0, 4] = np.nan
+        setattr(state, mass, cp.asarray(q)[:, :, ::-1])
+        setattr(state, name, cp.asarray(n)[:, :, ::-1])
+        if mp == 28 or species == "rain" or (mp == 18 and species == "ice"):
+            lost = (n > 0) & (n < half)
+            counts[name] = int(lost.sum())
+            n[lost] = least * q[lost] if mp == 16 else 0.0
+        expected[name] = n
+    assert drop_lost_numbers(mp, state)["lost_number_cells"] == counts
+    for name, wanted in expected.items():
+        actual = getattr(state, name)[:, :, ::-1].get()
+        assert actual.tobytes() == wanted.tobytes()

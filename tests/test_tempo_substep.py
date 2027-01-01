@@ -161,6 +161,26 @@ def test_substepped_sums_amounts_keeps_last_reflectivity(monkeypatch):
     assert out["column"] == {"n": 3}
 
 
+def test_substepped_sums_a_runtime_that_writes_every_call_into_one_array(monkeypatch):
+    """ArWen+'s runtime returns views of its own block: two calls gave twice the second one's rain."""
+    tempo = pytest.importorskip("gpuwm.core.tempo")
+    from gpuwm.core.tempo_runtime import TempoConfig
+    monkeypatch.setattr(tempo, "cp", np)
+    names = (*tempo._SUMMED_SURFACE, *tempo._MAXED_SURFACE, "frozen_fraction")
+
+    class OneBlock:
+        first_call, block, calls = True, np.zeros((len(names), 1)), iter((5.0, 1.0, 2.0))
+
+        def step(self, fields, dt, cfg, **kwargs):
+            self.block[...] = next(self.calls)
+            return {"surface": {name: self.block[i] for i, name in enumerate(names)}, "column": {}}
+
+    surface = tempo._substepped(OneBlock(), {}, 360.0, 3, TempoConfig(), None, None, None, None, {})["surface"]
+    assert {float(surface[name][0]) for name in tempo._SUMMED_SURFACE} == {8.0}
+    assert {float(surface[name][0]) for name in tempo._MAXED_SURFACE} == {5.0}
+    assert float(surface["frozen_fraction"][0]) == 2.0
+
+
 def test_substepped_keeps_the_sedimentation(monkeypatch):
     import gpuwm.core.tempo as tempo
     from gpuwm.core.tempo_runtime import TempoConfig

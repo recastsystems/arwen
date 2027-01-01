@@ -43,7 +43,7 @@ def plan(state, cfg, rows, mut):
     In particular, selecting by position in the original field inventory
     would put the wrong coefficient or tendency beside an exempt tracer.
     """
-    if not _takes(state, cfg):
+    if not (_takes(state, cfg) or beside_a_boundary_layer(state, cfg)):
         return None
     from gpuwm.core import dycore
     nz, ny, nx = shape = state.p.shape
@@ -97,20 +97,48 @@ def _takes(state, cfg):
 _ROWS = (("smag_ru", (0, 0, 1)), ("smag_rv", (0, 1, 0)), ("smag_rw", (1, 0, 0)), ("smag_rth", (0, 0, 0)), ("smag_rtke", (0, 0, 0)))
 
 
+def beside_a_boundary_layer(state, cfg):
+    """A forecast domain with a boundary-layer scheme and km_opt = 4 whose filter these launches hold, whatever its depth.
+
+    The filter is the same operator there: it reads the fields at the step's start and adds to what the mixing left. Only
+    the turbulence energy is not transported, so its row is missing. The words were compared where storm_platform lists
+    FILTER_ROWS (:func:`gpuwm.core.les_fast.wide_filter`). ``GPUWM_LES_DIFF6_PACK=0`` turns it off.
+    """
+    import os
+
+    from gpuwm.core import ad_seams, dycore, launch_observer, les_fast, regional_speed
+    from gpuwm.hip_backend import active as hip_active
+    if (os.environ.get("GPUWM_LES_DIFF6_PACK") == "0" or os.environ.get("GPUWM_LES_FAST") == "0"
+            or cfg.km_opt != 4 or not cfg.bl_pbl_physics or cfg.diff_opt not in (1, 2) or cfg.mp_physics != 8 or not cfg.moist
+            or cfg.diff_6th_opt != 2 or cfg.diff_6th_slopeopt not in (0, 1) or cfg.chem_sets or cfg.dfi_opt or cfg.dt <= 0
+            or not les_fast.forced_edges(cfg) or type(state) is not dycore.DomainState):
+        return False
+    if (dycore.WRF_EXACT or dycore.BIGSTEP_ENABLED or regional_speed.wrf_exact_requested() or hip_active()
+            or not regional_speed.fast_defaults_active() or regional_speed._mode_now() != "fast"
+            or regional_speed._adjoint_attached() or ad_seams.HANDLER is not None or launch_observer.OBSERVER is not None):
+        return False
+    nz, ny, nx = state.p.shape
+    return (state.p.shape == (cfg.nz, cfg.ny, cfg.nx) and 3 <= nz <= 8191 and min(nx, ny) >= 7 and ny <= 65535
+            and nz * ny * nx < 2**30 and les_fast.wide_filter())
+
+
 def plan_rows(state, cfg, rows, mut):
     """The wind, theta and TKE rows for one launch, or None.  THE COST THIS SAVES: five launches of the general kernel,
     each at twice the time a packed scalar takes."""
+    wanted = _ROWS
     if not _takes(state, cfg):
-        return None
+        if not beside_a_boundary_layer(state, cfg):
+            return None
+        wanted = _ROWS[:4]                              # no turbulence energy there
     from gpuwm.core import dycore, les_fast, tke_budget
     if tke_budget.enabled(cfg) or not les_fast.wide_filter():
         return None
     found = {row[5]: row for row in rows}
-    if any(name not in found for name, _ in _ROWS):
+    if any(name not in found for name, _ in wanted):
         return None
     nz, ny, nx = state.p.shape
     pairs, coefs, sizes = [], [], []
-    for name, more in _ROWS:
+    for name, more in wanted:
         q, _, _, c1, c2, _, _ = found[name]
         own = (state.c1f, state.c2f) if name == "smag_rw" else (state.c1h, state.c2h)
         if c1 is not own[0] or c2 is not own[1]:
@@ -193,7 +221,7 @@ def launch(state, cfg, mut, batch):
                        np.int32(len(pairs)), np.int32(ny), np.int32(nx)))
 
 
-def _wide(state, cfg, mut, name):
+def _wide(state, cfg, mut, name, energy=True):
     """A kernel of the wide form, its fields a block, its taper (base geopotential and the limits along x and y, which it does
     not read without one) and its blocks along x and y for fields with so many more points than cells.  NOAA's form filters up to the edge."""
     import cupy as cp
@@ -206,7 +234,8 @@ def _wide(state, cfg, mut, name):
         if edge:
             return (nx + more - 1)//_BLOCK[0] + 1, (ny + more - 1)//_BLOCK[1] + 1
         return (nx-4)//_BLOCK[0] + 1, (ny-7)//_BLOCK[1] + 1
-    return (_wide_kernel(int(cp.cuda.Device().id), taper, edge, name), _WIDE[taper],
+    which = (int(cp.cuda.Device().id), taper, edge, name)
+    return (_wide_kernel(*which) if energy else _wide_kernel(*which, False), _WIDE[taper],
             (state.phb, *limits) if taper else (mut, np.float32(0), np.float32(0)), across)
 
 
@@ -218,22 +247,33 @@ def launch_rows(state, cfg, mut, batch):
     for i, (field, target) in enumerate(pairs):
         desc["src"][0, i], desc["out"][0, i], desc["coef"][0, i] = field.data.ptr, target.data.ptr, coefs[i]
     by_value = desc.view(np.dtype(("V", desc.nbytes)))
-    kernel, _, slope, across = _wide(state, cfg, mut, "les_diff6_rows")
+    kernel, _, slope, across = _wide(state, cfg, mut, "les_diff6_rows", energy=len(pairs) == 5)
     kernel((*across(1), 3*nz), _BLOCK,
            (by_value, mut, state.msfu, state.msfv, state.msft, state.c1h, state.c2h, state.c1f, state.c2f, *slope,
             np.int32(ny), np.int32(nx)))
 
 
 @lru_cache(maxsize=16)
-def _wide_module(device, taper, edge):
+def _wide_module(device, taper, edge, energy=True):
     from gpuwm.core import kernels
-    return kernels.compile_diffusion_source(f"#define FIELDS {_WIDE[taper]}\n#define TAPER {int(taper)}\n#define EDGE {int(edge)}\n" + _WIDE_CUDA,
-                                            "gpuwm.core.les_diff6.wide" + ".taper" * taper + ".edge" * edge, kernels.DIFFUSION_OPTIONS)
+    return kernels.compile_diffusion_source(f"#define FIELDS {_WIDE[taper]}\n#define TAPER {int(taper)}\n#define EDGE {int(edge)}\n" + _wide_source(energy),
+                                            "gpuwm.core.les_diff6.wide" + ".taper" * taper + ".edge" * edge + ".no_energy" * (not energy),
+                                            kernels.DIFFUSION_OPTIONS)
+
+
+def _wide_source(energy):
+    """The wide form's text; without turbulence energy its third launch holds w and theta alone."""
+    if energy:
+        return _WIDE_CUDA
+    three = "filter<3, 0, true>(pack.src + 2, pack.out + 2, 3, 0.0f, pack.coef + 2,"
+    if _WIDE_CUDA.count(three) != 1:
+        raise RuntimeError("the wide filter's launch of w, theta and turbulence energy changed")
+    return _WIDE_CUDA.replace(three, "filter<2, 0, true>(pack.src + 2, pack.out + 2, 2, 0.0f, pack.coef + 2,")
 
 
 @lru_cache(maxsize=32)
-def _wide_kernel(device, taper, edge, name):
-    return _wide_module(device, taper, edge).get_function(name)
+def _wide_kernel(device, taper, edge, name, energy=True):
+    return _wide_module(device, taper, edge, energy or name != "les_diff6_rows").get_function(name)
 
 
 #: diff6.cu for a forced domain and the monotonic filter, with or without the slope taper, WRF's three cells from the

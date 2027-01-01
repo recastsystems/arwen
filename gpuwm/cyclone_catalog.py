@@ -52,7 +52,7 @@ def _cache():
 
 def _policy():
     from gpuwm.tc_tracks import TABLE
-    return json.loads(TABLE.read_text())['identity_catalog']
+    return json.loads(TABLE.read_text(encoding="utf-8"))['identity_catalog']
 
 
 def _index(policy, cache):
@@ -185,6 +185,6 @@ def observed_tracks(start, hours):
     path = cache / f'observed-tracks-{start:%Y%m%d%H}-{hours}h-{hashlib.sha256(text.encode()).hexdigest()[:16]}.json'
     if not path.is_file():
         temporary = path.with_suffix(f'.{os.getpid()}.new')
-        temporary.write_text(text)
+        temporary.write_text(text, encoding="utf-8")
         temporary.replace(path)
     return path

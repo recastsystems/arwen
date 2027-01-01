@@ -1387,7 +1387,10 @@ const PROFILE_FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// ([`old_store_cloud_mask`]).
 /// v11 (3.0.20): the satellite picture sees snow, graupel and thin cloud, the gust is the GRIB2 file's, and wet-bulb
 /// globe temperature takes a gusty wind, so an import that stored the old planes is not reused.
-const WRF_PROCESS_SCIENCE_MARKER: &str = "wrf_science_v11_satellite_gust_wbgt";
+/// v12: on a grid finer than 2 km sea-level pressure starts from the lowest level's pressure at the ground, not from PSFC,
+/// so an import that stored the old plane is not reused.
+/// v13: and so do the parcels (CAPE, CIN, LCL, LFC, EL and every index made of them).
+const WRF_PROCESS_SCIENCE_MARKER: &str = "wrf_science_v13_fine_grid_parcels";
 
 /// The first science version whose import stores yes/no cloud planes in their own units.
 pub const CLOUD_UNITS_SCIENCE_VERSION: u32 = 10;
@@ -3458,12 +3461,13 @@ fn read_frame_in_bands(
     drop(assembling);
     stage(&mut *progress, "whole-join-and-pressure-smoothing");
     push_model_own_planes(&mut fields, file, timeidx, &grid, projection.clone(), options);
+    let ground = fine_grid_ground(file, timeidx);
     file.clear_cache();
     fields.derived.extend(derived);
     stage(&mut *progress, "whole-model-planes");
-    push_shared_light_recipe_grids(&mut fields, options, progress);
+    push_shared_light_recipe_grids(&mut fields, ground.as_deref(), options, progress);
     if options.heavy_ecape {
-        push_shared_heavy_recipe_grids(&mut fields, options, progress);
+        push_shared_heavy_recipe_grids(&mut fields, ground.as_deref(), options, progress);
     }
     stage(&mut *progress, "whole-shared-recipes");
     Ok(Ok(fields))
@@ -4151,6 +4155,7 @@ fn read_frame(
     // clears the cache right after its LAST getvar (the hour's last), so the
     // interpolation loop and the store write below run without the ~5 GB of
     // dead intermediates.
+    let ground = fine_grid_ground(file, timeidx);
     let volumes_timed = rustwx_core::timings::span("stage", "volumes");
     if options.viewer_2d {
         match isolate_panics("selected isobaric chart planes", || {
@@ -4280,7 +4285,7 @@ fn read_frame(
     // calls, on this hour's surface planes and `*_iso` volumes ([`shared_light_recipe_slugs`]).
     marks.shared_recipes = fields.mark();
     if !whole && shared_recipe_inputs_are_here(&fields) {
-        push_shared_light_recipe_grids(&mut fields, options, progress);
+        push_shared_light_recipe_grids(&mut fields, ground.as_deref(), options, progress);
         tail_stage(&mut *progress, "shared-recipes", &mut since);
         // A scratch store keeps no sounding volume, and a band's have now been read for the last time.
         if rw_store::memory::holding() && !options.heavy_ecape {
@@ -4288,9 +4293,9 @@ fn read_frame(
         }
     }
     if whole {
-        push_shared_light_recipe_grids(&mut fields, options, progress);
+        push_shared_light_recipe_grids(&mut fields, ground.as_deref(), options, progress);
         if options.heavy_ecape {
-            push_shared_heavy_recipe_grids(&mut fields, options, progress);
+            push_shared_heavy_recipe_grids(&mut fields, ground.as_deref(), options, progress);
         }
     }
 
@@ -4650,8 +4655,17 @@ fn shared_recipe_inputs_are_here(fields: &WrfHourFields) -> bool {
             .all(|name| fields.canonical.iter().any(|(stored, _)| stored == name))
 }
 
+/// The pressure at the ground the shared recipes' parcels start from on a fine grid, `None` on every other (they have the
+/// frame's own surface pressure). wrf-core's cache holds what it is made of until it is cleared, so it is asked for first.
+fn fine_grid_ground(file: &WrfFile, timeidx: usize) -> Option<Vec<f64>> {
+    rw_mpas::mslp::starts_from_lowest_level(file.global_attr_f64("DX").unwrap_or(f64::NAN))
+        .then(|| file.ground_pressure(timeidx).ok().map(|ground| ground.to_vec()))
+        .flatten()
+}
+
 fn push_shared_light_recipe_grids(
     fields: &mut WrfHourFields,
+    ground: Option<&[f64]>,
     options: &WrfProcessOptions,
     progress: &mut impl FnMut(String),
 ) {
@@ -4682,7 +4696,7 @@ fn push_shared_light_recipe_grids(
         let volumes = &fields.volumes;
         isolate_panics("shared recipe grids", || {
             let (surface, pressure, basis) =
-                crate::local_import::wrf_heavy_compute_inputs(&grid, projection.clone(), canonical, volumes)?;
+                crate::local_import::wrf_heavy_compute_inputs(&grid, projection.clone(), canonical, volumes, ground)?;
             rustwx_products::derived::compute_store_derived_grids_for(&surface, &pressure, &wanted)
                 .map(|grids| (grids, basis))
                 .map_err(|err| format!("shared recipe lane: {err}"))
@@ -4720,6 +4734,7 @@ fn push_shared_light_recipe_grids(
 
 fn push_shared_heavy_recipe_grids(
     fields: &mut WrfHourFields,
+    ground: Option<&[f64]>,
     options: &WrfProcessOptions,
     progress: &mut impl FnMut(String),
 ) {
@@ -4747,6 +4762,7 @@ fn push_shared_heavy_recipe_grids(
                 projection.clone(),
                 canonical,
                 volumes,
+                ground,
             )
         })
     };
@@ -5782,8 +5798,9 @@ fn checked_horizontal_cells(ny: usize, nx: usize) -> Result<usize, String> {
 
 /// Sea-level pressure (Pa) of a frame by the NCEP Shuell
 /// reduction ([`rw_mpas::mslp`]) from the frame's own fields: the lowest
-/// model level's temperature, vapour and height, the surface pressure and the
-/// terrain.  Layout: wrf-core's planes, level-major, `cells` per level.
+/// model level's temperature, vapour and height, the terrain and the pressure at
+/// the ground (`WrfFile::ground_pressure`: PSFC, on a fine grid the lowest level's).
+/// Layout: wrf-core's planes, level-major, `cells` per level.
 pub(crate) fn shuell_mslp(
     file: &WrfFile,
     timeidx: usize,
@@ -5793,7 +5810,7 @@ pub(crate) fn shuell_mslp(
     let temperature = file.temperature(timeidx).map_err(|e| format!("temperature: {e}"))?;
     let qvapor = file.qvapor(timeidx).map_err(|e| format!("QVAPOR: {e}"))?;
     let height = file.height_msl(timeidx).map_err(|e| format!("height: {e}"))?;
-    let psfc = file.psfc(timeidx).map_err(|e| format!("PSFC: {e}"))?;
+    let pressure = file.ground_pressure(timeidx).map_err(|e| format!("pressure at the ground: {e}"))?;
     let terrain = file.terrain(timeidx).map_err(|e| format!("HGT: {e}"))?;
     for (name, len) in [
         ("temperature", temperature.len()),
@@ -5804,10 +5821,10 @@ pub(crate) fn shuell_mslp(
             return Err(format!("{name} carries {len} values, fewer than one level of {cells}"));
         }
     }
-    if psfc.len() != cells || terrain.len() != cells {
+    if pressure.len() != cells || terrain.len() != cells {
         return Err(format!(
             "PSFC/HGT carry {}/{} values for {cells} columns",
-            psfc.len(),
+            pressure.len(),
             terrain.len()
         ));
     }
@@ -5816,8 +5833,7 @@ pub(crate) fn shuell_mslp(
         .into_par_iter()
         .with_min_len(1024)
         .map(|ij| {
-            rw_mpas::mslp::shuell_mslp_pa(psfc[ij], terrain[ij], temperature[ij], qvapor[ij], height[ij])
-                as f32
+            rw_mpas::mslp::shuell_mslp_pa(pressure[ij], terrain[ij], temperature[ij], qvapor[ij], height[ij]) as f32
         })
         .collect())
 }
@@ -6795,7 +6811,7 @@ fn writer_build() -> &'static str {
         env!("CARGO_PKG_NAME"),
         " ",
         env!("CARGO_PKG_VERSION"),
-        " wrf_science_v11_satellite_gust_wbgt"
+        " wrf_science_v13_fine_grid_parcels"
     )
 }
 
@@ -8525,6 +8541,234 @@ mod globe_open_products_tests {
 /// THE BREAKAGE THIS HOLDS (gpuwm 3.0.11 user runs, 4 Dec 2026): `gpuwm
 /// render` refused every les-batch history with "Read XLAT ... variable
 /// not found in WRF file: XLAT".
+/// Sea-level pressure from small made-up frames: which pressure it starts from.
+#[cfg(test)]
+mod sea_level_pressure_start_tests {
+    use super::*;
+    use netcdf_writer::{AttrValue, NcFormat, NcType, NcWriter, Schema, VarData};
+
+    const NX: usize = 3;
+    const NY: usize = 2;
+    const N: usize = NX * NY;
+    const RD: f64 = 287.04;
+    /// The gravity WRF makes its geopotential with.
+    const WRF_G: f64 = 9.81;
+    const THICK_M: f64 = 60.0;
+
+    /// One cell of a frame: ground (m), pressure at the ground and the column's weight (Pa), the lowest level's
+    /// virtual temperature (K; the air is dry) and its layer's depth (m).
+    #[derive(Clone, Copy)]
+    struct Cell {
+        ground_m: f64,
+        ground_pa: f64,
+        weight_pa: f64,
+        temperature_k: f64,
+        thick_m: f64,
+    }
+
+    impl Cell {
+        fn at(ground_m: f64, temperature_k: f64) -> Self {
+            let ground_pa = 101_300.0 * (1.0 - 0.0065 * ground_m / 288.15).powf(5.2559);
+            Self { ground_m, ground_pa, weight_pa: ground_pa, temperature_k, thick_m: THICK_M }
+        }
+        fn level_pa(&self) -> f64 {
+            let above = 0.5 * self.thick_m * WRF_G / rw_mpas::mslp::G;
+            self.ground_pa * (-rw_mpas::mslp::G * above / (RD * (self.temperature_k + 0.5 * 0.0065 * above))).exp()
+        }
+    }
+
+    /// A history of one record a frame (a nest that moves writes its ground anew each time), its lowest layer only.
+    /// Without `pressure` it carries no P and PB but the lowest level's own planes, as a kept surface frame does.
+    fn history(tag: &str, frames: &[[Cell; N]], pressure: bool) -> (PathBuf, WrfFile) {
+        history_on(tag, 111.0, frames, pressure)
+    }
+
+    fn history_on(tag: &str, grid_m: f32, frames: &[[Cell; N]], pressure: bool) -> (PathBuf, WrfFile) {
+        let folder = std::env::temp_dir().join(format!("rw-sea-level-start-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("wrfout_d02_2012-06-02_18_10_00");
+        let mut schema = Schema::new(NcFormat::Offset64);
+        let time = schema.def_dim("Time", 0, true).unwrap();
+        let strlen = schema.def_dim("DateStrLen", 19, false).unwrap();
+        let level = schema.def_dim("bottom_top", 1, false).unwrap();
+        let face = schema.def_dim("bottom_top_stag", 2, false).unwrap();
+        let south_north = schema.def_dim("south_north", NY, false).unwrap();
+        let west_east = schema.def_dim("west_east", NX, false).unwrap();
+        for (name, value) in [("START_DATE", "2012-06-02_18:00:00"), ("SIMULATION_START_DATE", "2012-06-02_18:00:00")] {
+            schema.put_global_attr(name, AttrValue::Text(value.into())).unwrap();
+        }
+        for (name, value) in [("MAP_PROJ", 0i32), ("GRID_ID", 2)] {
+            schema.put_global_attr(name, AttrValue::Ints(vec![value])).unwrap();
+        }
+        for name in ["DX", "DY"] {
+            schema.put_global_attr(name, AttrValue::Floats(vec![grid_m])).unwrap();
+        }
+        let times = schema.def_var("Times", NcType::Char, &[time, strlen]).unwrap();
+        let theta = |c: &Cell| c.temperature_k * (100_000.0 / c.level_pa()).powf(2.0 / 7.0) - 300.0;
+        type Plane = (&'static str, Vec<usize>, Box<dyn Fn(&Cell) -> f64>);
+        let mut planes: Vec<Plane> = vec![
+            ("HGT", vec![], Box::new(|c| c.ground_m)),
+            ("PSFC", vec![], Box::new(|c| c.weight_pa)),
+            ("T2", vec![], Box::new(|c| c.temperature_k)),
+        ];
+        if pressure {
+            planes.push(("T", vec![1], Box::new(theta)));
+            planes.push(("QVAPOR", vec![1], Box::new(|_| 0.0)));
+            planes.push(("PB", vec![1], Box::new(|c| c.ground_pa)));
+            planes.push(("P", vec![1], Box::new(|c| c.level_pa() - c.ground_pa)));
+        } else {
+            planes.push(("XLAT", vec![], Box::new(|_| 40.0)));
+            planes.push(("XLONG", vec![], Box::new(|_| -100.0)));
+            planes.push(("MPAS_TEMPERATURE_SURFACE", vec![], Box::new(|c| c.temperature_k)));
+            planes.push(("MPAS_DEWPOINT_SURFACE", vec![], Box::new(|_| 150.0)));
+        }
+        let ids: Vec<_> = planes
+            .iter()
+            .map(|(name, layer, _)| {
+                let dims = if layer.is_empty() { vec![time, south_north, west_east] } else { vec![time, level, south_north, west_east] };
+                schema.def_var(name, NcType::Float, &dims).unwrap()
+            })
+            .collect();
+        let faces = pressure.then(|| ["PH", "PHB"].map(|name| schema.def_var(name, NcType::Float, &[time, face, south_north, west_east]).unwrap()));
+        let mut writer = NcWriter::create(&path, schema).unwrap();
+        for (record, cells) in (0u64..).zip(frames) {
+            let stamp = format!("2012-06-02_18:1{record}:00");
+            writer.write_record(record, times, VarData::Char(stamp.as_bytes())).unwrap();
+            for ((_, _, value), id) in planes.iter().zip(&ids) {
+                let values: Vec<f32> = cells.iter().map(|c| value(c) as f32).collect();
+                writer.write_record(record, *id, VarData::F32(&values)).unwrap();
+            }
+            if let Some([ph, phb]) = faces {
+                writer.write_record(record, ph, VarData::F32(&[0.0; 2 * N])).unwrap();
+                let at = |top: bool| cells.iter().map(move |c| (WRF_G * (c.ground_m + if top { c.thick_m } else { 0.0 })) as f32);
+                let values: Vec<f32> = at(false).chain(at(true)).collect();
+                writer.write_record(record, phb, VarData::F32(&values)).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        let file = WrfFile::open(&path).expect("wrf-core opens the made-up history");
+        (folder, file)
+    }
+
+    /// The reduction from a pressure at the ground, as the map had it from PSFC.
+    fn reduced(c: &Cell, from_pa: f64) -> f64 {
+        let z1 = WRF_G * (c.ground_m + 0.5 * c.thick_m) / rw_mpas::mslp::G;
+        rw_mpas::mslp::shuell_mslp_pa(from_pa, c.ground_m, c.temperature_k, 0.0, z1)
+    }
+
+    /// Below sea level, the plain, a hill and a high plateau, columns in balance: the pressure of the lowest level and
+    /// the column's weight are one pressure at the ground, so the map is the one it was, to 0.02 hPa.
+    #[test]
+    fn a_column_in_balance_keeps_its_sea_level_pressure() {
+        let cells = [(-80.0, 305.0), (0.0, 298.0), (350.0, 293.0), (1500.0, 280.0), (3000.0, 262.0), (4200.0, 255.0)]
+            .map(|(z, t)| Cell::at(z, t));
+        let (folder, file) = history("balance", &[cells], true);
+        let got = shuell_mslp(&file, 0, N).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        for (c, got) in cells.iter().zip(got) {
+            assert!((f64::from(got) - reduced(c, c.weight_pa)).abs() < 2.0, "ground {} m: {got}", c.ground_m);
+        }
+    }
+
+    /// THE BREAKAGE THIS PREVENTS: PSFC is the weight of the air column. In a storm on a 111 m grid it was up to 11 hPa
+    /// off the pressure at the ground, to either side, and the map showed lows and highs that were not there.
+    /// Two records, the ground under the grid different in the second, as in a nest that moves.
+    #[test]
+    fn the_pressure_at_the_foot_of_an_updraft_is_drawn_and_not_the_columns_weight() {
+        let mut first = [-80.0, 0.0, 350.0, 350.0, 1500.0, 3000.0].map(|z| Cell::at(z, 290.0));
+        first[2].weight_pa -= 1100.0; // the column is light, the ground feels no low
+        first[3].ground_pa -= 900.0; // a true low, which the weight hides
+        first[4].weight_pa += 850.0;
+        let mut second = [120.0, 180.0, 900.0, 40.0, 2400.0, 10.0].map(|z| Cell::at(z, 296.0));
+        second[0].weight_pa += 700.0;
+        second[4].ground_pa -= 500.0;
+        let frames = [first, second];
+        let (folder, file) = history("updraft", &frames, true);
+        let drawn: Vec<Vec<f32>> = (0..2).map(|t| shuell_mslp(&file, t, N).unwrap()).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        for (cells, drawn) in frames.iter().zip(&drawn) {
+            for (c, &got) in cells.iter().zip(drawn) {
+                let (truth, weight) = (reduced(c, c.ground_pa), reduced(c, c.weight_pa));
+                assert!((f64::from(got) - truth).abs() < 2.0, "ground {} m: {got} for {truth}", c.ground_m);
+                if (c.ground_pa - c.weight_pa).abs() > 100.0 {
+                    assert!((f64::from(got) - weight).abs() > 450.0, "ground {} m: the weight's {weight}", c.ground_m);
+                }
+            }
+        }
+    }
+
+    /// At 2 km and coarser the map is the one it was, to the last bit: from PSFC, whatever the lowest level says. One
+    /// metre finer it is the lowest level's.
+    #[test]
+    fn a_grid_of_two_kilometres_or_more_keeps_its_map_from_psfc() {
+        let mut cells = [-80.0, 0.0, 350.0, 350.0, 1500.0, 3000.0].map(|z| Cell::at(z, 290.0));
+        for (c, off) in cells.iter_mut().zip([-1100.0, 900.0, -40.0, 0.0, 700.0, -500.0]) {
+            c.weight_pa += off;
+        }
+        for (grid_m, fine) in [(1_999.0, true), (2_000.0, false), (3_000.0, false), (12_000.0, false)] {
+            let (folder, file) = history_on(&format!("grid-{grid_m}"), grid_m, &[cells], true);
+            let got = shuell_mslp(&file, 0, N).unwrap();
+            let (t, q, z) = (file.temperature(0).unwrap(), file.qvapor(0).unwrap(), file.height_msl(0).unwrap());
+            let (psfc, terrain) = (file.psfc(0).unwrap(), file.terrain(0).unwrap());
+            // The parcels start there too.
+            let ground = file.ground_pressure(0).unwrap();
+            let _ = std::fs::remove_dir_all(&folder);
+            for (ij, c) in cells.iter().enumerate() {
+                let start = if fine { c.ground_pa } else { psfc[ij] };
+                assert!((ground[ij] - start).abs() <= if fine { 2.0 } else { 0.0 }, "{grid_m} m: {} for {start}", ground[ij]);
+                let by_weight = rw_mpas::mslp::shuell_mslp_pa(psfc[ij], terrain[ij], t[ij], q[ij], z[ij]) as f32;
+                if fine {
+                    assert!((f64::from(got[ij]) - reduced(c, c.ground_pa)).abs() < 2.0, "{grid_m} m: {}", got[ij]);
+                } else {
+                    assert_eq!(got[ij].to_bits(), by_weight.to_bits(), "{grid_m} m, ground {} m", c.ground_m);
+                }
+            }
+        }
+    }
+
+    /// A lowest level that cannot stand for the ground (its middle over 500 m up) leaves the start to PSFC, for that
+    /// cell alone.
+    #[test]
+    fn a_lowest_level_far_above_the_ground_leaves_the_start_to_psfc() {
+        let mut cells = [Cell::at(200.0, 288.0); N];
+        cells[1].thick_m = 1400.0;
+        for c in &mut cells {
+            c.weight_pa -= 600.0;
+        }
+        let (folder, file) = history("far", &[cells], true);
+        let got = shuell_mslp(&file, 0, N).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!((f64::from(got[1]) - reduced(&cells[1], cells[1].weight_pa)).abs() < 2.0, "{}", got[1]);
+        assert!((f64::from(got[0]) - reduced(&cells[0], cells[0].ground_pa)).abs() < 2.0, "{}", got[0]);
+    }
+
+    /// A frame without P and PB has PSFC alone to start from, and its map does.
+    #[test]
+    fn a_frame_without_the_levels_pressure_starts_from_psfc() {
+        let mut cells = [-80.0, 0.0, 350.0, 350.0, 1500.0, 3000.0].map(|z| Cell::at(z, 285.0));
+        cells[2].weight_pa -= 600.0;
+        let (folder, file) = history("psfc", &[cells], false);
+        assert!(shuell_mslp(&file, 0, N).is_err(), "no level pressure, no reduction from it");
+        let shape = GridShape::new(NX, NY).unwrap();
+        let grid = LatLonGrid::new(shape, vec![40.0; N], (0..N).map(|i| i as f32).collect()).unwrap();
+        let mut fields = WrfHourFields {
+            grid: grid.clone(),
+            projection: None,
+            canonical: Vec::new(),
+            derived: Vec::new(),
+            volumes: Vec::new(),
+            notes: Vec::new(),
+        };
+        // Named alone: the smoothing over high ground is another rule's (mslp_smoothing), so flat ground is compared.
+        push_model_own_planes(&mut fields, &file, 0, &grid, None, &WrfProcessOptions::default());
+        let _ = std::fs::remove_dir_all(&folder);
+        let (_, mslp) = fields.canonical.iter().find(|(name, _)| name == "mslp").expect("a sea-level pressure map");
+        assert!(fields.notes.iter().any(|note| note.contains("PSFC")), "{:?}", fields.notes);
+        let at_sea_level = f64::from(mslp.values[1]);
+        assert!((at_sea_level - cells[1].weight_pa).abs() < 2.0, "{at_sea_level}");
+    }
+}
+
 #[cfg(test)]
 mod cartesian_plane_tests {
     use super::*;

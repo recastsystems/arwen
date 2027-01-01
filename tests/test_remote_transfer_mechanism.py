@@ -115,12 +115,14 @@ def test_the_inline_manifest_refusal_names_its_measured_bytes(saved, monkeypatch
 def test_the_review_states_the_measured_manifest_size(saved, tmp_path, monkeypatch):
     monkeypatch.setattr("gpuwm.remote_plan.memory_review", lambda *_a, **_k:
         {"measured": False, "free_bytes": None, "refuse": False, "warn": True, "verdict": "CPU-only"})
-    config, plan = saved
     node_output = tmp_path / "node-output"
     node_output.mkdir()
-    document = rp.build_bundle(plan, workspace=str(tmp_path.resolve()),
-        outdir=str(node_output / "new-run"), geog_root=str(tmp_path),
-        expected_plan_sha256=sha(plan.read_bytes()), expected_config_sha256=sha(config.read_bytes()))
+    # Build with absolute node paths. Only this worker stand-in uses local
+    # directories, which may include a Windows drive and backslashes.
+    document = build(saved)
+    document.update(workspace=str(tmp_path.resolve()), outdir=str(node_output / "new-run"),
+                    geog_root=str(tmp_path))
+    document["sha256"] = rp._sha(rp._encoded({k: v for k, v in document.items() if k != "sha256"}))
     rp.stage(document, tmp_path)
     value, _bundle, _directory = rp.review(
         {"bundle_id": document["id"], "expected_bundle_sha256": document["sha256"]}, tmp_path)

@@ -84,6 +84,48 @@ def positive_seconds(value):
     return value
 
 
+def _run_folder(outdir, name):
+    run = Path(outdir) / (f"{name}-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:6])
+    run.mkdir(parents=True)
+    return run
+
+
+def prepare(name, *, outdir, data_dir, strict_numerics=False):
+    """Prepare the selected basin and return its config, run directory and receipt.
+
+    Keep the 3.0.19 call signature. As with ``hydro demo --prepare-only``, the
+    configuration is now a forecast TOML. River data uses the managed store,
+    so the former download cache argument ``data_dir`` is accepted and unused.
+    """
+    from gpuwm.cli import main
+    row = examples()[name]
+    run = _run_folder(Path(outdir).expanduser().resolve(), name)
+    config = run / "forecast.toml"
+    receipt = {"schema": "gpuwm-hydro-demo-v2", "example": name, "source": row["source"],
+               "run_directory": str(run), "strict_numerics": bool(strict_numerics), "stages": []}
+    previous = os.environ.get("GPUWM_NUMERICS")
+    try:
+        if strict_numerics:
+            os.environ["GPUWM_NUMERICS"] = "strict"
+        for line in commands(row, run, prepare_only=True):
+            code = main(line)
+            receipt["stages"].append({"stage": line[0], "code": code})
+            if code:
+                raise RuntimeError(f"gpuwm {line[0]} stopped with code {code}. See {run}")
+        receipt.update(status="prepared", settings=str(config))
+        return config, run, receipt
+    except Exception as error:
+        receipt.update(status="preparation failed", error=str(error))
+        raise
+    finally:
+        if strict_numerics:
+            if previous is None:
+                os.environ.pop("GPUWM_NUMERICS", None)
+            else:
+                os.environ["GPUWM_NUMERICS"] = previous
+        (run / "demo.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
 def demo_main(args):
     from gpuwm.cli import main
     row = examples()[args.example]
@@ -93,8 +135,7 @@ def demo_main(args):
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device)
     if args.strict_numerics:
         os.environ["GPUWM_NUMERICS"] = "strict"
-    run = args.outdir / (f"{args.example}-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:6])
-    run.mkdir(parents=True)
+    run = _run_folder(args.outdir, args.example)
     print(f"gpuwm hydro demo: {row['title']}", flush=True)
     for line in commands(row, run, source=args.source, cycle=args.cycle, hours=args.hours, vram_gib=args.vram_gib,
                          prepare_only=args.prepare_only, dry_run=args.dry_run):

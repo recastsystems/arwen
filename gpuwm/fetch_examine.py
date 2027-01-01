@@ -189,8 +189,9 @@ def examine_hrrr(folder, *, cycle, hours, area=None, extras=(),
                 if fallen else (entry, None)
         if entry.get("mode") == "full-file":
             return entry, None
-        if "optional_surface" not in entry:
-            return None, "it was fetched before subsets took the boundary layer height and cloud layers"
+        if not fetch._hrrr_current_subset(entry):
+            return None, ("it was fetched before subsets checked the boundary layer height, "
+                          "cloud layers and canopy water (CNWAT)")
         missing = [name for name in extras if name not in claimed_extras]
         if missing:
             return None, "it was fetched without " + ", ".join(missing)
@@ -228,7 +229,9 @@ def examine_hrrr(folder, *, cycle, hours, area=None, extras=(),
             for aerosol in dict.fromkeys((bool(analyzed_aerosol), True)):
                 if holds(with_extras, aerosol):
                     return entry_of(path, mode="idx-subset",
-                                    optional_surface=list(optional), **common), None
+                                    optional_surface=list(optional),
+                                    optional_surface_checked=fetch._hrrr_optional_selectors(),
+                                    **common), None
         for with_extras in dict.fromkeys((extras, wider, ())):
             for aerosol in (True, False):
                 lacking = [name for name in extras if name not in with_extras]

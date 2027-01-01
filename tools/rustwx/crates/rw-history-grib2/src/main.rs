@@ -53,7 +53,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wx_core::grib2::{
-    unpack_message, Grib2File, Grib2Writer, GridDefinition, MessageBuilder, PackingMethod,
+    unpack_message, Grib2File, GridDefinition, MessageBuilder, PackingMethod,
     ProductDefinition, StatisticalInterval,
 };
 
@@ -570,7 +570,6 @@ fn encode_plane(meta: &MessageMeta, plan: &Plan, level: &Level, reference: Naive
     -> Result<(Vec<u8>, bool, usize), Fail> {
     let present: Vec<bool> = plane.iter().map(|v| v.is_finite() && Some(v.to_bits()) != plan.fill).collect();
     let missing = present.iter().filter(|p| !**p).count();
-    let values: Vec<f64> = plane.iter().map(|&v| v as f64).collect();
     // Exact simple packing: integer-valued, below 2^24, no negative zero (a decoder adds 0 and loses its sign).
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
@@ -600,7 +599,7 @@ fn encode_plane(meta: &MessageMeta, plan: &Plan, level: &Level, reference: Naive
             level_type: level.kind,
             level_value: level.value,
         };
-        let mut msg = MessageBuilder::new(plan.param[0], values.clone())
+        let mut msg = MessageBuilder::from_f32(plan.param[0], plane)
             .center(meta.centre, meta.subcentre)
             .master_table_version(meta.master_tables)
             .local_table_version(meta.local_tables)
@@ -625,7 +624,7 @@ fn encode_plane(meta: &MessageMeta, plan: &Plan, level: &Level, reference: Naive
             let end = reference + chrono::Duration::seconds(secs(start) + secs(length));
             msg = msg.statistical_interval(StatisticalInterval { end_time: end, statistical_process: process, time_unit: plan.unit, length });
         }
-        Grib2Writer::new().add_message(msg).to_bytes().map_err(|e| failed(format!("{}: {e}", plan.var)))
+        msg.to_bytes().map_err(|e| failed(format!("{}: {e}", plan.var)))
     };
     let identical = |bytes: &[u8]| -> bool {
         let Ok(file) = Grib2File::from_bytes(bytes) else { return false };

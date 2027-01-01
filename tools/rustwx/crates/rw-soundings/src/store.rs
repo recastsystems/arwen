@@ -23,7 +23,7 @@ pub enum Convention {
     Iso,
 }
 
-/// Surface anchor (bridge units: hPa, m, C, m/s).
+/// Surface anchor (bridge units: hPa, m, C, m/s): the file's own until [`RawColumn::stand_on_the_lowest_level`].
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Sfc {
     #[serde(deserialize_with = "nan_f64")]
@@ -69,9 +69,42 @@ pub struct RawColumn {
     #[serde(deserialize_with = "nan_vec", default)]
     pub omega: Vec<f64>,
     pub sfc: Sfc,
+    /// How high the lowest level stands above the ground (m), half its layer's thickness, where the file has the layer's
+    /// two faces; else it is read from `z` and the ground's height, up to a metre too much at 3,000 m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above_ground_m: Option<f64>,
 }
 
 impl RawColumn {
+    /// Put the surface row at the ground under this column's own levels: its pressure is the lowest level's, brought down
+    /// with that level's temperature and vapour ([`rw_mpas::mslp::ground_pressure_pa`]), on a grid of any spacing, because
+    /// the levels above it are the model's pressures and the row has to stand under them. The 2 m vapour is kept, so the
+    /// 2 m dewpoint moves with the pressure (a sixth of a degree for 11 hPa). Everything that is made from a sounding
+    /// starts at this row.
+    ///
+    /// THE BREAKAGE THIS PREVENTS: the row carried PSFC, the weight of the air column. In a storm on a 111 m grid that is
+    /// up to 11 hPa off the pressure at the ground, and in 10 to 15 columns of 100 the lowest level or more, whose
+    /// pressure is higher than the weight, was taken to lie below the ground and left out.
+    ///
+    /// The row stays as the file has it where the lowest level cannot stand for the ground (missing, under it, or more than
+    /// 500 m above it) and for a column on pressure levels, all on whole hectopascals: that file has no pressure of its own
+    /// model levels.
+    pub fn stand_on_the_lowest_level(&mut self) {
+        let (Some(&p), Some(&t), Some(&z)) = (self.p.first(), self.t.first(), self.z.first()) else { return };
+        if self.p.iter().all(|p| !p.is_finite() || p.fract() == 0.0) {
+            return;
+        }
+        let vapour = self.td.first().map_or(f64::NAN, |td| crate::input::mixing_ratio(p * 100.0, *td));
+        let above = self.above_ground_m.unwrap_or(z - self.sfc.orog_m);
+        let Some(ground) = rw_mpas::mslp::ground_pressure_pa(p * 100.0, t + 273.15, vapour, above) else { return };
+        let ground = ground / 100.0;
+        let td = crate::input::dewpoint_at_another_pressure(self.sfc.td2_c, ground / self.sfc.psfc_hpa);
+        if td.is_finite() {
+            self.sfc.td2_c = td.min(self.sfc.t2_c);
+        }
+        self.sfc.psfc_hpa = ground;
+    }
+
     pub fn levels(&self) -> usize {
         self.p.len()
     }
@@ -220,6 +253,7 @@ impl Store {
                     v: get(5)?,
                     omega,
                     sfc,
+                    above_ground_m: None,
                 })
             }
             Convention::Iso => {
@@ -260,6 +294,7 @@ impl Store {
                     v: prof("v_iso")?,
                     omega: vec![f64::NAN; levels.len()],
                     sfc,
+                    above_ground_m: None,
                 })
             }
         }

@@ -15,8 +15,8 @@ Two failure modes, and they are different in kind:
   release note lands rather than at what a good one looks like. It exists to
   catch a development log pasted wholesale, not to referee prose.
 
-Only the NEWEST section is checked. History is history: earlier entries are not
-rewritten to satisfy a rule written after they shipped.
+The changelog checks cover only the newest section. A separate check covers
+speed comparisons in the public 3.1.4 release notes.
 """
 from __future__ import annotations
 
@@ -120,3 +120,14 @@ def test_the_newest_release_note_names_no_case_identifier(token: str) -> None:
     assert token not in body.lower(), (
         f"{heading} names the case identifier {token!r}; case names never "
         "reach a public document.")
+
+
+def test_release_314_speed_comparisons_give_times() -> None:
+    notes = (REPO / "docs/public/RELEASE-3.1.4.md").read_text(encoding="utf-8")
+    claim = re.compile(
+        r"\b(?:sooner|faster|fastest|shorter pass|much less time|"
+        r"saves time|pause [^.]*?is shorter)\b")
+    timing = re.compile(r"\b[0-9]+(?:\.[0-9]+)? *(?:ms|s|seconds?|minutes?)\b")
+    bullets = [" ".join(item.lower().split()) for item in re.split(r"(?m)^- ", notes)[1:]]
+    untimed = [item for item in bullets if claim.search(item) and not timing.search(item)]
+    assert not untimed, f"Give the timing or describe the work in {untimed!r}"

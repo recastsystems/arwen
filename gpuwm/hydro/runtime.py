@@ -54,7 +54,7 @@ def forecast_table_keys():
     """Every key a forecast's ``[hydro]`` table may set, with its kind (``"any"`` for a row key not listed above)."""
     from .config import _TABLE
     keys = dict(FORECAST_TABLE_KEYS)
-    for row in json.loads(_TABLE.read_text())["realizations"]:
+    for row in json.loads(_TABLE.read_text(encoding="utf-8"))["realizations"]:
         for key in row.get("settings", {}):
             keys.setdefault(key, "any")
     return keys
@@ -535,10 +535,10 @@ def hydro_disk_estimate(config, args=None):
         return 0, None
     for start in (root / _door._digest(request)[:16], root / _door._digest(foot)[:16]):
         try:
-            receipt = json.loads((start / "door-prepared.json").read_text())
+            receipt = json.loads((start / "door-prepared.json").read_text(encoding="utf-8"))
             if ((start / "hydro-door.toml").is_file()
                     and Path(receipt["manifest"]).is_file()
-                    and json.loads((start / "door-request.json").read_text()) == request):
+                    and json.loads((start / "door-request.json").read_text(encoding="utf-8")) == request):
                 return 0, None
         except (OSError, ValueError, KeyError, TypeError):
             pass

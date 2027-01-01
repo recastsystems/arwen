@@ -69,7 +69,7 @@ CHILD_TERRAIN_CHOICES = (CHILD_TERRAIN_OWN, CHILD_TERRAIN_PARENT)
 DEFAULT_CHILD_TERRAIN = CHILD_TERRAIN_OWN
 
 #: The child's pressure is the weight of its dry air and vapour, as WRF's
-#: ndown makes it (``rebalance``).  The default.
+#: ndown makes it (``rebalance``). The strict-mode default.
 CHILD_PRESSURE_BALANCED = "balanced"
 #: The child keeps its parent's pressure and geopotential, changed by its own
 #: terrain alone: rain, ice, cloud and a storm's own pressure stay, as WRF's
@@ -293,7 +293,8 @@ def load_child_static_policy(child_config_path, cfg, *,
         if terrain != chosen:
             origin = "door flag"
         chosen = terrain
-    pressure = pressure or table.get("pressure") or default_child_pressure(moving)
+    pressure = pressure or table.get("pressure") or default_child_pressure(
+        moving, own=chosen == CHILD_TERRAIN_OWN, cfg=cfg)
     from gpuwm import wrf_exact
 
     if pressure != CHILD_PRESSURE_BALANCED and wrf_exact.ENABLED:
@@ -351,10 +352,16 @@ def load_child_static_policy(child_config_path, cfg, *,
         declared=declared, may_fetch=root is None, pressure=pressure)
 
 
-def default_child_pressure(moving: bool) -> str:
+def default_child_pressure(moving: bool, *, own=True, cfg=None) -> str:
     """Whose pressure a child starts with where nothing says so."""
     from gpuwm import wrf_exact
 
+    # A hydrostatic reset discards the pressure supporting the parent's
+    # cloud load and vertical acceleration. Carry the departure at birth
+    # through the same EOS inversion already used for a changed ladder.
+    if (own and not moving and not wrf_exact.ENABLED and cfg is not None
+            and getattr(cfg, "mp_physics", 0) and max(cfg.dx, cfg.dy) <= 1000.):
+        return CHILD_PRESSURE_PARENT
     return FOLLOWED_CHILD_PRESSURE if moving and not wrf_exact.ENABLED else CHILD_PRESSURE_BALANCED
 
 
@@ -706,9 +713,15 @@ def build_child_geography(parent_frame, placement, cfg, policy, *,
             "build_child_geography called for a parent-terrain child")
     started = time.perf_counter()
     grid, georeference = child_projected_grid(parent_frame, placement)
-    if _local_only and _selection_to_fetch(policy, grid, cfg) is not None:
-        return None  # The foreground owner handles missing WPS data.
-    policy = stage_child_geography(policy, grid, cfg)
+    to_fetch = _selection_to_fetch(policy, grid, cfg) if _local_only else None
+    if to_fetch is not None:
+        from gpuwm import geog_area
+        tree = geog_area.child_tree(policy.geog_root, to_fetch, grid)
+        if tree is None:
+            return None  # The foreground owner handles missing WPS data.
+        policy = replace(policy, geog_root=tree)
+    else:
+        policy = stage_child_geography(policy, grid, cfg)
     from gpuwm.ingest import field_formula
     from gpuwm.static.build import build_static
     from gpuwm.static.orographic import with_terrain_drag_statics
@@ -1164,7 +1177,7 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
     return ChildSurfaceState(path=path.resolve(),
                              fields=MappingProxyType(out),
                              identity=MappingProxyType(identity),
-                             receipt=receipt)
+                             receipt=receipt, terrain_lapse=delta)
 
 
 __all__ = [

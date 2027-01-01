@@ -333,17 +333,84 @@ def portable(document):
     return document
 
 
-def adopt_machine_facts(fresh, held):
-    """``fresh`` with the machine facts ``held`` records in the same places; every other value stays its own."""
+def _resume_upgrade():
+    return os.environ.get("GPUWM_RESUME_UPGRADE") == "1"
+
+
+def _verify_preprocessing(fresh, held):
+    """Check each producer's own receipt before adopting any recorded facts."""
+    key = "preprocessing_receipt_sha256"
+    if key in fresh or key in held:
+        for proof in (fresh, held):
+            if ("preprocessing" not in proof or proof.get(key) != hashlib.sha256(
+                    stream._canonical(proof["preprocessing"]).encode()).hexdigest()):
+                raise stream.BoundaryStreamError("continuation changes its preprocessing receipt digest")
+
+
+def adopt_machine_facts(fresh, held, *, _backend=False, _bridges_only=False):
+    """Keep machine facts and, only on request, a rebuilt preprocessing library's recorded digest.
+
+    Only a bridge in a preprocessing receipt can change its binary digest.
+    The name, ABI, contracts, source files and every array digest remain bound.
+    """
     if isinstance(fresh, Mapping) and isinstance(held, Mapping):
-        return {key: (value if key not in held else held[key]
-                      if _machine_fact(key, value) and _machine_fact(key, held[key])
-                      else adopt_machine_facts(value, held[key]))
-                for key, value in fresh.items()}
+        result = {}
+        for key, value in fresh.items():
+            if key not in held:
+                result[key] = value
+                continue
+            old = held[key]
+            if not _bridges_only and _machine_fact(key, value) and _machine_fact(key, old):
+                result[key] = old
+                continue
+            if (_backend and key in ("bridge", "cpu_bridge") and _resume_upgrade()
+                    and isinstance(value, Mapping) and isinstance(old, Mapping) and value != old):
+                if (not all(stream._is_sha256(d.get("sha256")) for d in (value, old))
+                        or {**value, "sha256": old["sha256"]} != old):
+                    raise stream.BoundaryStreamError("continuation changes its preprocessing bridge contract")
+                result[key] = dict(old)
+                continue
+            backend = (key in ("preprocessing", "preprocess_backend", "preprocess_receipt")
+                       or (_backend and key in ("host_setup_math", "masked_surface_chain", "vertical_interpolation")))
+            result[key] = adopt_machine_facts(value, old, _backend=backend, _bridges_only=_bridges_only)
+        return result
     if isinstance(fresh, (list, tuple)) and isinstance(held, (list, tuple)) and len(fresh) == len(held):
-        return [old if _machine_fact(None, new) and _machine_fact(None, old) else adopt_machine_facts(new, old)
+        return [old if not _bridges_only and _machine_fact(None, new) and _machine_fact(None, old)
+                else adopt_machine_facts(new, old, _backend=_backend, _bridges_only=_bridges_only)
                 for new, old in zip(fresh, held)]
     return fresh
+
+
+def _child_cache_identity(directory, artifacts, held=None):
+    """Verify the receipt and cache before comparing portable header fields."""
+    path = directory / "prepared-cache/header.json"
+    header = _json(path)
+    artifact = artifacts.get("prepared_cache") if isinstance(artifacts, dict) else None
+    if isinstance(artifact, dict):
+        if "header_sha256" in artifact:
+            if artifact["header_sha256"] != _sha(path):
+                raise stream.BoundaryStreamError(f"continuation changes {directory.name}'s header digest")
+            artifact["header_sha256"] = None
+        # The content digest includes backend receipts. Compare the entire
+        # basis below, after checking each digest against its own bytes.
+        if "content_sha256" in artifact:
+            if (header.get("content_sha256") != stream._header_content_sha256(header)
+                    or artifact["content_sha256"] != header["content_sha256"]):
+                raise stream.BoundaryStreamError(f"continuation changes {directory.name}'s cache content digest")
+    if _resume_upgrade():
+        if not isinstance(artifact, dict) or "content_sha256" not in artifact:
+            raise stream.BoundaryStreamError(f"continuation changes {directory.name}'s cache content digest")
+        if held is not None:
+            # Recompute under the original bridge hashes. Every other byte
+            # of the content basis must still give the held digest.
+            header = adopt_machine_facts(header, held, _bridges_only=True)
+            header["content_sha256"] = artifact["content_sha256"] = stream._header_content_sha256(header)
+            writers = (header.get("writer"), held.get("writer"))
+            if all(isinstance(w, dict) and isinstance(w.get("gpuwm_version"), str)
+                   and w["gpuwm_version"] for w in writers):
+                writers[0]["gpuwm_version"] = writers[1]["gpuwm_version"]
+    header.pop("created_utc", None)
+    return header
 
 
 def held_cache_facts(identity, metadata=None):
@@ -417,6 +484,7 @@ def preserve_child_receipts(root, head):
     # proof also carries machine/worker measurements, which may differ on
     # a replacement box without changing any prepared array.
     from gpuwm.ingest.preprocess_backend import preprocess_identity, preprocess_reports_identity
+    _verify_preprocessing(head["basis"]["proof_head"], held["basis"]["proof_head"])
     for key in ("proof_head", "tree"):
         if head["basis"].get(key) is not None:
             head["basis"][key] = adopt_machine_facts(head["basis"][key], held["basis"].get(key))
@@ -441,17 +509,18 @@ def preserve_child_receipts(root, head):
     for label in tree.get("children_receipts") or {}:
         relative = Path(stream.HIERARCHY_HEAD_DIRNAME) / "domains" / label
         old_dir, new_dir = Path(held_root) / relative, Path(root) / relative
+        for directory, source in ((old_dir, held), (new_dir, head)):
+            pinned = source["basis"]["tree"].get("children_receipts") or {}
+            if pinned.get(label) != _sha(directory / "receipt.json"):
+                raise stream.BoundaryStreamError(f"continuation changes {label}'s receipt digest")
         old_receipt, new_receipt = _json(old_dir / "receipt.json"), _json(new_dir / "receipt.json")
         old_artifacts = json.loads(json.dumps(old_receipt.get("artifacts")))
         new_artifacts = json.loads(json.dumps(new_receipt.get("artifacts")))
-        # Some receipts bind header file bytes in addition to the cache's
-        # content digest. Remove only that raw-file digest for this comparison;
-        # the complete scientific header is checked immediately below.
-        for artifacts in (old_artifacts, new_artifacts):
-            if isinstance(artifacts, dict):
-                prepared_artifact = artifacts.get("prepared_cache")
-                if isinstance(prepared_artifact, dict):
-                    prepared_artifact.pop("header_sha256", None)
+        old_cache = _child_cache_identity(old_dir, old_artifacts)
+        new_cache = _child_cache_identity(new_dir, new_artifacts, old_cache)
+        if portable(old_cache) != portable(new_cache):
+            raise stream.BoundaryStreamError(f"continuation changes {label}'s prepared cache: "
+                                             + changed_entries(old_cache, new_cache))
         if portable(old_artifacts) != portable(new_artifacts):
             raise stream.BoundaryStreamError(f"continuation changes {label}'s artifacts: "
                                              + changed_entries(portable(old_artifacts), portable(new_artifacts)))
@@ -467,19 +536,10 @@ def preserve_child_receipts(root, head):
             return identity
         old_identity, new_identity = (portable(receipt_identity(*pair)) for pair in (
             (old_receipt, old_artifacts), (new_receipt, new_artifacts)))
+        new_identity = adopt_machine_facts(new_identity, old_identity)
         if old_identity != new_identity:
             raise stream.BoundaryStreamError(f"continuation changes {label}'s receipt identity: "
                                              + changed_entries(old_identity, new_identity))
-        old_cache, new_cache = _json(old_dir / "prepared-cache/header.json"), _json(new_dir / "prepared-cache/header.json")
-        for receipt, directory in ((old_receipt, old_dir), (new_receipt, new_dir)):
-            digest = receipt.get("artifacts", {}).get("prepared_cache", {}).get("header_sha256")
-            if digest is not None and digest != _sha(directory / "prepared-cache/header.json"):
-                raise stream.BoundaryStreamError(f"continuation {label}'s receipt fails its header digest")
-        old_cache, new_cache = (portable({key: value for key, value in document.items() if key != "created_utc"})
-                                for document in (old_cache, new_cache))
-        if old_cache != new_cache:
-            raise stream.BoundaryStreamError(f"continuation changes {label}'s prepared cache: "
-                                             + changed_entries(old_cache, new_cache))
         excluded = {Path("receipt.json"), Path("prepared-cache/header.json"),
                     Path("preparation-runtime.json")}
         def payloads(directory):
@@ -518,12 +578,14 @@ def preserve_seal_metadata(root, proof):
         return proof
     from gpuwm.ingest.preprocess_backend import preprocess_identity
     old = held["basis"]["proof_head"]
+    _verify_preprocessing(proof, old)
+    fresh_preprocessing = proof.get("preprocessing")
     proof = adopt_machine_facts(proof, old)
     measurements = {}
     if "preprocessing" in proof and "preprocessing" in old:
         if preprocess_identity(proof["preprocessing"]) != preprocess_identity(old["preprocessing"]):
             raise stream.BoundaryStreamError("continuation seal changes its preprocessing implementation")
-        measurements["preprocessing"] = proof["preprocessing"]
+        measurements["preprocessing"] = fresh_preprocessing
         proof = dict(proof)
         proof["preprocessing"] = old["preprocessing"]
         if "preprocessing_receipt_sha256" in old:

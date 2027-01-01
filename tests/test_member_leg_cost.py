@@ -43,14 +43,14 @@ def test_a_digest_is_reused_for_an_unchanged_file_and_redone_for_a_changed_one(t
     first = file_digest.sha256_file(path)
     assert first == hashlib.sha256(b"a" * 4096).hexdigest()
     calls = []
-    real = hashlib.sha256
+    real = file_digest._hash        # the one road to a file's bytes, with the native reader and without it
 
     def counting(*args, **kwargs):
         calls.append(1)
         return real(*args, **kwargs)
 
     try:
-        hashlib.sha256 = counting
+        file_digest._hash = counting
         assert file_digest.sha256_file(path) == first
         assert not calls, "an unchanged file was hashed again"
         # Same size, different bytes, written in place: hashed again.
@@ -58,9 +58,9 @@ def test_a_digest_is_reused_for_an_unchanged_file_and_redone_for_a_changed_one(t
         with open(path, "r+b") as handle:
             handle.write(b"b")
         changed = file_digest.sha256_file(path)
-        assert calls and changed == real(b"b" + b"a" * 4095).hexdigest()
+        assert calls and changed == hashlib.sha256(b"b" + b"a" * 4095).hexdigest()
     finally:
-        hashlib.sha256 = real
+        file_digest._hash = real
     # Replaced by rename: a new inode, hashed again.
     other = tmp_path / "other.bin"
     other.write_bytes(b"c" * 4096)

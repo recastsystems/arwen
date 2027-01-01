@@ -28,8 +28,8 @@ pub struct Instability {
 const COLUMNS_PER_TASK: usize = 128;
 
 /// The planes of every column, on the caller's rayon pool. Inputs as wrf-core's `compute_cape_fields` reads them:
-/// pressure (Pa), temperature (C) and water vapour mixing ratio (kg/kg), [nz][ny][nx]; surface pressure (Pa), 2 m
-/// temperature (K) and 2 m mixing ratio (kg/kg), [ny][nx].
+/// pressure (Pa), temperature (C) and water vapour mixing ratio (kg/kg), [nz][ny][nx]; the pressure at the ground (Pa,
+/// `WrfFile::ground_pressure`), 2 m temperature (K) and 2 m mixing ratio (kg/kg), [ny][nx].
 #[allow(clippy::too_many_arguments)]
 pub fn planes(
     p_pa: &[f64],
@@ -203,7 +203,7 @@ mod tests {
             &f.temperature_c(0).unwrap(),
             &f.qvapor(0).unwrap(),
             &f.height_agl(0).unwrap(),
-            &f.psfc(0).unwrap(),
+            &f.ground_pressure(0).unwrap(),
             &f.t2(0).unwrap(),
             &f.q2(0).unwrap(),
             f.nx * f.ny,

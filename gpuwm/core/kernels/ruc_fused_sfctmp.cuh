@@ -1520,7 +1520,15 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     }
 #else /* GPUWM_RUC_HEAT_BOOKS */
 #ifndef GPUWM_RUC_SNOW_CLOSURE
+#ifdef GPUWM_RUC_SNOW_PARTS
+    // The open part of a cell with patchy snow starts from its own vapour; the snow after it reads the cell's again.
+    const real cell_vapour = a154[c];
+    if (!GPUWM_RUC_SNOW_V461 && a214[c]) { a154[c] = ruc_part_vapour(a150[c], a40[c], a47[c], 1000.0f * a39[c], a4); }
+#endif /* GPUWM_RUC_SNOW_PARTS */
     if (a214[c]) { ruc_soil_temperature_step(a262, a265, a246, a16, a97, a39, a14, a40, a115, a234, a44, a45, a42, a101, a268, a267, a275, a47, a269, a150, a154, a72, a4, delt, a69, __int_as_float(0x4a7f4f60), a284, a285, a286, a287, a288, a289, n); }
+#ifdef GPUWM_RUC_SNOW_PARTS
+    if (a214[c]) { a154[c] = cell_vapour; }
+#endif /* GPUWM_RUC_SNOW_PARTS */
 #else /* GPUWM_RUC_SNOW_CLOSURE */
     if (a214[c]) { ruc_soil_temperature_step(a262, a265, a246, a16, a97, a39, a14, a40, a115, a234, a44, a45, a42, a101, a268, a267, a275, a47, a269, a150, a154, a72, a4, delt, a69, __int_as_float(0x4a7f4f60), a284, a285, a286, a287, a288, a289, a148, n); }
 #endif /* GPUWM_RUC_SNOW_CLOSURE */
@@ -1970,7 +1978,9 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #ifdef GPUWM_RUC_SNOW_BOOKS
     // A snow mosaic gives the whole cell's snow to its covered part and takes all that melts there out of the cell,
     // then weights the covered part's soil, runoff and melt by the cover.  Over the cover, that water is the cell's.
+#ifndef GPUWM_RUC_SNOW_MELT_SHARE
     if (a218[c] && a185[c] && a136[c] > 0.0f) { a435[c] = __fdiv_rn(a435[c], a136[c]); }
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
 #endif /* GPUWM_RUC_SNOW_BOOKS */
 #endif /* GPUWM_RUC_HEAT_BOOKS */
     if (a218[c]) { ruc_snow_soil_prepare_moisture(a40, a428, a44, a101, a412, a414, a419, a72, a108, a448, a445, a446, a447, n); }
@@ -2434,7 +2444,11 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #ifdef GPUWM_RUC_HEAT_BOOKS
     if (a214[c]) { a612[c] = a611[c]; }
 #else /* GPUWM_RUC_HEAT_BOOKS */
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+    if (a214[c]) { a612[c] = a611[c]; }        // the heat of the melt per m2 of the cell, as the melt is
+#else /* GPUWM_RUC_SNOW_MELT_SHARE */
     if (a214[c]) { a612[c] = (GPUWM_RUC_SNOW_V461 ? a158[c] : a611[c]); }
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
 #endif /* GPUWM_RUC_HEAT_BOOKS */
     if (a214[c]) { a158[c] = a612[c]; }
     if (a214[c]) { a613[c] = __fmul_rn(a159[c], a136[c]); }

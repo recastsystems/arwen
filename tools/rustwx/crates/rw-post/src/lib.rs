@@ -59,6 +59,8 @@ pub mod wind;
 
 #[cfg(any(windows, target_os = "linux"))]
 pub mod gpu;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod tiles;
 
 use state::{ColumnState, MassState};
 
@@ -128,9 +130,7 @@ fn height_coordinate_interfaces(frame: &history::Frame, state: &mut ColumnState)
 /// Group A on a GPU (state stays on the device for the surface pass).
 #[cfg(any(windows, target_os = "linux"))]
 pub fn group_a_gpu(gpu: &gpu::GpuPost, frame: &mut history::Frame) -> Result<GroupA, String> {
-    let dstate = gpu.build_state(&frame.state).map_err(|e| e.to_string())?;
-    let surface = gpu.surface(&frame.surface, &frame.options, Some(&dstate)).map_err(|e| e.to_string())?;
-    let mut state = gpu.download_state(&dstate).map_err(|e| e.to_string())?;
+    let (mut state, surface) = tiles::group_a(gpu, &frame.state, &frame.surface, &frame.options)?;
     height_coordinate_interfaces(frame, &mut state);
     frame.attach_tv_lowest(&tv_lowest(&state));
     Ok(GroupA { state, surface, device: gpu.device.describe() })
@@ -144,7 +144,7 @@ pub fn open_device(choice: PostDevice, shape: &state::Shape) -> Result<Option<gp
         PostDevice::Gpu => gpu::GpuPost::open(0).map(Some).map_err(|e| e.to_string()),
         PostDevice::Auto => match gpu::GpuPost::open(0) {
             Ok(g) => {
-                let need = gpu::GpuPost::state_bytes(shape) + (64 << 20);
+                let need = gpu::GpuPost::state_bytes(shape).min(tiles::BYTES) + (64 << 20);
                 match g.memory() {
                     Ok((free, _)) if free >= need => Ok(Some(g)),
                     _ => Ok(None),

@@ -147,7 +147,7 @@ def test_a_run_stopped_while_it_drew_is_not_told_to_resume(case, monkeypatch, le
     assert "gpuwm resume" not in line and "finished" in line
     # Into the folder the run draws in itself: chain/png for a chain, png for a custom domain.
     drawn = (run / leaf).parent / "png"
-    assert f"gpuwm render {run / frames}/wrfout_d01_2024-05-07_02_00_00 --series --out {drawn} " in line
+    assert f"gpuwm render {run / frames / 'wrfout_d01_2024-05-07_02_00_00'} --series --out {drawn} " in line
 
 
 @pytest.mark.parametrize("asked, hours", [("refl", 1), ("refl,xsec:QCLOUD", 6), ("none", 1)])
@@ -575,8 +575,8 @@ def test_the_line_of_a_finished_checkpoint_named_with_from_names_it_again(case, 
     _finished(monkeypatch, _length(config))
     assert cli.main(["resume", str(config), "--from", str(last)]) != 0
     line = capsys.readouterr().err.split("run it longer with ", 1)[1].split(" --hours N", 1)[0]
-    words = shlex.split(line)
-    assert words[:3] == ["gpuwm", "resume", str(config)] and words[words.index("--from") + 1] == str(last)
+    words = shlex.split(line.replace("\\", "/"))
+    assert words[:3] == ["gpuwm", "resume", config.as_posix()] and words[words.index("--from") + 1] == last.as_posix()
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])

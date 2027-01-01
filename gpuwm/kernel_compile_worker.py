@@ -6,6 +6,7 @@ the parent request. Only compilation runs here; the parent loads its image.
 """
 from __future__ import annotations
 
+import multiprocessing.context
 import os
 import sys
 import threading
@@ -164,3 +165,30 @@ def compile_request(arguments, arch, identity, *, trace=False):
         timing.update(compile_begin_mono_ns=begin_ns,
                       compile_end_mono_ns=time.monotonic_ns())
     return result, timing
+
+
+class _Worker(multiprocessing.context.SpawnProcess):
+    """A spawned process that does not run the caller's own script first.
+
+    THE BREAKAGE (a program that opens a live run at the top of its script, 2026-12-31): spawn runs the parent's main
+    script again in every child, so each compile worker began the program once more, eight weather models filled the card
+    and the program itself ran out of memory.  A compile worker needs nothing from that script.
+    """
+
+    @staticmethod
+    def _Popen(process_obj):
+        main = sys.modules.get("__main__")
+        held = {name: getattr(main, name) for name in ("__spec__", "__file__") if hasattr(main, name)}
+        try:
+            for name in held:
+                setattr(main, name, None)
+            return multiprocessing.context.SpawnProcess._Popen(process_obj)
+        finally:
+            for name, value in held.items():
+                setattr(main, name, value)
+
+
+class WorkerContext(multiprocessing.context.SpawnContext):
+    """The start method of the compile workers."""
+
+    Process = _Worker

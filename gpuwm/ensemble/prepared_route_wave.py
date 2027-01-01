@@ -24,7 +24,7 @@ from gpuwm.core.clock import execute_schedule
 from gpuwm.ensemble.batch_storage import BatchMemoryPlan
 from gpuwm.ensemble.batch_state import BatchStateUnsupported, SHARED_STATE_CANDIDATES
 from gpuwm.ensemble.execution import name_failing_members
-from gpuwm.ensemble.packed_schedule import MemberScheduleBinding
+from gpuwm.ensemble.packed_schedule import MemberScheduleBinding, member_period_steps
 from gpuwm.ensemble.runtime_context import member_output_scope
 
 CONTRACT = "gpuwm-prepared-route-component-wave-v1"
@@ -162,6 +162,8 @@ class _Endpoint:
         self.owner.check()
         if kind == "period_steps":
             return self.adaptive_driver(*args)
+        if kind == "refine_steps":
+            return next(args[0], None)
         if kind == "before_step" and self.adaptive_driver is not None:
             self.adaptive_driver.before_step(args[0])
         callback = self.callbacks.get(kind)
@@ -177,7 +179,8 @@ class _Endpoint:
             committed_initial_history_grid_ids=binding.committed_initial_history_grid_ids,
             skip_feedback_path=binding.skip_feedback_path,
             on_period_steps=(None if self.adaptive_driver is None else
-                             lambda *args: self._original("period_steps", args)), **callbacks)
+                             member_period_steps(lambda kind, *args: self._original(kind, args), self.adaptive_driver)),
+            **callbacks)
 
     def hook(self, **handoff):
         self.owner.check()

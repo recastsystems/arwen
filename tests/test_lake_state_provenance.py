@@ -174,9 +174,11 @@ def test_auto_with_nothing_served_says_forcing_and_why_in_one_line(monkeypatch, 
     receipt = obs.publish_receipt(receipt)
     lines = capsys.readouterr().err.strip().splitlines()
     assert len(lines) == 1
-    assert lines[0].startswith('WARNING lake state: forcing, because glsea gave nothing usable: '
-                               'water_temperature: GLSEA_ACSPO_GCS served no analysis within 48 h'), lines[0]
-    assert '2026-11-10T12:00:00Z HTTP 404' in lines[0] and receipt['receipt_path'] in lines[0]
+    assert 'input temperatures' in lines[0] and 'HTTP' not in lines[0]
+    detail = obs.describe(receipt)
+    assert detail.startswith("WARNING lake state: forcing, because glsea gave nothing usable: ")
+    assert 'water_temperature: GLSEA_ACSPO_GCS served no analysis within 48 h' in detail
+    assert '2026-11-10T12:00:00Z HTTP 404' in detail and receipt['receipt_path'] in detail
     assert receipt['fetch_attempts']['ice_fraction'][0]['outcome'] == 'HTTP 404'
 
 
@@ -301,7 +303,8 @@ def test_the_run_record_names_the_sources_it_checked_when_none_covers_the_lakes(
     assert receipt['checked'] == [dict(source='glsea', extent='38.9N to 50.6N, 92.4W to 75.9W',
                                        lake_cells_inside=0)]
     obs.publish_receipt(receipt)
-    line = capsys.readouterr().err.strip()
+    assert capsys.readouterr().err.strip() == 'note: Lakes here use the input temperatures.'
+    line = obs.describe(receipt)
     assert line.startswith("lake state: forcing, because no automatic lake analysis covers this domain's "
                            "lake cells (lake_state_source = 'auto'; glsea covers 38.9N to 50.6N, 92.4W to "
                            "75.9W and holds 0 of the 3); no lake analysis requested; receipt "), line

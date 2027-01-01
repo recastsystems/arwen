@@ -60,7 +60,7 @@ class PxInputs:
         self.offsets = cp.asarray([0.] if window is not None else self._record_times, dtype=cp.float64)
         self.clock = cp.asarray([state.elapsed_seconds, state.elapsed_seconds], dtype=cp.float64)
         self.current = self.clock[1:]
-        source = Path(__file__).with_suffix(".cu").read_text()
+        source = Path(__file__).with_suffix(".cu").read_text(encoding="utf-8")
         self.module = cp.RawModule(code=source, options=("--std=c++17",))
         self.kernel = self.module.get_function("px_select")
         self.advance = self.module.get_function("px_advance")

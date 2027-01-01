@@ -193,6 +193,15 @@ class ReachAccumulator:
                     shard["done"].record(stream)
             frame["members"].add(member_id)
 
+    def hours_of(self, member_id):
+        with self.lock:
+            return {key for key, frame in self.frames.items() if member_id in frame["members"]}
+
+    def take_back(self, member_id, kept):
+        """The member goes back to a checkpoint: an hour already counted keeps the count it has (gpuwm.ensemble.step_back)."""
+        with self.lock:
+            self.restored |= {(key, member_id) for key in self.hours_of(member_id) - set(kept)}
+
     def require_complete(self):
         if not self.frames:
             raise RuntimeError("NextGen ensemble produced no reach output deadlines")

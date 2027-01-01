@@ -264,6 +264,22 @@ __device__ __forceinline__ bool uwsc_mu_past_root(R8 mu, R8 mumin2) {
 #endif
 }
 
+#ifdef GPUWM_W64_DEFINED
+// The binary32 form only (gpuwm/fp32_source.py defines the name).  WRF writes the plume's equations with terms in 1/D and
+// 1/D**2 (D: what the plume takes in per pascal) that cancel but for the last digits; its limits for "D is as good as
+// zero", 1e-8 to 1e-3, are set for binary64.  THE BREAKAGE (a day of 21 May 2024): in binary32 more than half of the plume
+// tops with D * dp between 1e-8 and 1e-3 were off by over a tenth of the layer, and one column's top was no number after
+// 13 minutes, which stopped the forecast.  With these two functions of y = 2 D dp the same equations have no such terms.
+__device__ __forceinline__ R8 uwsc_phi1(R8 y) {        // (1 - exp(-y)) / y
+    return y == R8(0.0) ? R8(1.0) : R8(-expm1(-y.v) / y.v);
+}
+__device__ __forceinline__ R8 uwsc_phi2(R8 y) {        // (1 - phi1(y)) / y
+    if (uw_abs(y) < R8(0.1))
+        return R8(0.5) - y * (R8(1.0) / R8(6.0) - y * (R8(1.0) / R8(24.0) - y * (R8(1.0) / R8(120.0) - y / R8(720.0))));
+    return (R8(1.0) - uwsc_phi1(y)) / y;
+}
+#endif
+
 // function compute_ppen (lines 5002-5049)
 __device__ R8 uwsc_compute_ppen(R8 wtwb, R8 D, R8 bogbot, R8 bogtop, R8 rho0j,
                                 R8 dpen) {
@@ -280,12 +296,24 @@ __device__ R8 uwsc_compute_ppen(R8 wtwb, R8 D, R8 bogbot, R8 bogtop, R8 rho0j,
         if (s00 >= R8(0.0)) x0 = dpen;
         else x0 = R8(0.0);
         for (int iteration = 1; iteration <= 5; ++iteration) {
+#ifdef GPUWM_W64_DEFINED
+            const R8 y = R8(2.0) * D * x0;
+            if (y < R8(-80.0)) {               // the exponential alone counts: Newton's step is its scale
+                x0 = x0 + R8(1.0) / (R8(2.0) * D);
+                continue;
+            }
+            const R8 ef = uw_exp(-y), p1 = uwsc_phi1(y);
+            f = wtwb * ef + R8(2.0) * x0 / rho0j * (bogbot * p1 +
+                (y < R8(0.1) ? SB * x0 * uwsc_phi2(y) : SB * (R8(1.0) - p1) / (R8(2.0) * D)));
+            fs = R8(2.0) / rho0j * (bogbot * ef + SB * x0 * p1) - R8(2.0) * D * ef * wtwb;
+#else
             f = uw_exp(-(R8(2.0) * D * x0)) *
                     (wtwb - (bogbot - SB / (R8(2.0) * D)) / (D * rho0j)) +
                 (SB * x0 + bogbot - SB / (R8(2.0) * D)) / (D * rho0j);
             fs = -(R8(2.0) * D * uw_exp(-(R8(2.0) * D * x0)) *
                    (wtwb - (bogbot - SB / (R8(2.0) * D)) / (D * rho0j))) +
                  (SB) / (D * rho0j);
+#endif
             if (fs >= R8(0.0)) fs = uw_max(fs, R8(1.e-10));
             else fs = uw_min(fs, R8(-1.e-10));
             x1 = x0 - f / fs;
@@ -1104,6 +1132,14 @@ __device__ void uwsc_column(Ws& ws, int mkx, UwscCol& io, int* fatal) {
                                 PGFc * ssv0(k) * dpe;
                     } else {
                         R8 ef = uw_exp(-(fer(k) * dpe));
+#ifdef GPUWM_W64_DEFINED
+                        const R8 p1 = uwsc_phi1(fer(k) * dpe), in = fer(k) * dpe * p1;    // in = 1 - ef
+                        const R8 half = R8(0.5) * (R8(1.0) + ef), pw = (R8(1.0) - PGFc) * p1 - half;
+                        thlu(k) = thlu(km1) + (thle - thlu(km1)) * in + ssthl0(k) * dpe * (p1 - half);
+                        qtu(k) = qtu(km1) + (qte - qtu(km1)) * in + ssqt0(k) * dpe * (p1 - half);
+                        uu(k) = uu(km1) + (ue - uu(km1)) * in + ssu0(k) * dpe * pw;
+                        vu(k) = vu(km1) + (ve - vu(km1)) * in + ssv0(k) * dpe * pw;
+#else
                         thlu(k) = (thle + ssthl0(k) / fer(k) - ssthl0(k) * dpe / R8(2.0)) -
                                   (thle + ssthl0(k) * dpe / R8(2.0) - thlu(km1) + ssthl0(k) / fer(k)) * ef;
                         qtu(k) = (qte + ssqt0(k) / fer(k) - ssqt0(k) * dpe / R8(2.0)) -
@@ -1112,6 +1148,7 @@ __device__ void uwsc_column(Ws& ws, int mkx, UwscCol& io, int* fatal) {
                                 (ue + ssu0(k) * dpe / R8(2.0) - uu(km1) + (R8(1.0) - PGFc) * ssu0(k) / fer(k)) * ef;
                         vu(k) = (ve + (R8(1.0) - PGFc) * ssv0(k) / fer(k) - ssv0(k) * dpe / R8(2.0)) -
                                 (ve + ssv0(k) * dpe / R8(2.0) - vu(km1) + (R8(1.0) - PGFc) * ssv0(k) / fer(k)) * ef;
+#endif
                     }
                     uwsc_conden_exn(c, ps0(k), exns0(k), thlu(k), qtu(k), thj, qvj, qlj, qij, qse, id_check);
                     if (id_check == 1) { id_exit = true; goto L333; }
@@ -1136,8 +1173,13 @@ __device__ void uwsc_column(Ws& ws, int mkx, UwscCol& io, int* fatal) {
                     expfac = uw_exp(-(R8(2.0) * drage * dpe));
                     wtwb = wtw;
                     if (drage * dpe > R8(1.e-3)) {
+#ifdef GPUWM_W64_DEFINED
+                        const R8 y = R8(2.0) * drage * dpe;
+                        wtw = wtw * expfac + R8(2.0) * dpe / rho0j * (bogbot * uwsc_phi1(y) + delbog * uwsc_phi2(y));
+#else
                         wtw = wtw * expfac + (delbog + (R8(1.0) - expfac) *
                               (bogbot + delbog / (-(R8(2.0) * drage * dpe)))) / (rho0j * drage);
+#endif
                     } else {
                         wtw = wtw + dpe * (bogbot + bogtop) / rho0j;
                     }
@@ -1205,12 +1247,19 @@ __device__ void uwsc_column(Ws& ws, int mkx, UwscCol& io, int* fatal) {
                           qtu(kpen - 1)) * fer(kpen) * (-ppen);
             } else {
                 R8 ef = uw_exp(-(fer(kpen) * (-ppen)));
+#ifdef GPUWM_W64_DEFINED
+                const R8 p1 = uwsc_phi1(fer(kpen) * (-ppen)), in = fer(kpen) * (-ppen) * p1;
+                const R8 pt = p1 - R8(0.5) * (R8(1.0) + ef);
+                thlu_top = thlu(kpen - 1) + (thl0(kpen) - thlu(kpen - 1)) * in + ssthl0(kpen) * (-ppen) * pt;
+                qtu_top = qtu(kpen - 1) + (qt0(kpen) - qtu(kpen - 1)) * in + ssqt0(kpen) * (-ppen) * pt;
+#else
                 thlu_top = (thl0(kpen) + ssthl0(kpen) / fer(kpen) - ssthl0(kpen) * (-ppen) / R8(2.0)) -
                            (thl0(kpen) + ssthl0(kpen) * (-ppen) / R8(2.0) - thlu(kpen - 1) +
                             ssthl0(kpen) / fer(kpen)) * ef;
                 qtu_top = (qt0(kpen) + ssqt0(kpen) / fer(kpen) - ssqt0(kpen) * (-ppen) / R8(2.0)) -
                           (qt0(kpen) + ssqt0(kpen) * (-ppen) / R8(2.0) - qtu(kpen - 1) +
                            ssqt0(kpen) / fer(kpen)) * ef;
+#endif
             }
             uwsc_conden(c, ps0(kpen - 1) + ppen, thlu_top, qtu_top, thj, qvj, qlj, qij, qse, id_check);
             if (id_check == 1) { id_exit = true; goto L333; }

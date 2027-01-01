@@ -122,6 +122,12 @@ def spacing_answers(cfg) -> dict:
     from gpuwm.core import arwen_plus, les_fast
 
     answers = {}
+    # Only a storm-scale ceiling above the ordinary WRF cap launches
+    # the extra wind measurement. A shorter cap can share the old record.
+    if getattr(cfg, "use_adaptive_time_step", False):
+        from gpuwm.core.adaptive_clock import jet_cfl_weight
+        if jet_cfl_weight(cfg):
+            answers["jet_cfl"] = True
     if les_fast.inner_nest(cfg) and int(getattr(cfg, "km_opt", 0) or 0) in (2, 3) and not cfg.bl_pbl_physics:
         answers["large_eddy_parts"] = sorted(les_fast._qualified(cfg))
     settled = arwen_plus._own_suite(cfg)
@@ -673,6 +679,10 @@ def as_settled(cfg, small):
         arwen_plus.settle_child(small)
     parts = [(les_fast.selection_report(c), spacing_answers(c), sorted(p for p in arwen_plus.PARTS if arwen_plus.on(p, c)))
              for c in (cfg, small)]
+    # The jet limit is the clock's, and the small domain runs without one. It reads the winds and the map factors, which
+    # every step reads, and writes a number of the clock alone: the list is the same. Compared here it left every nest on
+    # the storm-scale step without a record.
+    parts[0][1].pop("jet_cfl", None)
     if parts[0] != parts[1]:
         raise RuntimeError(f"the small domain of the recording takes other fast parts, {parts[1]}, than the run, {parts[0]}")
     return small
@@ -838,6 +848,20 @@ def serves(row, cfg, card=None) -> bool:
     return here is None or here in forms or {f"{role(cfg)}, {half}" for half in EVERY_CARD} <= forms
 
 
+def serves_cards(row, cfg, devices):
+    """Check each target's architecture, without assuming card zero's profile."""
+    import cupy as cp
+
+    from gpuwm.core.preflight import local_memory_profile_from_device
+    for dev in set(devices):
+        with cp.cuda.Device(dev):
+            profile = local_memory_profile_from_device(cp, device_id=dev)
+            card = f"{profile.backend} " + "/".join(profile.compile_platform or ("unknown",))
+            if not serves(row, cfg, card=card):
+                return False
+    return True
+
+
 def joined(one, other):
     """The record of one suite that holds wherever ``one`` or ``other`` does: a field stays behind only if both allow it."""
     if any(one[k] != other[k] for k in ("schema", "key", "program")):
@@ -891,6 +915,19 @@ def _gain(cfg, store_bytes):
     return steps, seconds_saved(steps, store_bytes)
 
 
+def _failure(cfg, reason=None):
+    """Remember a failed recording until the run ends, under the same key as its lists."""
+    from gpuwm.core.sea_windows import without_updates
+    from gpuwm.core.streaming import recording_failures
+    failures = recording_failures()
+    if failures is None or (not failures and reason is None):
+        return reason
+    key = _digest(suite_key(without_updates(cfg)))
+    if reason is not None:
+        failures[key] = reason
+    return failures.get(key)
+
+
 def why_not(cfg, decision, store_bytes, seconds=SECONDS, beside=0.0):
     """Why a run in tiles goes without the record it does not have, or None where it should make one.
 
@@ -899,6 +936,9 @@ def why_not(cfg, decision, store_bytes, seconds=SECONDS, beside=0.0):
     from tilestream.whole_values import without_lists
     if switched_off():
         return f"{OFF_ENV}=0"
+    failed = _failure(cfg)
+    if failed:
+        return failed
     if without_lists(cfg):
         return without_lists(cfg)
     if not (cfg.specified or cfg.nested) or cfg.open_x or cfg.open_y:
@@ -906,7 +946,7 @@ def why_not(cfg, decision, store_bytes, seconds=SECONDS, beside=0.0):
     # One buffer has nothing to hide its copies behind and three do not overlap them, so a list saves them no less.
     pair = decision if decision.nbuffers == 2 else dataclasses.replace(decision, nbuffers=2)
     if not host_duplex_enabled(cfg, pair):
-        return "the lists are for the fast steps of one card"
+        return "the lists require fast steps with overlapped host transfers"
     steps, gain = _gain(cfg, store_bytes)
     if gain + beside > seconds:
         return None
@@ -936,6 +976,12 @@ def missing(domains, decisions, seconds=SECONDS):
         if decision is None or not (cfg.mp_physics or cfg.bl_pbl_physics or cfg.ra_physics) or any(known(cfg)):
             continue
         size = int((decision.detail or {}).get("host_claim_bytes") or 0)
+        if (not size and decision.stream and decision.store == "host" and decision.write_mode == "ring"
+                and decision.tile_nx and decision.tile_ny):
+            # Before admission a pinned layout may carry the geometry
+            # alone. Recording after building the store can exhaust VRAM.
+            from gpuwm.core.streaming import pinned_host_claim_bytes
+            size = pinned_host_claim_bytes(cfg, decision)
         asked.setdefault(_digest(suite_key(cfg)), []).append((_gain(cfg, size)[1], cfg, decision, size))
     out = []
     for rows in asked.values():
@@ -953,7 +999,7 @@ def known(cfg):
     return suite_for(cfg) or (True if eligible(cfg) else None), find(cfg)[0]
 
 
-#: The recording that runs now: its process, its folder, the file of what it says, and when it began.
+#: The recording that runs now: its process, its folder, the file of what it says, when it began and its suite.
 _running = None
 
 
@@ -980,7 +1026,7 @@ def begin(cfg, limit=None):
     _running = (subprocess.Popen([sys.executable, *apart, "-m", "tilestream.step_record", "--run", str(path)],
                                  # Unbuffered, so that the last line of the file is the last thing said: the reason of a stop.
                                  env={**os.environ, "PYTHONUNBUFFERED": "1"},
-                                 stdin=subprocess.DEVNULL, stdout=said, stderr=said), folder, said, time.monotonic())
+                                 stdin=subprocess.DEVNULL, stdout=said, stderr=said), folder, said, time.monotonic(), cfg)
     atexit.unregister(stop)
     atexit.register(stop)
 
@@ -992,14 +1038,14 @@ def finish():
 
     if _running is None:
         return None
-    process, folder, said, began = _running
+    process, folder, said, began, cfg = _running
     try:
         code = process.wait(timeout=max(1.0, LONGEST - (time.monotonic() - began)))
         said.seek(0)
         last = ([line for line in said.read().splitlines() if line.strip()] or ["no message"])[-1]
-        return f"the recording failed: {last.strip()[:300]}" if code else None
+        return _failure(cfg, f"the recording failed: {last.strip()[:300]}") if code else None
     except subprocess.TimeoutExpired:
-        return f"the recording did not finish in {LONGEST:.0f} s"
+        return _failure(cfg, f"the recording did not finish in {LONGEST:.0f} s")
     finally:
         stop()
 
@@ -1009,7 +1055,7 @@ def stop():
     global _running
     if _running is None:
         return
-    (process, folder, said, _), _running = _running, None
+    (process, folder, said, _, _), _running = _running, None
     if process.poll() is None:
         process.kill()
         process.wait()
@@ -1019,16 +1065,19 @@ def stop():
 
 def make(cfg, limit=None):
     """Record the suite of ``cfg`` within ``limit`` bytes of the card and wait for it.  ``(record, why not)``."""
-    why = finish()
+    finish()
     row, _ = find(cfg)
     if row is not None:
         return row, None
+    why = _failure(cfg)
+    if why:
+        return None, why
     print("tiles: recording once which fields this physics suite needs in each step "
           "(one or two minutes; kept for later runs)", file=sys.stderr, flush=True)
     try:
         begin(cfg, limit)
     except OSError as error:
-        return None, f"the recording did not start: {type(error).__name__}: {error}"
+        return None, _failure(cfg, f"the recording did not start: {type(error).__name__}: {error}")
     why = finish()
     return (None, why) if why else find(cfg)
 

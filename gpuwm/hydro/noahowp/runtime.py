@@ -19,7 +19,7 @@ _STAGES = {"utilities": 0, "forcing": 1, "interception": 2,
 
 
 def schema():
-    return json.loads(Path(__file__).with_name("schema.json").read_text())
+    return json.loads(Path(__file__).with_name("schema.json").read_text(encoding="utf-8"))
 
 
 _RAW_ABI_START = "// Preserve the original raw module ABI for native replay callers."
@@ -43,7 +43,7 @@ def physics_source(numerics):
     against 32.2 s on one core (NVRTC 13.4, sm_120, RTX 5070 Ti, 2026-10-18).
     """
     from .math_source import preamble
-    text = Path(__file__).with_name("physics.cu").read_text()
+    text = Path(__file__).with_name("physics.cu").read_text(encoding="utf-8")
     start, end = text.find(_RAW_ABI_START), text.find(_RAW_ABI_END)
     if 0 <= start < end:
         text = text[:start] + text[end:]

@@ -519,9 +519,29 @@ def run_entry(entry: Entry, *, target_dir: Path, cargo: str,
     # from the root with --manifest-path the source replacement would not
     # apply and --offline would fail on a clean box for the wrong reason.
     started = time.monotonic()
-    completed = subprocess.run(
-        argv, cwd=workspace, env=environment, text=True,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # The TUI tests start the installed CLI to project a domain. Rustwx's
+    # test binaries live in a different workspace and cargo test does not
+    # put a loadable library on the CLI's search path. Keep this build
+    # separate from the concurrent Rustwx rows, even on Windows.
+    bridge = None
+    if entry.package == "arwen-tui":
+        target = target_dir.resolve() / "ws" / "tui-static"
+        bridge_args = [cargo, "build", "--locked", "--offline", "-p", "static-fields", "--lib"]
+        rustwx = REPOSITORY_ROOT / "tools/rustwx"
+        bridge = subprocess.run(
+            bridge_args, cwd=rustwx, env=dict(environment, CARGO_TARGET_DIR=str(target)),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        name = {"win32": "static_fields.dll", "darwin": "libstatic_fields.dylib"}.get(
+            sys.platform, "libstatic_fields.so")
+        environment["GPUWM_STATIC_BRIDGE"] = str(target / "debug" / name)
+    if bridge is not None and bridge.returncode:
+        argv, workspace = bridge_args, rustwx
+        completed = bridge
+        completed.stdout = "Could not build static-fields for arwen-tui\n" + bridge.stdout
+    else:
+        completed = subprocess.run(
+            argv, cwd=workspace, env=environment, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if binary_pool:
         for command, result in binary_pool.collect(entry.label):
             completed.stdout += "\n$ " + " ".join(command) + "\n" + result.stdout

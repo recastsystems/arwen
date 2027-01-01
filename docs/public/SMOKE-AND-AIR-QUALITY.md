@@ -79,12 +79,12 @@ download leaves out:
 gpuwm fetch-geog --datasets chem-dust
 ```
 
-`gocart_lite` and `gocart_simple` add the sulfur rows (SO2 to sulfate,
-WRF-Chem's simple GOCART chemistry). They need background OH, H2O2 and NO3,
-and gpuwm ships no species rows that hold those three yet. Both sets are
-therefore refused before anything is downloaded, with
-`chem_sources = "cams-oxidants"` too. Use `gocart_primary`, which is the
-same family without sulfur.
+`gocart_lite` and `gocart_simple` add sulfur chemistry. Include
+`cams-oxidants` in `chem_sources` and supply the CAMS files for OH, H2O2
+and NO3. The reader converts each daily background from mass fraction
+to dry mole fraction. These three prescribed fields drive the chemistry
+and do not travel with the tracers. Access to the source files requires a
+Copernicus account. Use `gocart_primary` for a run without sulfur.
 
 ### City and industry emissions (EDGAR)
 

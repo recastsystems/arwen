@@ -363,9 +363,8 @@ def test_builder_row_builds_once_then_reuses(tmp_path, monkeypatch):
     row["builder"] = dict(row["builder"], paths=[
         {k: v for k, v in need.items() if k != "acquire"} | {"default": None}
         for need in row["builder"]["paths"]])
-    fake = tmp_path / "rw_hydro_world"
-    fake.write_text("#!/bin/sh\necho 'usage: rw_hydro_world build | admit'\n")
-    fake.chmod(0o755)
+    from _stand_in import program
+    fake = program(tmp_path / "rw_hydro_world", "print('usage: rw_hydro_world build | admit')\n")
     monkeypatch.setenv("GPUWM_RW_HYDRO_WORLD", str(fake))
     monkeypatch.setenv("GPUWM_HYDRO_WORLD_TILES", str(tmp_path))
     monkeypatch.setenv(door.ENV_CACHE, str(tmp_path / "cache"))

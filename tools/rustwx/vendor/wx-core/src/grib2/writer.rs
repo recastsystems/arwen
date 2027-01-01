@@ -106,14 +106,14 @@ impl Default for PackingMethod {
 
 /// Builder for a single GRIB2 message (one field/variable).
 #[derive(Debug, Clone)]
-pub struct MessageBuilder {
+pub struct MessageBuilder<T = Vec<f64>> {
     discipline: u8,
     center: u16,
     subcenter: u16,
     reference_time: NaiveDateTime,
     grid: GridDefinition,
     product: ProductDefinition,
-    values: Vec<f64>,
+    values: T,
     bitmap: Option<Vec<bool>>,
     packing: PackingMethod,
     earth_radius: f64,
@@ -137,6 +137,24 @@ impl MessageBuilder {
     /// - `discipline`: WMO discipline (0=Meteorological, 1=Hydrological, 2=Land surface, 10=Oceanographic)
     /// - `values`: The data values for all grid points (ny * nx elements).
     pub fn new(discipline: u8, values: Vec<f64>) -> Self {
+        Self::with_values(discipline, values)
+    }
+}
+
+impl<'a> MessageBuilder<&'a [f32]> {
+    /// Borrow a native model plane. No copy is needed for a complete field.
+    pub fn from_f32(discipline: u8, values: &'a [f32]) -> Self {
+        Self::with_values(discipline, values)
+    }
+
+    /// Encode a single message, including its optional bitmap.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        encode_message(self, self.values.len(), |out| packing::sections(self, out))
+    }
+}
+
+impl<T> MessageBuilder<T> {
+    fn with_values(discipline: u8, values: T) -> Self {
         Self {
             discipline,
             center: 0, // 0 = WMO Secretariat
@@ -319,7 +337,32 @@ impl Grib2Writer {
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         for msg in &self.messages {
-            let msg_bytes = encode_message(msg)?;
+            let msg_bytes = encode_message(msg, msg.values.len(), |out| {
+                let (bitmap, values) = prepare_bitmap_and_values(msg)?;
+                let target = packing::Target {
+                    out,
+                    bitmap: encode_section6(&bitmap, msg.values.len()),
+                };
+                match msg.packing {
+                    PackingMethod::Simple { bits_per_value } => {
+                        let (r, e, b, codes) = quantize(&values, bits_per_value)?;
+                        target.simple(r, e, b, &codes);
+                    }
+                    PackingMethod::ComplexSpatial { bits_per_value, order } => {
+                        let (r, e, _, codes) = quantize(&values, bits_per_value)?;
+                        target.complex(r, e, 0, &codes, order)?;
+                    }
+                    PackingMethod::ComplexSpatialScaled { decimal_scale: d, binary_scale: e, order } => {
+                        let (r, codes) = quantize_scaled(&values, d, e)?;
+                        target.complex(r, e, d, &codes, order)?;
+                    }
+                    PackingMethod::Ieee32 => target.ieee(values.iter().map(|&v| v as f32)),
+                }
+                Ok(())
+            })?;
+            if self.messages.len() == 1 {
+                return Ok(msg_bytes);
+            }
             out.extend_from_slice(&msg_bytes);
         }
         Ok(out)
@@ -343,18 +386,25 @@ impl Default for Grib2Writer {
 // Internal encoding functions
 // ═══════════════════════════════════════════════════════════
 
-/// Encode a single GRIB2 message to bytes.
-fn encode_message(msg: &MessageBuilder) -> Result<Vec<u8>, String> {
-    // We build sections 1, 3, 4, 5, 6, 7 first, then prepend section 0
-    // and append section 8, computing total length.
+mod packing;
+#[cfg(test)]
+#[path = "writer/tests.rs"]
+mod native_tests;
+
+/// Encode a single GRIB2 message directly into the final buffer.
+fn encode_message<T>(
+    msg: &MessageBuilder<T>,
+    length: usize,
+    sections: impl FnOnce(&mut Vec<u8>) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let total_points = msg.grid.nx as usize * msg.grid.ny as usize;
-    if total_points != msg.values.len() {
+    if total_points != length {
         return Err(format!(
             "Grid expects {} points ({}x{}), but values has {} elements",
             total_points,
             msg.grid.nx,
             msg.grid.ny,
-            msg.values.len()
+            length
         ));
     }
 
@@ -393,46 +443,18 @@ fn encode_message(msg: &MessageBuilder) -> Result<Vec<u8>, String> {
     }
     let sec4 = encode_section4(msg)?;
 
-    // Determine which values to pack and which bitmap to emit.
-    let (bitmap, pack_values) = prepare_bitmap_and_values(msg)?;
-
-    let (sec5, sec7) = encode_data(&pack_values, &msg.packing)?;
-    let sec6 = encode_section6(&bitmap, total_points);
-
-    // Total length = sec0(16) + sec1 + sec3 + sec4 + sec5 + sec6 + sec7 + sec8(4)
-    let total_length: u64 = 16
-        + sec1.len() as u64
-        + sec2.len() as u64
-        + sec3.len() as u64
-        + sec4.len() as u64
-        + sec5.len() as u64
-        + sec6.len() as u64
-        + sec7.len() as u64
-        + 4;
-
-    let mut out = Vec::with_capacity(total_length as usize);
-
-    // Section 0: Indicator Section (16 bytes)
-    out.extend_from_slice(b"GRIB"); // octets 1-4: "GRIB"
-    out.extend_from_slice(&[0, 0]); // octets 5-6: reserved
-    out.push(msg.discipline); // octet 7: discipline
-    out.push(2); // octet 8: GRIB edition number = 2
-    out.extend_from_slice(&total_length.to_be_bytes()); // octets 9-16: total length
-
-    // Sections 1-7
+    let mut out = Vec::with_capacity(16 + sec1.len() + sec2.len() + sec3.len() + sec4.len());
+    out.extend_from_slice(b"GRIB");
+    out.extend_from_slice(&[0, 0, msg.discipline, 2]);
+    out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&sec1);
     out.extend_from_slice(&sec2);
     out.extend_from_slice(&sec3);
     out.extend_from_slice(&sec4);
-    out.extend_from_slice(&sec5);
-    out.extend_from_slice(&sec6);
-    out.extend_from_slice(&sec7);
-
-    // Section 8: End Section
+    sections(&mut out)?;
     out.extend_from_slice(b"7777");
-
-    debug_assert_eq!(out.len() as u64, total_length);
-
+    let length = out.len() as u64;
+    out[8..16].copy_from_slice(&length.to_be_bytes());
     Ok(out)
 }
 
@@ -485,7 +507,7 @@ fn prepare_bitmap_and_values(
 /// Section 1: Identification Section.
 ///
 /// 21 bytes total (standard for GRIB2 Section 1).
-fn encode_section1(msg: &MessageBuilder) -> Vec<u8> {
+fn encode_section1<T>(msg: &MessageBuilder<T>) -> Vec<u8> {
     let mut sec = Vec::with_capacity(21);
     let dt = msg.reference_time;
     sec.extend_from_slice(&21u32.to_be_bytes()); // length
@@ -729,7 +751,7 @@ fn grid_header(grid: &GridDefinition, length: u32) -> Vec<u8> {
 ///
 /// Template 4.0: Analysis or forecast at a horizontal level at a point in time.
 /// 34 bytes total.
-fn encode_section4(msg: &MessageBuilder) -> Result<Vec<u8>, String> {
+fn encode_section4<T>(msg: &MessageBuilder<T>) -> Result<Vec<u8>, String> {
     let prod = &msg.product;
     let template: u16 = match (msg.ensemble, msg.interval.is_some()) {
         (None, false) => 0,
@@ -879,49 +901,10 @@ fn encode_section4(msg: &MessageBuilder) -> Result<Vec<u8>, String> {
     Ok(sec)
 }
 
-/// Section 5: Data Representation Section (Template 5.0: Simple Packing).
-/// Section 7: Data Section (packed values).
-///
-/// Returns (section5_bytes, section7_bytes).
-fn encode_data(values: &[f64], packing: &PackingMethod) -> Result<(Vec<u8>, Vec<u8>), String> {
-    match packing {
-        PackingMethod::Simple { bits_per_value } => encode_simple_packing(values, *bits_per_value),
-        PackingMethod::ComplexSpatial {
-            bits_per_value,
-            order,
-        } => encode_complex_spatial(values, *bits_per_value, *order),
-        PackingMethod::ComplexSpatialScaled {
-            decimal_scale,
-            binary_scale,
-            order,
-        } => {
-            let (reference, ints) = quantize_scaled(values, *decimal_scale, *binary_scale)?;
-            encode_complex_ints(reference, *binary_scale, *decimal_scale, ints, *order)
-        }
-        PackingMethod::Ieee32 => Ok(encode_ieee32(values)),
-    }
-}
-
-/// Template 5.4 (IEEE floating point, precision 1 = 32-bit) and its data
-/// section: every packed value's binary32 bits, big-endian, as they are.
-fn encode_ieee32(values: &[f64]) -> (Vec<u8>, Vec<u8>) {
-    let mut sec5 = Vec::with_capacity(12);
-    sec5.extend_from_slice(&12u32.to_be_bytes()); // octets 1-4: length
-    sec5.push(5); // octet 5: section number
-    sec5.extend_from_slice(&(values.len() as u32).to_be_bytes()); // octets 6-9: values packed
-    sec5.extend_from_slice(&4u16.to_be_bytes()); // octets 10-11: template 5.4
-    sec5.push(1); // octet 12: precision, code table 5.7: 1 = IEEE 32-bit
-    let mut data = Vec::with_capacity(values.len() * 4);
-    for &v in values {
-        data.extend_from_slice(&(v as f32).to_bits().to_be_bytes());
-    }
-    (sec5, encode_section7(&data))
-}
-
 /// Quantize once for either packing method: Y = R + X * 2^E.
 /// R is rounded down to binary32 and aligned to the binary scale grid,
 /// so zero is exactly representable and sign bounds survive packing.
-fn quantize(values: &[f64], bits: u8) -> Result<(f32, i16, u8, Vec<u64>), String> {
+fn quantize(values: &[f64], bits: u8) -> Result<(f32, i16, u8, Vec<u32>), String> {
     let bits = if bits == 0 { 16 } else { bits };
     if bits > 32 {
         return Err("Packing precision must be between 1 and 32 bits (0 = 16)".into());
@@ -970,9 +953,9 @@ fn quantize(values: &[f64], bits: u8) -> Result<(f32, i16, u8, Vec<u64>), String
         }
         let max_code = ((max - reference as f64) / step).round();
         if max_code <= max_int as f64 {
-            let ints: Vec<u64> = values
+            let ints: Vec<u32> = values
                 .iter()
-                .map(|v| ((v - reference as f64) / step).round() as u64)
+                .map(|v| ((v - reference as f64) / step).round() as u32)
                 .collect();
             return Ok((reference, exponent, bits, ints));
         }
@@ -988,7 +971,7 @@ fn quantize(values: &[f64], bits: u8) -> Result<(f32, i16, u8, Vec<u64>), String
 /// minimum aligned down to the 2^E step (a binary32 value), so zero stays exact
 /// and no value falls below the reference; the bit width is whatever the scaled
 /// range needs at that precision (up to 32).
-fn quantize_scaled(values: &[f64], decimal: i16, binary: i16) -> Result<(f32, Vec<u64>), String> {
+fn quantize_scaled(values: &[f64], decimal: i16, binary: i16) -> Result<(f32, Vec<u32>), String> {
     if values.is_empty() {
         return Ok((0.0, Vec::new()));
     }
@@ -1021,180 +1004,9 @@ fn quantize_scaled(values: &[f64], decimal: i16, binary: i16) -> Result<(f32, Ve
     }
     let ints = values
         .iter()
-        .map(|v| ((v * dscale - reference as f64) / step).round() as u64)
+        .map(|v| ((v * dscale - reference as f64) / step).round() as u32)
         .collect();
     Ok((reference, ints))
-}
-
-fn encode_simple_packing(values: &[f64], bits: u8) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let (reference, exponent, bits, ints) = quantize(values, bits)?;
-    let mut data = vec![0u8; (ints.len() * bits as usize + 7) / 8];
-    for (i, value) in ints.iter().enumerate() {
-        write_bits(&mut data, i * bits as usize, bits as usize, *value);
-    }
-    Ok((
-        encode_section5_simple(reference, exponent, 0, bits, values.len() as u32),
-        encode_section7(&data),
-    ))
-}
-
-fn bit_width(value: u64) -> u8 {
-    (64 - value.leading_zeros()) as u8
-}
-
-/// Template 5.3 with general group splitting (5.4 code 1). Group widths adapt
-/// to local differences; choose the fixed block length with the lowest actual
-/// encoded bit count, including group descriptors. Values share the initial
-/// quantization used by simple packing.
-fn encode_complex_spatial(
-    values: &[f64],
-    bits: u8,
-    order: u8,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    if order != 1 && order != 2 {
-        return Err("Spatial difference order must be 1 or 2".into());
-    }
-    let (reference, exponent, _, ints) = quantize(values, bits)?;
-    encode_complex_ints(reference, exponent, 0, ints, order)
-}
-
-/// Template 5.3 sections from quantized integers, Y = (R + X * 2^E) / 10^D.
-fn encode_complex_ints(
-    reference: f32,
-    exponent: i16,
-    decimal: i16,
-    ints: Vec<u64>,
-    order: u8,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    if order != 1 && order != 2 {
-        return Err("Spatial difference order must be 1 or 2".into());
-    }
-    let order = if ints.len() < 2 { 1 } else { order };
-    let mut diffs = vec![0i64; ints.len()];
-    for i in order as usize..ints.len() {
-        diffs[i] = if order == 1 {
-            ints[i] as i64 - ints[i - 1] as i64
-        } else {
-            ints[i] as i64 - 2 * ints[i - 1] as i64 + ints[i - 2] as i64
-        };
-    }
-    let minimum = diffs
-        .iter()
-        .skip(order as usize)
-        .copied()
-        .min()
-        .unwrap_or(0);
-    let adjusted: Vec<u64> = diffs
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            if i < order as usize {
-                0
-            } else {
-                (v - minimum) as u64
-            }
-        })
-        .collect();
-    let extra_max = ints
-        .iter()
-        .take(order as usize)
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .max(minimum.unsigned_abs());
-    let extra_bytes = ((bit_width(extra_max) as usize + 1 + 7) / 8).max(1);
-    let mut descriptors = vec![0; (order as usize + 1) * extra_bytes];
-    for i in 0..order as usize {
-        write_bits(
-            &mut descriptors,
-            i * extra_bytes * 8,
-            extra_bytes * 8,
-            ints.get(i).copied().unwrap_or(0),
-        );
-    }
-    let sign_bit = if minimum < 0 {
-        1u64 << (extra_bytes * 8 - 1)
-    } else {
-        0
-    };
-    write_bits(
-        &mut descriptors,
-        order as usize * extra_bytes * 8,
-        extra_bytes * 8,
-        sign_bit | minimum.unsigned_abs(),
-    );
-
-    let mut best = None;
-    for block_length in [16usize, 32, 64, 128, 256] {
-        let groups: Vec<(u64, u8, usize)> = adjusted
-            .chunks(block_length)
-            .map(|chunk| {
-                let low = chunk.iter().copied().min().unwrap();
-                let high = chunk.iter().copied().max().unwrap();
-                (low, bit_width(high - low), chunk.len())
-            })
-            .collect();
-        let ref_bits = bit_width(groups.iter().map(|g| g.0).max().unwrap_or(0));
-        let width_ref = groups.iter().map(|g| g.1).min().unwrap_or(0);
-        let width_bits =
-            bit_width((groups.iter().map(|g| g.1).max().unwrap_or(0) - width_ref) as u64);
-        let cost = (groups.len() * ref_bits as usize + 7) / 8 * 8
-            + (groups.len() * width_bits as usize + 7) / 8 * 8
-            + groups.iter().map(|g| g.1 as usize * g.2).sum::<usize>();
-        if best
-            .as_ref()
-            .map_or(true, |(old_cost, _, _, _, _, _)| cost < *old_cost)
-        {
-            best = Some((cost, block_length, groups, ref_bits, width_ref, width_bits));
-        }
-    }
-    let (_, block_length, groups, ref_bits, width_ref, width_bits) = best.unwrap();
-    let mut data = descriptors;
-    append_bit_array(&mut data, ref_bits, groups.iter().map(|g| g.0));
-    append_bit_array(
-        &mut data,
-        width_bits,
-        groups.iter().map(|g| (g.1 - width_ref) as u64),
-    );
-    // Group lengths have zero bit width: block_length, except explicit final length.
-    let start = data.len() * 8;
-    let total_bits: usize = groups.iter().map(|g| g.1 as usize * g.2).sum();
-    data.resize(data.len() + (total_bits + 7) / 8, 0);
-    let mut offset = start;
-    let mut index = 0;
-    for &(group_ref, width, length) in &groups {
-        for &value in &adjusted[index..index + length] {
-            write_bits(&mut data, offset, width as usize, value - group_ref);
-            offset += width as usize;
-        }
-        index += length;
-    }
-    let mut sec = encode_section5_simple(reference, exponent, decimal, ref_bits, ints.len() as u32);
-    sec[0..4].copy_from_slice(&49u32.to_be_bytes());
-    sec[9..11].copy_from_slice(&3u16.to_be_bytes());
-    sec.push(1); // general group splitting
-    sec.push(0); // missing values are handled by Section 6
-    sec.extend_from_slice(&[255; 8]); // missing value substitutes not used
-    sec.extend_from_slice(&(groups.len() as u32).to_be_bytes());
-    sec.push(width_ref);
-    sec.push(width_bits);
-    sec.extend_from_slice(&(block_length as u32).to_be_bytes());
-    sec.push(1); // group length increment
-    sec.extend_from_slice(&(groups.last().map_or(0, |g| g.2) as u32).to_be_bytes());
-    sec.push(0); // fixed group length, no length bitstream
-    sec.push(order);
-    sec.push(extra_bytes as u8);
-    debug_assert_eq!(sec.len(), 49);
-    Ok((sec, encode_section7(&data)))
-}
-
-fn append_bit_array(out: &mut Vec<u8>, width: u8, values: impl Iterator<Item = u64>) {
-    let start = out.len() * 8;
-    let values: Vec<_> = values.collect();
-    out.resize(out.len() + (values.len() * width as usize + 7) / 8, 0);
-    for (i, value) in values.iter().enumerate() {
-        write_bits(out, start + i * width as usize, width as usize, *value);
-    }
 }
 
 /// Build Section 5 for simple packing (Template 5.0).
@@ -1273,16 +1085,6 @@ fn encode_section6(bitmap: &Option<Vec<bool>>, total_points: usize) -> Vec<u8> {
     }
 }
 
-/// Section 7: Data Section.
-fn encode_section7(packed_data: &[u8]) -> Vec<u8> {
-    let section_len = 5 + packed_data.len() as u32;
-    let mut sec = Vec::with_capacity(section_len as usize);
-    sec.extend_from_slice(&section_len.to_be_bytes());
-    sec.push(7); // section number
-    sec.extend_from_slice(packed_data);
-    sec
-}
-
 // ═══════════════════════════════════════════════════════════
 // Helper functions
 // ═══════════════════════════════════════════════════════════
@@ -1345,6 +1147,7 @@ fn encode_level_value(value: f64) -> Result<(u8, u32), String> {
     ))
 }
 
+#[cfg(test)]
 /// Big-endian write, one partial or full octet at a time.
 fn write_bits(buf: &mut [u8], mut offset: usize, mut count: usize, value: u64) {
     while count != 0 {

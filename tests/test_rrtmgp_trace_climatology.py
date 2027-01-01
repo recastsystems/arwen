@@ -54,6 +54,9 @@ def test_the_table_is_what_the_driver_computed_from_the_netcdf():
 
     from netCDF4 import Dataset
 
+    if not (rfmip_upstream.rfmip_cache_dir() / "rfmip-clear-sky-inputs.nc").is_file():
+        pytest.skip("rfmip-clear-sky-inputs.nc is not in this computer's cache, and a test fetches nothing: "
+                    "python -c \"from gpuwm.core.rfmip_upstream import fetch_rfmip as f; f('rfmip-clear-sky-inputs.nc')\"")
     try:
         inputs = rfmip_upstream.fetch_rfmip("rfmip-clear-sky-inputs.nc")
     except rfmip_upstream.RfmipUnavailable as error:

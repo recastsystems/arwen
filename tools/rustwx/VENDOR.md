@@ -1078,6 +1078,14 @@ Cargo per-file checksums:
   real file is ignored and named by `WRF_CORE_TEST_WRFOUT`.  The idea of
   asking only for the threshold is that of wrf-rust 0.2.52 (MIT); the code
   is written for this parcel.
+- `wrf-core/src/ground.rs` and `WrfFile::ground_pressure` (2026-12-31): the
+  one rule and the one function for the pressure at the ground. On a grid
+  finer than 2 km the parcels (CAPE, CIN, LCL, LFC, EL, ECAPE and every
+  index made of them) and a column's lowest point start from the lowest
+  level's pressure brought to the ground, on any other from PSFC as before.
+  rw-mpas takes the same file in for sea-level pressure, soundings and GRIB2
+  files.  Tests: crates/rw-mpas/src/mslp.rs, crates/rw-wrfbatch (wrf_process)
+  and crates/rw-soundings/tests/one_parcel.rs.
 - `wrf-core/src/file.rs` and `src/diag/*.rs`, `met/wind.rs`,
   `met/composite.rs` (2026-12-29): a frame's fields are made once and
   shared.  `SharedField` is the vector a field was computed into, never
@@ -2215,3 +2223,22 @@ the date. With the clock set back by an hour, every request of every process wai
 now counted with `Instant`; a stamp in the shared state file that lies in the future counts as now, and no wait is longer
 than the spacing or the pause itself. The state file keeps its format, which `gpuwm/nomads_governor.py` shares. A lock
 file dated in the future goes stale once it has said the same for the stale time. No third-party source was added.
+
+## GRIB2 packing and GPU postprocessing (2026-12-31)
+
+The local wx-core writer accepts borrowed binary32 model planes. Both the
+binary32 and binary64 front ends use the same integer packing code in
+`vendor/wx-core/src/grib2/writer/packing.rs`. Keep it and the adjacent
+`tests.rs` when refreshing wx-core. The exporter, history, AWIPS and HREF
+callers use the borrowed API. The postprocessor batches columns and complete
+stencil planes. Regenerate the checked-in images after kernel edits with
+`rw-post`'s `rebuild_kernels` example (NVRTC 13 for CUBIN and 12.0 for PTX).
+No external packing library is required.
+
+## wx-core range refusal (2026-12-31)
+
+The download client distinguishes an ignored Range request (HTTP 200)
+and an unsatisfiable range (416) from malformed partial replies. It exposes
+a length probe that requires a range reply. This lets rw-fetch request the
+whole object through the same client when an automatic download cannot use
+ranges, while keeping requested subsets and pinned transfers strict.

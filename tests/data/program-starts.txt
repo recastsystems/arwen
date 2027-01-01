@@ -303,7 +303,8 @@ gpuwm/storm_detect.py::execute.monitor
 gpuwm/supervisor.py::_run_nvidia_smi
 gpuwm/supervisor.py::git_commit
 gpuwm/tc_tracks_gpu.py::main.sample
-gpuwm/thompson_density_tables.py::linux_build_command
+gpuwm/thompson_density_tables.py::_linux_builder
+gpuwm/thompson_density_tables.py::linux_build_command.convert
 gpuwm/thompson_density_tables.py::prepare_reference_runtime
 gpuwm/thompson_fork_build.py::_command
 gpuwm/timeline/parallelism.py::CardSampler.__init__

@@ -26,6 +26,14 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_tree_static_digest_reopens_a_same_size_replacement(tmp_path):
+    from gpuwm import prepared_domain_tree_forecast as tree
+    path = tmp_path / "native-static.npz"
+    for suffix in (b"first", b"other"):
+        path.write_bytes(bytes(range(256)) * 4096 + suffix)
+        assert tree._sha256(path) == _sha(path)
+
+
 def _write_mixed_config(tmp_path: Path) -> Path:
     path = tmp_path / "mixed.toml"
     path.write_text(

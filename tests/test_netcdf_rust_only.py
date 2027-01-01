@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 
 from gpuwm import netcdf_bridge
-from conftest import requires_netcdf_bridge
+from conftest import requires_cupy, requires_netcdf_bridge
 
 netCDF4 = pytest.importorskip("netCDF4")
 
@@ -333,6 +333,7 @@ def test_an_older_reader_s_unpacked_default_fill_is_found_where_the_c_library_ma
         np.testing.assert_array_equal(np.isnan(current), expected)
 
 
+@requires_cupy
 def test_a_start_without_the_reader_says_what_brings_it(tmp_path, monkeypatch, capsys):
     """THE BREAKAGE THIS PREVENTS: ``gpuwm run --met-em`` beside the native package of an older version ended in a traceback
     of 60 lines, with the pip line that repairs it at its foot."""

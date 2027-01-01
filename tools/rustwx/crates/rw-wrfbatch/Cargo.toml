@@ -95,6 +95,8 @@ name = "rw_nowcast_frames"
 path = "src/launcher.rs"
 
 [dependencies]
+# `--storms`: the storm finder of `gpuwm hunt`.
+rw-storms = { path = "../rw-storms" }
 static-fields = { path = "../static-fields" }
 rw-mlexport = { path = "../rw-mlexport" }
 netcdf-writer = { path = "../netcdf-writer" }
@@ -123,7 +125,7 @@ rw-nexrad = { path = "../rw-nexrad" }
 # Retry/backoff on 429 and 5xx with a per-host gap (the 2026-11-09 rw_asos 429 defect).
 rw-http = { path = "../rw-http" }
 rustwx-cross-section = { path = "../rustwx-cross-section" }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 rustwx-ensemble = { path = "../rustwx-ensemble" }
 rustwx-render = { path = "../rustwx-render" }
 rustwx-atlas = { path = "../rustwx-atlas" }

@@ -244,6 +244,93 @@ def test_disabled_restart_does_not_poll_per_period(monkeypatch):
     assert report.restarts == 0
 
 
+@pytest.mark.parametrize("spike", [(3.1, .3), (.2, 1.5), (.2, .3), (.2, .3, 1.5)])
+def test_child_responds_to_courant_between_parent_steps(monkeypatch, spike):
+    """An over-limit first child step cannot wait for eleven more solves."""
+    exp = load_scaffold()
+    domains = tuple(replace(
+        dc, time_step=24 if dc.grid_id == 1 else dc.time_step,
+        parent_grid_ratio=ratio, parent_time_step_ratio=ratio, history_interval_s=48.,
+        run=replace(dc.run, use_adaptive_time_step=True, nx=144, ny=120,
+                    dx=3000. / ratio, dy=3000. / ratio, dt=24. / ratio,
+                    min_time_step=1, max_time_step=24 // ratio, target_cfl=2.5, target_hcfl=1.1,
+                    run_seconds=24., output_interval_s=48.))
+        for dc, ratio in zip(exp.domains, (1, 12)))
+    exp = replace(exp, domains=domains, run_seconds=24., restart_interval_s=0.)
+    model = _tree_model(exp, resolve_clock(exp))
+    dt = {1: [], 2: []}
+
+    def step(state, cfg, **kwargs):
+        dt[cfg.grid_id].append(cfg.dt)
+
+    def sample(gid):
+        return spike if gid == 2 and len(dt[2]) == 1 else (.2, .3)
+
+    monkeypatch.setattr("gpuwm.core.dycore.step", step)
+    monkeypatch.setattr("gpuwm.core.dycore.take_adaptive_cfl", sample)
+    monkeypatch.setattr("gpuwm.core.dycore.reset_wrf_cfl_recording", lambda: None)
+    monkeypatch.setattr("gpuwm.core.dycore.enable_wrf_cfl_recording", lambda: None)
+    execute_experiment(model, validate_state=False, pool_trim_per_period=False)
+    assert dt[1] == [24.]
+    expected = [2.] * 12 if spike == (.2, .3) else [2.] + [1.] * 22
+    assert dt[2] == expected
+    assert model.node(2).clock.ticks == model.root.clock.ticks
+
+
+@pytest.mark.parametrize("handoff", ["checkpoint", "storm watch"])
+def test_adaptive_nest_keeps_the_completed_solve_across_executors(monkeypatch, handoff):
+    """The child finishes its twelfth step with a spike just as the executor ends."""
+    import json
+    from gpuwm.core.adaptive_clock import AdaptiveClockDriver
+
+    exp = load_scaffold()
+    domains = tuple(replace(
+        dc, time_step=24 if dc.grid_id == 1 else dc.time_step,
+        parent_grid_ratio=ratio, parent_time_step_ratio=ratio, history_interval_s=48.,
+        run=replace(dc.run, use_adaptive_time_step=True, nx=144, ny=120,
+                    dx=3000. / ratio, dy=3000. / ratio, dt=24. / ratio,
+                    min_time_step=1, max_time_step=24 // ratio, target_cfl=1.4,
+                    run_seconds=24., output_interval_s=48.))
+        for dc, ratio in zip(exp.domains, (1, 12)))
+    exp = replace(exp, domains=domains, run_seconds=24.,
+                  restart_interval_s=24. if handoff == "checkpoint" else 0.)
+    model = _tree_model(exp, resolve_clock(exp))
+    model._leg_before_run_end = handoff == "storm watch"
+    sample = {1: (0., 0.), 2: (0., 0.)}
+
+    def step(state, cfg, **kwargs):
+        sample[cfg.grid_id] = (2.8 if cfg.grid_id == 2 and state.elapsed_seconds == 22. else .5, .1)
+
+    saved = {}
+
+    def save(tree, ticks):
+        for node in tree.walk_parent_first():
+            clock = node.clock
+            saved[node.cfg.grid_id] = (ticks, clock.step_ticks, json.loads(json.dumps(clock.adaptive_state)))
+
+    monkeypatch.setattr("gpuwm.core.dycore.step", step)
+    monkeypatch.setattr("gpuwm.core.dycore.take_adaptive_cfl", sample.__getitem__)
+    monkeypatch.setattr("gpuwm.core.dycore.reset_wrf_cfl_recording", sample.clear)
+    monkeypatch.setattr("gpuwm.core.dycore.enable_wrf_cfl_recording", lambda: None)
+    monkeypatch.setattr("gpuwm.core.model._ask_the_checkpoints_question", lambda n: None)
+    execute_experiment(model, restart_handler=save if handoff == "checkpoint" else None,
+                       validate_state=False, pool_trim_per_period=False)
+    if handoff == "storm watch":
+        save(model, model.root.clock.ticks)
+    assert not sample and model.node(2).clock.step_count == 12
+    longer = replace(exp, run_seconds=48.)
+    fresh = _tree_model(longer, resolve_clock(longer))
+    clocks = {node.cfg.grid_id: node.clock for node in fresh.walk_parent_first()}
+    for gid, clock in clocks.items():
+        clock.ticks, clock.step_ticks, clock.adaptive_state = saved[gid]
+    driver = AdaptiveClockDriver(fresh, cfl_source=lambda gid: (0., 0.),
+                                 tick_den=fresh.schedule.clock.tick_den)
+    driver(1, clocks)
+    assert clocks[2].step_ticks == clocks[2].tick_den  # the 1 s minimum, down from 2 s
+    assert clocks[2].adaptive_state["last_max_vert_cfl"] == 2.8
+    assert "completed_cfl" not in clocks[2].adaptive_state
+
+
 def test_executor_wires_step_force_feedback_and_before_solve_alarms(
         monkeypatch):
     _exp, model = _model()
@@ -927,6 +1014,24 @@ def _tree_files(tmp_path):
         path.write_bytes(b"fixture")
         paths[gid] = path
     return paths
+
+
+@pytest.mark.parametrize("pair", [None, [1.], [True, 0.], [0., -1.], [0., float("nan")], [float("inf"), 0.],
+                                  [0., 0., float("nan")], [0., 0., -1.], [0., 0., 1., 2.]])
+def test_tree_restore_checks_the_completed_cfl_before_applying_any_domain(monkeypatch, tmp_path, pair):
+    _exp, model = _model()
+    paths = _tree_files(tmp_path)
+    headers = _tree_headers(model)
+    headers[2]["adaptive_clock"] = {
+        "step_count": 0, "step_ticks": model.node(2).clock.step_ticks,
+        "dt_fp32_bits": int(model.node(2).clock.dt_fp32.view(np.uint32)),
+        "controller": {"completed_cfl": pair}}
+    _stand_in_files(monkeypatch, headers)
+    applied = []
+    monkeypatch.setattr(restart, "_apply_validated_restart", lambda *a, **kw: applied.append(a))
+    with pytest.raises(restart.RestartMismatchError, match="d02.*completed_cfl"):
+        restart.restore_tree_restart(paths[1], model)
+    assert not applied
 
 
 def test_tree_restore_refuses_partial_phase_and_mismatched_ticks(

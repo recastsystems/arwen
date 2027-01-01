@@ -306,3 +306,18 @@ def test_checkpoint_writer_can_receive_the_label_from_a_single_domain_door(
 def test_legacy_parent_without_a_label_keeps_its_explicit_epssm():
     inherited = {"epssm": 0.1, "time_step_sound": 4}
     assert _with_parent_epssm_label(inherited, {"config": inherited}) is inherited
+
+
+def test_new_ridge_inside_a_flat_parent_raises_the_sound_step_count(tmp_path):
+    from gpuwm.offline_child import check_fine_acoustics
+    path, cfg = _config(tmp_path)
+    shape = (cfg.ny, cfg.nx)
+    height = np.zeros(shape, dtype=np.float32)
+    fields = dict(HGT=height, MAPFAC_U=np.ones((cfg.ny, cfg.nx+1), dtype=np.float32),
+                  MAPFAC_V=np.ones((cfg.ny+1, cfg.nx), dtype=np.float32))
+    initial = SimpleNamespace(fields=fields)
+    flat, _ = check_fine_acoustics(cfg, initial, path)
+    assert flat.time_step_sound == 4
+    height[:, cfg.nx//2:] = np.float32(.8 * cfg.dx)
+    steep, _ = check_fine_acoustics(cfg, initial, path)
+    assert (steep.time_step_sound, steep.epssm) == (6, .5)

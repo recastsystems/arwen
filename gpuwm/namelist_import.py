@@ -8330,7 +8330,7 @@ def _translate_namelists_read(wps: dict, inp: dict, *, wps_path: Path,
             if type(enabled) is not bool:
                 raise _err("physics", "dm_has_traj", trajectory_domains, "must be logical")
             point_path = Path(input_path).parent / f"wrfinput_traj_d{grid_ids[n]:02d}"
-            text = ("" if not enabled else point_path.read_text() if point_path.is_file()
+            text = ("" if not enabled else point_path.read_text(encoding="utf-8") if point_path.is_file()
                     else carried_selectors.get("trajectory_input", ""))
             parse_points(text)
             trajectory_text.append(text)

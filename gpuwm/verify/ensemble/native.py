@@ -20,7 +20,7 @@ def _checked(path: str) -> str:
     THE BREAKAGE THIS PREVENTS: an ``rw_verify`` from an older gpuwm passes the engine's own contract check, reads
     ``--ensemble-score`` as an option it does not know and stops the run after every file has been fetched.
     """
-    proc = subprocess.run([path, "--ensemble-score", "version"], capture_output=True, text=True)
+    proc = subprocess.run([path, "--ensemble-score", "version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0 or proc.stdout.strip() != CONTRACT:
         from gpuwm import bridges
         from gpuwm.prep_output import why_it_stopped
@@ -35,7 +35,7 @@ def binary() -> Path:
 
 
 def run(*args) -> str:
-    proc = subprocess.run([str(binary()), "--ensemble-score", *map(str, args)], capture_output=True, text=True)
+    proc = subprocess.run([str(binary()), "--ensemble-score", *map(str, args)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"rw_verify --ensemble-score {args[0]} failed: {proc.stderr.strip()}")
     return proc.stdout

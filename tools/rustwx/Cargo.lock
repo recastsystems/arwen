@@ -4123,6 +4123,7 @@ dependencies = [
  "rustwx-io",
  "rustwx-models",
  "rw-mlexport",
+ "rw-mpas",
  "rw-post",
  "rw-wrfbatch",
  "serde",
@@ -4501,6 +4502,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rw-storms"
+version = "0.1.0"
+dependencies = [
+ "netcdf-writer",
+ "netcrust",
+ "rayon",
+ "rw-mpas",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rw-superob"
 version = "0.1.0"
 dependencies = [
@@ -4549,6 +4562,7 @@ dependencies = [
  "rw-post",
  "rw-scoreboard",
  "rw-store",
+ "rw-storms",
  "rw-wxtiles",
  "rw-zstd",
  "serde",

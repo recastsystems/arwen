@@ -782,19 +782,17 @@ here are its stages run one at a time.
 
 ### Experimental derivative-only options
 
-Three options change the derivative the adjoint computes. None changes the forecast: the engine's own
-kernels run every recorded step, byte for byte as with nothing attached, whatever is set. `Adjoint` and
-`gpuwm adjoint-test` take none unless asked, and with none the adjoint is the one described above, byte for
-byte (checked below). `gpuwm sensitivity` takes the third, `--trace-ice 1e-6`, by itself when the run has
-Thompson microphysics, says so in a line, and takes the exact derivative with `--trace-ice 0`. They are
-experimental, and none is the derivative of the released engine when it is on. The first two did not make a
-gradient hold over a longer window on the cases tried; the third did ("Long moist windows", below).
+Four options change the derivative. The forecast still runs the engine's own kernels at every step.
+`Adjoint` and `gpuwm adjoint-test` use the exact derivative unless asked for an approximation.
+With Thompson, `gpuwm sensitivity` defaults to `--trace-cut 1e-6`. Give `--trace-cut 0` alone for
+the exact derivative. Naming `--trace-ice` leaves the cut off unless you also name `--trace-cut`.
 
 | Option | Python (`Regularisation(...)`) | Command line | What it changes in the derivative |
 |---|---|---|---|
 | Smoothed 6th-order limiter | `diff6_limiter_width=W` (0.0, off) | `--diff6-limiter-width W` | The monotonic filter (`diff_6th_opt=2`) drops a face's flux when it runs up the local gradient; the exact derivative gives a dropped face weight 0. With W > 0 a dropped face gets weight exp((df g)/(g² W)) (df the flux, g the gradient across the face): 1 at the switch, falling to 0 far up the gradient; as W grows the derivative tends to that of the unlimited filter. The engine's own limiter decision, taken in single precision as the forward takes it, is unchanged; the tangent-linear and the adjoint use the same weights. |
 | Cloud fraction held | `cloud_fraction="held"` ("live", off) | `--cloud-fraction held` | **An approximation: the sensitivity of radiation to cloud fraction is omitted.** `rrtmgp.cal_cldfra1` gets no derivative, and the in-cloud water paths are differentiated with cloud fraction fixed at the forecast's. |
-| Traces of ice | `trace_ice=Q` (0.0, off) | `--trace-ice Q` (1e-6 in `sensitivity` with Thompson, 0 in `adjoint-test`) | Where a cell holds less than Q kg/kg of cloud ice, Thompson's derivative to it (`thompson_frozen_vapor_cloud_network`) is taken at Q instead of at the trace. 1e-6 is the amount checked. Every other input, and every cell with Q or more, keeps the exact derivative; the tangent-linear and the adjoint read the same two points. |
+| Traces between steps | `trace_cut=Q` (0.0, off) | `--trace-cut Q` (1e-6 in `sensitivity` with Thompson, otherwise 0) | Where a cell starts a step with less than Q kg/kg of a species, drop the gradient with respect to that species and its number and volume at that step's start. |
+| Traces of ice | `trace_ice=Q` (0.0, off) | `--trace-ice Q` (off) | Where a cell holds less than Q kg/kg of cloud ice, Thompson's derivative to it in `thompson_frozen_vapor_cloud_network` is taken at Q. Every other input and every cell with Q or more keeps the exact derivative. |
 
 ```python
 import cupy as cp
@@ -838,7 +836,24 @@ case neither option extends the window over which a gradient agrees with the eng
 Rerun: `gpuwm adjoint-test storm32 --steps 1,6 --directions white-dyn,smooth-dyn --diff6-limiter-width 2
 --reference-python PY`, and `storm32-radstep` with `--cloud-fraction held`.
 
-#### Long moist windows: `--trace-ice`
+#### Long moist windows
+
+**Current Thompson default.** `--trace-cut 1e-6` acts at the start of every step, including the first.
+It applies separately to cloud water, rain, ice, snow, graupel and hail. Each step keeps its own
+derivative internally. The cut leaves wind, temperature, pressure and vapour gradients alone at the
+step boundary. The price is zero sensitivity to adding a trace of a species where it falls below the
+threshold. In Python, pass `regularisation=Regularisation(trace_cut=1e-6)` to `Adjoint`.
+
+`tests/test_ad_regional_trace_cut_gpu.py` checks a **ten-minute** updraught forecast on the idealised
+`storm32` case after 100 spin-up steps. It compares the gradient with eight pairs of ordinary forecasts
+from opposite changes to wind, temperature and vapour. It requires correlation above 0.98 and a slope
+of forecast change against predicted change between 0.85 and 1.15. These are test limits. They give
+no guarantee for a 20-minute window on `storm64` or for the real storm below. Check the forecast's
+response at the change size and window you intend to use.
+
+**Earlier ice-only option.** `--trace-ice 1e-6` changes one Thompson kernel. The final phase cleanup
+can still amplify a trace of ice. The measurements below compare the exact derivative with this older
+option. They do not measure `--trace-cut`.
 
 Past 75 to 150 steps in moist convection the exact gradient can grow without bound while the forecast does not. Measured
 on a real 3 km domain (150 x 150 x 49, 36 N, 25 May 2024 19Z, 12 s steps, Thompson and YSU), a wind change of the start
@@ -852,9 +867,9 @@ them a kilogram, so the exact derivative to a trace of ice is that of its number
 engine's own differences (ratio 1.000) for changes of up to 1e-8 kg/kg, and is 10 to 50 times too steep for a change of
 1e-6 to 1e-5. A window that crosses many such cells multiplies it.
 
-`--trace-ice 1e-6` takes that derivative at 1e-6 kg/kg wherever a cell holds less. The gradient is then that of a change of
-about that size, which is what the forecast follows (regularised derivatives of ice and condensation processes are the usual
-treatment in variational assimilation: Mahfouf 1999, Janiskova et al. 1999, Laroche et al. 2002, Fillion and Mahfouf 2003):
+`--trace-ice 1e-6` takes that derivative at 1e-6 kg/kg wherever a cell holds less. For related approaches to
+regularising derivatives in variational assimilation, see Mahfouf 1999, Janiskova et al. 1999, Laroche et al.
+2002 and Fillion and Mahfouf 2003. The following comparisons use this approximation for ice.
 
 | Window | Change of the start | Forecast | Exact gradient | With `--trace-ice 1e-6` |
 |---|---|---|---|---|
@@ -882,16 +897,13 @@ within 3 % of the forecast's change at 40 steps (10 minutes) and 6 % at 60 (15 m
 -27.0 for a temperature change the forecast answers with +2.34. At 120 steps (30 minutes) the signs and sizes are still the
 forecast's and the numbers are not: wind 4.3 against 2.7 to 2.9, temperature 0.88 against 1.5 to 1.8, vapour -2.1 against
 -1.0. (An earlier text said it failed at 40 steps: that was the option's first form, which lost the derivative to
-temperature and vapour.) Keep the amount at 1e-6: with 1e-5 the same 40-step gradient of this storm grew to 6e11. On the 48 x 48 storm box at 150 steps
+temperature and vapour.) With `--trace-ice 1e-5` the same 40-step gradient of this storm grew to 6e11. On the 48 x 48 storm box at 150 steps
 wind is 10 to 18 % short; temperature and vapour lie inside the spread of the forecast's own differences. The answer to ice
 itself is below what the forecast's differences can show. Longer windows, other microphysics and other seasons were not run: the
 check that `gpuwm sensitivity` makes after every gradient says how far to trust that one.
 
-`gpuwm sensitivity` therefore takes it by default with Thompson: its question is how far the forecast moves, and over a
-short window the two derivatives agree (the 10-step rows). `gpuwm adjoint-test` tests the engine's own derivative and
-keeps the exact one, as does `Adjoint` in Python. When the check after a `gpuwm sensitivity --trace-ice 0` says that a
-gradient does not hold, its line names the option. The command itself, run on `storm48-real` over 100 steps (25 minutes) with
-its default: the forecast changed by 0.94 times what the gradient predicts, 0.99 for a tenth of the change.
+With `gpuwm sensitivity` on `storm48-real` over 100 steps (25 minutes) using `--trace-ice 1e-6`, the forecast
+changed by 0.94 times what the gradient predicted, 0.99 for a tenth of the change.
 
 Cost, forward and reverse together on that domain with the single-precision derivative, one 96 GB card shared with other
 work: 13,908 ms a step without the option and 13,827 with it in the quietest pair; no difference can be read. One kernel

@@ -1091,19 +1091,14 @@ def nccl_ranks(session: Session, nranks: int, local) -> NcclRanks:
 # -- the domain's CFL ---------------------------------------------------------------
 
 def cfl_source(take):
-    """``take`` (gpuwm.core.dycore.take_wrf_cfl) folded over every host.
-
-    Each host's ``take`` folds its own cards' rows; the domain's vertical and
-    horizontal CFL are the maxima over hosts (the fold's words 0 and 3 are
-    maxima of non-negative values, so the maximum of the hosts' answers is the
-    one-host answer).  A one-host run gets ``take`` itself."""
+    """Fold the host maxima of each CFL, including a separate jet limit."""
     def source(grid_id):
-        vert, horiz = take(grid_id)
+        local = take(grid_id)
         current = session()
         if current is None:
-            return vert, horiz
-        rows = current.agree("step", f"cfl-{int(grid_id)}", [float(vert), float(horiz)])
-        return max(float(r[0]) for r in rows), max(float(r[1]) for r in rows)
+            return local
+        rows = current.agree("step", f"cfl-{int(grid_id)}", list(map(float, local)))
+        return tuple(max(map(float, column)) for column in zip(*rows, strict=True))
     return source if _SESSION is not None or _join_env() is not None else take
 
 

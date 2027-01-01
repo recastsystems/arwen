@@ -5,7 +5,8 @@ import os
 
 WRF_CFL_SLOTS = 32768
 CFL_HIST_BINS = 32
-WRF_CFL_WORDS = 4 + CFL_HIST_BINS
+JET_WORD = 4 + CFL_HIST_BINS
+WRF_CFL_WORDS = JET_WORD + 1
 WRF_CFL_SHAPE = (WRF_CFL_SLOTS, WRF_CFL_WORDS)
 WRF_CFL_BYTES = WRF_CFL_SLOTS * WRF_CFL_WORDS * 4
 
@@ -32,4 +33,5 @@ def fold_cfl_words(rows):
     folded = values.sum(axis=0, dtype=np.uint32)
     folded[..., 0] = values[..., 0].max(axis=0)
     folded[..., 3] = values[..., 3].max(axis=0)
+    folded[..., JET_WORD] = values[..., JET_WORD].max(axis=0)
     return folded

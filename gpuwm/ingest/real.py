@@ -14,18 +14,16 @@ lowest state (:func:`source_column_assembly`).  Exact mode
 
 from __future__ import annotations
 
-import base64
-import binascii
 from collections.abc import Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hashlib
 import json
 import sys
 from time import perf_counter
-import zlib
 
 import numpy as np
 
@@ -726,6 +724,19 @@ def inversion_above_the_ground(two_metre, temperature, surface, pressure, xp=np)
                                        constants=_NEAR_GROUND_CONSTANTS)
     warmer = temperature * (c.P0 / pressure) ** c.RCP - two_metre * (c.P0 / surface) ** c.RCP
     return xp.clip(warmer / 5.0, 0.0, 1.0)
+
+
+def _wind_inversion(inversion, two_metre, skin, xp=np):
+    """Keep the extra shear of a surface inversion only where the ground cools the air.
+
+    A warm first pressure level far above high terrain can also sit over a
+    mixed layer by day. Check the skin on each mass cell before averaging
+    the inversion onto the two wind grids.
+    """
+    if xp is np:
+        cold = host_arrays.compare(host_arrays.less(two_metre, skin), "above")
+        return host_arrays.choose(cold, inversion, 0.0)
+    return xp.where(skin < two_metre, inversion, 0.0)
 
 
 def wind_above_ten_metres(column, ten_metre, first_wind, first_pressure, surface, target, inversion, xp=np):
@@ -1653,11 +1664,21 @@ def _zero_byte_sha256(length: int) -> str:
     return digest.hexdigest()
 
 
+@lru_cache(maxsize=1)
+def _invalid_amount():
+    """One device reduction for both reasons to refuse a hydrometeor mass."""
+    import cupy as cp
+
+    return cp.ReductionKernel(
+        "T x", "int32 bad", "(!isfinite(x) || x < (T)0) ? 1 : 0",
+        "a | b", "bad = a", "0", "gpuwm_invalid_amount")
+
+
 def _finite_amounts(value, xp) -> bool:
     """Whether every cell of a field is finite and at or above zero."""
     if xp is np:
         return host_arrays.outside(value, 0.0, np.finfo(np.float64).max) == 0
-    return bool(xp.isfinite(value).all()) and not bool((value < 0).any())
+    return not value.size or not bool(_invalid_amount()(value))
 
 
 def _host_float32(value) -> np.ndarray:
@@ -2058,48 +2079,63 @@ class _ReceiptHostArray(np.ndarray):
     """Pinned bytes with reductions made by the array's device owner."""
 
 
+@lru_cache(maxsize=1)
+def _receipt_counts():
+    """Count nonzeros and combine the four exceptional bit classes in one pass."""
+    import cupy as cp
+    return cp.ReductionKernel(
+        "uint32 word", "uint64 summary", "receipt_classify(word)",
+        "((a & ~15ULL) + (b & ~15ULL)) | ((a | b) & 15ULL)", "summary = a", "0",
+        "gpuwm_receipt_counts", preamble="""
+        __device__ inline unsigned long long receipt_classify(unsigned int bits) {
+            const unsigned int mag = bits & 0x7fffffffu;
+            return (mag ? 16u : 0u)
+                 | (mag && mag < 0x00800000u ? 1u : 0u)
+                 | (bits == 0x80000000u ? 2u : 0u)
+                 | (mag >= 0x7f800000u ? 4u : 0u)
+                 | (bits > 0x80000000u && bits <= 0xff800000u ? 8u : 0u);
+        }
+        """)
+
+
 def _receipt_host_float32(value):
-    reductions = None
-    validation = column_support = None
-    if hasattr(value, "get"):
-        if not type(value).__module__.startswith("cupy"):
-            return _host_float32(value)
-        if value.size == 0:
-            return np.empty(value.shape, dtype=np.float32)
-        # Pinned storage lets the next replay copy overlap a worker's hash.
-        import cupy as cp
-        if value.dtype == np.dtype(np.float32) and value.size:
-            magnitude_bits = value.view(cp.uint32) & cp.uint32(0x7fffffff)
-            nonzero = magnitude_bits != 0
-            subnormal = bool(cp.any(nonzero & (magnitude_bits < cp.uint32(0x00800000))))
-            negative_zero = bool(cp.any(value.view(cp.uint32) == cp.uint32(0x80000000)))
-            finite = not bool(cp.any(magnitude_bits >= cp.uint32(0x7f800000)))
-            bits = value.view(cp.uint32)
-            nonnegative = not bool(cp.any((bits > cp.uint32(0x80000000))
-                                          & (bits <= cp.uint32(0xff800000))))
-            validation = finite and nonnegative
-            if value.ndim == 3:
-                column_support = cp.any(nonzero, axis=0).get()
-            packed = cp.packbits(nonzero.ravel(), bitorder="little")
-            reductions = {
-                "nonzero_mask_sha256": npfiles.sha256(packed.get()),
-                "nonzero_count": int(cp.count_nonzero(nonzero)),
-                "minimum": float(value.min()),
-                "maximum": float(value.max()),
-                "extrema_on_host": subnormal,
-                "zero_extrema_on_host": negative_zero,
-            }
-            del magnitude_bits, nonzero, packed
-        storage = cp.cuda.alloc_pinned_memory(value.nbytes)
-        host = np.frombuffer(storage, dtype=value.dtype, count=value.size).reshape(value.shape)
-        value.get(out=host)
-        value = host
-    result = np.ascontiguousarray(value, dtype=np.float32)
-    if reductions is not None:
-        result = result.view(_ReceiptHostArray)
-        result.receipt_reductions = reductions
-        result.receipt_valid = validation
-        result.receipt_column_support = column_support
+    if not type(value).__module__.startswith("cupy"):
+        return _host_float32(value)
+    if not value.size:
+        return np.empty(value.shape, dtype=np.float32)
+    if value.dtype != np.dtype(np.float32):
+        return _host_float32(value)
+
+    import cupy as cp
+    words = value.view(cp.uint32)
+    nonzero = (words & cp.uint32(0x7fffffff)) != 0
+    outputs = [value, _receipt_counts()(words), value.min(), value.max(),
+               cp.packbits(nonzero.ravel(), bitorder="little")]
+    if value.ndim == 3:
+        outputs.append(cp.any(nonzero, axis=0))
+
+    # Hold both sides of each transfer until the single stream fence, even
+    # if a later copy fails. No flag, count or extremum stalls the next one.
+    host = [np.frombuffer(cp.cuda.alloc_pinned_memory(a.nbytes), dtype=a.dtype,
+                          count=a.size).reshape(a.shape) for a in outputs]
+    stream = cp.cuda.get_current_stream()
+    try:
+        for source, target in zip(outputs, host):
+            source.get(out=target, stream=stream, blocking=False)
+    finally:
+        stream.synchronize()
+    data, summary, minimum, maximum, packed, *columns = host
+    flags = int(summary)
+    result = data.view(_ReceiptHostArray)
+    result.receipt_valid = not (flags & 12)
+    result.receipt_column_support = columns[0] if columns else None
+    result.receipt_reductions = {
+        "nonzero_mask_sha256": npfiles.sha256(packed),
+        "nonzero_count": flags >> 4,
+        "minimum": float(minimum), "maximum": float(maximum),
+        "extrema_on_host": bool(flags & 1),
+        "zero_extrema_on_host": bool(flags & 2),
+    }
     return result
 
 
@@ -2451,8 +2487,7 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         "schema": _HRRR_PRODUCTION_SUPPORT_SCHEMA,
         "shape": list(first_shape),
         "encoding": _HRRR_PRODUCTION_SUPPORT_ENCODING,
-        "mask_base64": base64.b64encode(zlib.compress(
-            packed_production_support, level=9)).decode("ascii"),
+        "mask_base64": host_arrays.encode_hrrr_labels(packed_production_support),
         "mask_sha256": npfiles.sha256(packed_production_support),
         "support_count": host_arrays.flagged(raw_production_support),
         "level_replays": level_replays,
@@ -2479,7 +2514,10 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         # exclusion, or one of the three no-stencil reasons.
         labels, raw_labels = host_arrays.hydrometeor_labels(
             raw, order, production_support, geometry)
-        encoded = zlib.compress(raw_labels, level=9)
+        # The labels stay immutable through the replays below. Join this one
+        # encode before the next species so no extra field survives the loop.
+        encoded = (hasher.pool.submit(host_arrays.encode_hrrr_labels, raw_labels)
+                   if hasher.pool is not None else None)
         counts = {}
         mask_hashes = {}
         examples = {}
@@ -2581,7 +2619,8 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         species_receipts[name] = {
             "shape": list(first_shape),
             "encoding": _HRRR_DISPOSITION_ENCODING,
-            "labels_base64": base64.b64encode(encoded).decode("ascii"),
+            "labels_base64": (encoded.result() if encoded is not None
+                              else host_arrays.encode_hrrr_labels(raw_labels)),
             "labels_sha256": npfiles.sha256(raw_labels),
             "decoded_source_fingerprint_sha256": (
                 _canonical_receipt_sha256(source_fingerprint)),
@@ -2616,23 +2655,7 @@ def _decode_hrrr_disposition_labels(
         encoded: object, *, expected_bytes: int) -> np.ndarray:
     if not isinstance(encoded, str) or expected_bytes < 1:
         raise ValueError("hydrometeor disposition label encoding is invalid")
-    try:
-        compressed = base64.b64decode(encoded, validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise ValueError(
-            "hydrometeor disposition label encoding is invalid") from exc
-    decompressor = zlib.decompressobj()
-    try:
-        decoded = decompressor.decompress(compressed, expected_bytes + 1)
-        decoded += decompressor.flush(max(1, expected_bytes + 1 - len(decoded)))
-    except zlib.error as exc:
-        raise ValueError(
-            "hydrometeor disposition labels are not valid zlib data") from exc
-    if (len(decoded) != expected_bytes or not decompressor.eof
-            or decompressor.unused_data or decompressor.unconsumed_tail):
-        raise ValueError(
-            "hydrometeor disposition label payload has the wrong length")
-    return np.frombuffer(decoded, dtype=np.uint8)
+    return host_arrays.decode_hrrr_labels(encoded, expected_bytes)
 
 
 def _decode_hrrr_production_support(
@@ -5832,6 +5855,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             elif rh_h is not None:      # the vapour stays what it was
                 rh_h = near_ground(_humidity_with_the_same_vapour, on, line, temperature_h, rh_h)
             del line
+            # Without a skin measurement the air profile remains the only evidence.
+            inversion = near_ground(_wind_inversion, on, inversion, t2, wide(fields_b["SKINTEMP"]))
         theta_h = _ops._potential_temperature_from_temperature(
             temperature_h, total_pressure_h,
             column_workers=column_workers)
@@ -7082,13 +7107,19 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             + "; TEMPO's own aerosol initialization would change the requested forcing")
     # Install supplied moments after the explicit source-absent MP8/28
     # branches. The analysis must never be overwritten by their zero policy.
+    per_volume = ()
     if decoded_numbers:
+        from gpuwm.boundary_fields import wdm6_analyzed_numbers
+        per_volume = wdm6_analyzed_numbers(
+            cfg, {name.lower() for name in hydrometeors}, number_moments)
         for name, value in number_moments.items():
             if state_xp is host_numpy:
                 value = _host_float32(value)
             getattr(state, name)[...] = state_xp.asarray(value, dtype=state_xp.float32)
+        # Fingerprint WDM6's counts once they have their final units below.
         number_receipt["initialized_state_fields"] = receipt_fingerprints(
-            number_moments, lambda name: getattr(state, name))
+            (name for name in number_moments if name not in per_volume),
+            lambda name: getattr(state, name))
         hydrometeor_initialization["number_moments"] = number_receipt
     # The analysed hydrometeors the source publishes on every frame ride
     # the root's specified boundary (gpuwm.boundary_fields): the masses
@@ -7102,9 +7133,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             boundary_hydrometeor_fields, external_scalar_fields)
         state._external_scalar_boundary_fields = external_scalar_fields(
             cfg, aerosol_from_input=boundary_aerosol_from_input,
-            boundary_species=boundary_masses)
+            boundary_species=boundary_masses, analyzed_numbers=number_moments)
         hydrometeor_initialization["lateral_boundary_species"] = list(
-            boundary_hydrometeor_fields(cfg, boundary_masses))
+            boundary_hydrometeor_fields(cfg, boundary_masses, analyzed_numbers=number_moments))
     # What the ring's numbers are made by where the scheme sizes its own start (NSSL).
     from gpuwm.ingest.edge_numbers import edge_rule
     state._edge_number_rule = edge_rule(cfg)
@@ -7154,6 +7185,29 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         from gpuwm.ingest import handover_numbers as _handover
         if _handover.closure_active(cfg):
             hydrometeor_initialization["lost_numbers"] = _handover.drop_lost_numbers(int(cfg.mp_physics), state)
+            # The packing test above works in the source's particles per kg.
+            # WDM6's slopes use particles per cubic metre (wdm6.cu,
+            # wdm6_rain_slope). Keep the start and every forcing frame in
+            # those units. A mass alone supplies no measured drop size.
+            if per_volume:
+                if state_xp is host_numpy:
+                    from gpuwm.ingest.field_formula import compute
+                    volume = _host(alpha)
+                else:
+                    volume = state_xp.asarray(alpha)
+                for name in per_volume:
+                    value = getattr(state, name)
+                    if state_xp is host_numpy:
+                        compute("number / float32(volume)", number=value, volume=volume,
+                                into=value, workers=column_workers)
+                    else:
+                        state_xp.divide(value, volume, out=value, dtype=state_xp.float32)
+                del volume
+                number_receipt["initialized_state_fields"].update(
+                    receipt_fingerprints(per_volume, lambda name: getattr(state, name)))
+                number_receipt["particles_per_cubic_metre"] = list(per_volume)
+                if set(per_volume).intersection(hydrometeor_initialization.get("lateral_boundary_species", ())):
+                    number_receipt["boundary_policy"] = "analysed warm-rain numbers accompany their masses"
     if hydrometeors and closure_pairs:
         # Thompson's rows in every mode, TEMPO's and graupel-hail's under HN1
         # (gpuwm.boundary_fields.cold_start_number_pairs).

@@ -450,11 +450,84 @@ def _wizard_run(**kw):
     return SimpleNamespace(domains=(SimpleNamespace(run=SimpleNamespace(**{**run, **kw})),))
 
 
+def _resident_mynn_ruc(mp, **changes):
+    settings = dict(nx=150, ny=120, dt=15, specified=True, sf_sfclay_physics=5, mp_physics=mp,
+                    ra_physics=0, ra_lw_physics=4, ra_sw_physics=4, radt=15, radt_minutes=12)
+    if mp == 18:
+        settings.update(use_adaptive_time_step=False, ra_rrtmg_variant="rte-rrtmgp",
+                        ra_physics=4, ra_lw_physics=-1, ra_sw_physics=-1, radt=0, radt_minutes=3)
+    exp = _wizard_run(**{**settings, **changes})
+    exp.run_seconds = 3600
+    exp.tiles = None
+    return exp
+
+
+@pytest.mark.parametrize("mp,nx,ny,observed", [
+    (28, 150, 120, 0.018616), (28, 480, 416, 0.123004),
+    (18, 150, 120, 0.016028), (18, 400, 320, 25.3 / 240),
+])
+def test_resident_mynn_ruc_brackets_measured_steps(mp, nx, ny, observed):
+    exp = _resident_mynn_ruc(mp, nx=nx, ny=ny, use_adaptive_time_step=(mp == 28 and nx == 150))
+    run = exp.domains[0].run
+    low, high = pace_module.resident_step_seconds(run)
+    assert low < observed < high
+    estimate = pace_module.estimate_pace(exp, streamed=None)
+    assert estimate.seconds_per_step_low < observed < estimate.seconds_per_step_high
+    if nx * ny == 128_000:
+        # The measured whole hour still takes precedence where available.
+        assert estimate.wall_seconds_high == pytest.approx(25.3 * pace_module.CARD_SPREAD)
+        assert estimate.reference_card == "RTX 5070 Ti"
+    else:
+        assert (estimate.seconds_per_step_low, estimate.seconds_per_step_high) == (low, high)
+        assert estimate.measured and "MYNN/RUC" in estimate.basis
+        assert "RTX 4090" in estimate.reference_card
+
+
+@pytest.mark.parametrize("mp", [28, 18])
+def test_resident_mynn_ruc_only_omits_launch_warning_inside_measured_range(mp):
+    exp = _resident_mynn_ruc(mp)
+    estimate = pace_module.estimate_pace(exp, streamed=None)
+    assert "15 s initial step" in estimate.basis
+    assert "degrades outside" not in estimate.sentence()
+    exp.domains[0].run.nx -= 1
+    assert "degrades outside" in pace_module.estimate_pace(exp, streamed=None).sentence()
+
+
+@pytest.mark.parametrize("mp,change", [
+    (28, {"nx": 149}), (28, {"nx": 481, "ny": 416}),
+    (18, {"nx": 149}), (18, {"nx": 401, "ny": 320}),
+    (28, {"sf_surface_physics": 4}), (28, {"sf_sfclay_physics": 1}),
+    (28, {"mp_physics": 8}), (28, {"cu_physics": 3}),
+    (28, {"dy": 1000}), (28, {"dx": 1000}), (28, {"nz": 50}), (28, {"dt": 10}),
+    (28, {"ra_sw_physics": 1}), (28, {"ra_rrtmg_variant": "rte-rrtmgp"}),
+    (28, {"radt": 3}), (18, {"radt": 15}), (18, {"use_adaptive_time_step": True}),
+])
+def test_resident_mynn_ruc_retains_generic_rate_outside_measurements(mp, change):
+    cfg = _resident_mynn_ruc(mp, **change).domains[0].run
+    generic = pace_module.step_rate("full+mynn+noahmp")
+    assert pace_module.resident_step_seconds(cfg) == generic.seconds_per_step(cfg.nx * cfg.ny, cfg.nz)
+
+
+def test_resident_mynn_ruc_prices_the_column_limit_at_its_own_size(monkeypatch):
+    exp = _resident_mynn_ruc(28)
+    cfg = exp.domains[0].run
+    for limit in (128_000, 199_681):
+        monkeypatch.setattr(pace_module, "resident_column_limit", lambda cfg, machine: limit)
+        estimate = pace_module.estimate_pace(exp, streamed=None)
+        test_cfg = _resident_mynn_ruc(28, nx=limit, ny=1).domains[0].run
+        assert (estimate.resident_seconds_per_step_low,
+                estimate.resident_seconds_per_step_high) == pace_module.resident_step_seconds(test_cfg)
+    # Two strips at 1.64x redundancy keep their existing streamed calibration.
+    tiled = pace_module.tiling_step_seconds(cfg, tile_nx=75, tile_ny=120, halo=24)
+    assert tiled == pytest.approx((0.276098, 0.960141), abs=1e-6)
+
+
 @pytest.fixture
 def one_reading(monkeypatch):
     """A table of round numbers: 30 s at 100,000 columns and 44 s at 240,000."""
     from gpuwm.core import pace
-    monkeypatch.setattr(pace, "MEASURED_FORECAST_HOUR", {(28, 0, 3000.0, 49): ("TEST CARD", ((100_000, 30.0), (240_000, 44.0)))})
+    monkeypatch.setattr(pace, "MEASURED_FORECAST_HOUR", (
+        pace.MeasuredHour(28, 0, 3000.0, 49, 5, 3, "rrtmg_legacy", True, "TEST CARD", ((100_000, 30.0), (240_000, 44.0))),))
 
 
 def test_the_wizard_says_a_measured_time_and_the_way_to_a_smaller_domain(one_reading):
@@ -483,3 +556,28 @@ def test_no_time_is_said_for_what_was_not_measured(one_reading, change):
     assert domain_wizard.pace_line(exp, chosen=False) is None
     assert "forecast hour" not in domain_wizard.pace_line(exp, chosen=True)
 
+
+def test_a_timed_suite_is_quoted_its_own_hour(tmp_path, monkeypatch):
+    """560 x 448 x 49 of the default suite ran a forecast hour in 35.8 s and was quoted 4 to 16 times that."""
+    from types import SimpleNamespace
+
+    from gpuwm.core import pace
+    from gpuwm.experiment import load_experiment
+
+    exp = load_experiment(_config(tmp_path))
+    run = SimpleNamespace(**{**vars(exp.domains[0].run), **vars(_wizard_run(nx=560, ny=448).domains[0].run)})
+    timed = SimpleNamespace(domains=(SimpleNamespace(run=run),), run_seconds=6 * 3600.0, tiles=None)
+    estimate = pace.estimate_pace(timed, streamed=None)
+    assert estimate.wall_seconds_low < 6 * 35.8 < estimate.wall_seconds_high
+    assert estimate.wall_seconds_high == pytest.approx(6 * 35.8 * pace.CARD_SPREAD, rel=1e-3)
+    assert estimate.seconds_per_step_high * estimate.steps == pytest.approx(estimate.wall_seconds_high)
+    assert estimate.measured and estimate.reference_card == "RTX 5070 Ti" and "36 s" in estimate.basis
+    run.dx = 12000.0
+    assert "one forecast hour of this suite" not in pace.estimate_pace(timed, streamed=None).basis
+
+
+def test_the_timed_hours_grow_with_the_domain():
+    from gpuwm.core import pace
+    for row in pace.MEASURED_FORECAST_HOUR:
+        assert list(row.timed) == sorted(row.timed) and [s for _, s in row.timed] == sorted(s for _, s in row.timed)
+        assert len(row.timed) > 1

@@ -432,6 +432,96 @@ def test_windows_installer_and_launcher_are_fail_closed():
     assert launcher.count("& $python -B -P -m") == 2
 
 
+def test_standalone_preparation_stages_and_packages_its_table_inputs(staged_project):
+    import tomllib
+
+    project, receipt = staged_project
+    files = set(receipt["files"])
+    assert {
+        "gpuwm/data/static_sources/static-sources.v1.toml",
+        "gpuwm/data/static_sources/pinned-files.v1.toml",
+        "gpuwm/data/cam3/table-assets.json",
+        "gpuwm/data/table_sources.v1.toml",
+        "gpuwm/data/physics_tables.v1.json",
+        "gpuwm/data/surface_obs/lake-ice-sources.v1.toml",
+        "gpuwm/data/surface_obs/lake-state-sources.v1.toml",
+        "gpuwm/data/noah_tables/LICENSE-WRF.txt",
+        "gpuwm/fetch-width-rows.json",
+        "gpuwm/ocean/rows.json",
+    } <= files
+    metadata = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+    patterns = metadata["tool"]["setuptools"]["package-data"]
+    packaged = {path.relative_to(project).as_posix()
+                for package, globs in patterns.items() for glob in globs
+                for path in (project / package).glob(glob) if path.is_file()}
+    assert {name for name in files if name.startswith(("gpuwm/", "tools/"))
+            and not name.endswith(".py")} <= packaged
+
+
+@pytest.mark.parametrize("defect", ["missing", "changed", "unstaged"])
+def test_standalone_wheel_refuses_a_difference_from_staging(tmp_path, defect):
+    from tools.build_rw_wps_release import _verify_staged_wheel
+
+    name = "gpuwm/ocean/rows.json"
+    target = tmp_path / name
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"original")
+    wheel = tmp_path / "package.whl"
+    with zipfile.ZipFile(wheel, "w") as output:
+        output.writestr("rw_wps-1.dist-info/METADATA", b"")
+        if defect != "missing":
+            output.writestr(name, b"changed" if defect == "changed" else target.read_bytes())
+        if defect == "unstaged":
+            output.writestr("tools/other.py", b"")
+    with pytest.raises(ValueError, match=defect):
+        _verify_staged_wheel(wheel, tmp_path, [name, "README.md"])
+
+
+def test_installed_standalone_wheel_reads_noah_and_static_tables(tmp_path, staged_copy):
+    """Exercise the release wheel outside both the checkout and staging."""
+    from importlib.util import find_spec
+
+    for dependency in ("pip", "setuptools"):
+        if find_spec(dependency) is None:
+            pytest.skip(f"building the standalone wheel requires {dependency}")
+    project, receipt = staged_copy
+    wheels, installed = tmp_path / "wheels", tmp_path / "installed"
+    pip = ("-P", "-m", "pip", "--disable-pip-version-check", "--no-cache-dir")
+    built = _run_python(*pip, "wheel", "--no-index", "--no-build-isolation", "--no-deps",
+                        "--wheel-dir", str(wheels), str(project), cwd=tmp_path)
+    assert built.returncode == 0, built.stdout + built.stderr
+    wheel, = wheels.glob("rw_wps-*.whl")
+    result = _run_python(*pip, "install", "--no-index", "--no-deps", "--no-compile",
+                         "--target", str(installed), str(wheel), cwd=tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    environment = os.environ.copy()
+    environment.pop("GPUWM_TABLE_ROOT", None)
+    environment.update(PYTHONPATH=str(installed), GPUWM_OFFLINE="1", CUDA_VISIBLE_DEVICES="")
+    script = """
+from pathlib import Path
+import sys
+import gpuwm
+assert Path(gpuwm.__file__).resolve().parent == Path(sys.argv[1]).resolve() / "gpuwm"
+from gpuwm import fetch_pool, tables
+from gpuwm.core.noah import load_tables
+from gpuwm.ingest.lake_ice import load_lake_ice_sources
+from gpuwm.ingest.lake_state import source_rows
+from gpuwm.static.external_source import static_source_rows
+assert "hrrr-conus-v4" in static_source_rows()
+assert load_lake_ice_sources() and source_rows()
+report = tables.status({"sf_surface_physics": 2})
+assert report.ready and report.present, report
+assert all(item.path.is_relative_to(Path(sys.argv[1]).resolve()) for item in report.present)
+noah = load_tables()
+assert (noah.lucats, noah.slcats) == (20, 19)
+"""
+    checked = _run_python("-P", "-c", script, str(installed), cwd=tmp_path, env=environment)
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+    from tools.build_rw_wps_release import _verify_staged_wheel
+    _verify_staged_wheel(wheel, project, receipt["files"])
+
+
 def test_standalone_parser_resolves_a_named_parameter_set_without_forecast_runtime(
         tmp_path, staged_copy):
     """The staged parser carries its registry and fixed-clock dependencies."""

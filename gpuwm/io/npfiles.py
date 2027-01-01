@@ -32,6 +32,10 @@ class _Member(ctypes.Structure):
                 ("header_len", ctypes.c_uint64), ("data", ctypes.c_void_p), ("data_len", ctypes.c_uint64)]
 
 
+class _Rows(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_uint64), ("stride", ctypes.c_uint64), ("span", ctypes.c_uint64)]
+
+
 class _Piece(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("len", ctypes.c_uint64)]
 
@@ -78,6 +82,10 @@ def _library():
                 function = getattr(library, name)
                 function.argtypes = args
                 function.restype = result
+            rows = getattr(library, "gpuwm_npz_write_rows", None)
+            if rows is not None:
+                rows.argtypes = [text, size, i64, u32, p, size, p, u32, size, u64, p]
+                rows.restype = i32
             _BOUND = library
     return _BOUND
 
@@ -93,8 +101,47 @@ def _workers(asked: int | None) -> int:
 
 # ------------------------------------------------------------------ writing
 
-def _npy_parts(value):
-    """(the ``.npy`` header, the values as contiguous bytes) as ``np.lib.format.write_array`` writes them."""
+def _row_layout(array):
+    """Live width, row stride and span in bytes for uniformly padded C rows in a known allocation."""
+    if (not isinstance(array, np.ndarray) or array.ndim < 2 or not array.nbytes
+            or array.flags.c_contiguous or array.flags.f_contiguous or array.dtype.hasobject
+            or array.dtype.fields is not None or array.strides[-1] != array.itemsize):
+        return None
+    width, step = array.shape[-1] * array.itemsize, array.strides[-2]
+    if step <= width or step % array.itemsize:
+        return None
+    rows = 1
+    for length, stride in zip(array.shape[-2::-1], array.strides[-2::-1]):
+        if length > 1 and stride != rows * step:
+            return None
+        rows *= length
+    span = (rows - 1) * step + width
+    address = array.ctypes.data
+    if span > np.iinfo(np.intp).max or address + span > np.iinfo(np.uintp).max:
+        raise ValueError("padded array span overflows a memory address")
+
+    # A tiled field keeps an owner between the logical view and its contiguous backing.
+    owner = array.base
+    seen = set()
+    while not (isinstance(owner, np.ndarray) and (owner.flags.c_contiguous or owner.flags.f_contiguous)):
+        if owner is None or id(owner) in seen:
+            return None
+        seen.add(id(owner))
+        parent = getattr(owner, "base", None)
+        if parent is None:
+            try:
+                owner = np.frombuffer(owner, dtype=np.uint8)
+            except (TypeError, ValueError, BufferError):
+                return None
+        else:
+            owner = parent
+    if address < owner.ctypes.data or address + span > owner.ctypes.data + owner.nbytes:
+        raise ValueError("padded array rows exceed their backing allocation")
+    return width, step, span
+
+
+def _npy_parts(value, *, padded=False):
+    """The ``.npy`` header and values, keeping padded rows only when the writer accepts them."""
     array = np.asanyarray(value)
     if array.dtype.hasobject:
         raise ValueError("an object array cannot go into a pickle-free archive")
@@ -109,7 +156,7 @@ def _npy_parts(value):
         fmt.write_array_header_1_0(header, fmt.header_data_from_array_1_0(array))
     if array.flags.f_contiguous and not array.flags.c_contiguous:
         array = array.T
-    return header.getvalue(), np.ascontiguousarray(array)
+    return header.getvalue(), array if padded else np.ascontiguousarray(array)
 
 
 def _member_name(key: str) -> bytes:
@@ -142,15 +189,27 @@ def write_archive(file, arrays, *, packed: bool = False, workers: int | None = N
 
     Plain, the archive is byte for byte ``np.savez``'s; ``packed`` deflates each member where that halves it.
     """
-    turns = [] if hasattr(file, "write") else _turns(arrays)
+    library = _library()
+    write_rows = getattr(library, "gpuwm_npz_write_rows", None)
+    layouts = {}
+    if write_rows is not None:
+        arrays = dict(arrays)                                    # retain the exact views checked below
+        for key, value in arrays.items():
+            layout = _row_layout(value)
+            if layout is not None:
+                layouts[key] = layout
+    turns = [] if hasattr(file, "write") else _turns(arrays, layouts)
     if len(turns) > 1:
         return _write_in_turns(file, arrays, turns, packed=packed, workers=workers)
-    library = _library()
     kept = []                                                # what the pointers point at
     members = (_Member * len(arrays))()
-    for member, (key, value) in zip(members, arrays.items()):
+    rows = (_Rows * len(arrays))() if layouts else None
+    for index, (key, value) in enumerate(arrays.items()):
+        member = members[index]
         name = _member_name(key)
-        header, data = _npy_parts(value)
+        if key in layouts:
+            rows[index] = _Rows(*layouts[key])
+        header, data = _npy_parts(value, padded=key in layouts)
         kept.append((name, header, data))
         member.name, member.name_len = name, len(name)
         member.header, member.header_len = header, len(header)
@@ -166,24 +225,28 @@ def write_archive(file, arrays, *, packed: bool = False, workers: int | None = N
             file.write(real.read())
         return total
     path, handle, kind = target
-    ncdata._check(library, library.gpuwm_npz_write(path, len(path), handle, kind, ctypes.byref(members), len(members),
-                                                   int(packed), _workers(workers), ZIP64_FROM, ctypes.byref(size)))
+    dest = path, len(path), handle, kind, ctypes.byref(members), len(members)
+    options = int(packed), _workers(workers), ZIP64_FROM, ctypes.byref(size)
+    if rows is None:
+        code = library.gpuwm_npz_write(*dest, *options)
+    else:
+        code = write_rows(*dest, ctypes.byref(rows), *options)
+    ncdata._check(library, code)
     if kind:
         file.seek(0, os.SEEK_END)
     return int(size.value)
 
 
-def _turns(arrays) -> list:
+def _turns(arrays, layouts=()) -> list:
     """The names of ``arrays`` in the turns their archive is written in; one turn where memory holds every copy.
 
-    The library takes contiguous fields.  A run in tiles keeps its fields with the rows apart, so each is copied first,
-    and the copies of one call are held until its file is written.  THE BREAKAGE: the checkpoint of a run in tiles took
-    the memory of its store a second time, and a 450 x 369 x 122 domain ended there on a computer with 16 GB.
+    Count only views the library needs copied first. Earlier libraries need every padded field copied.
+    A 450 x 369 x 122 tiled checkpoint exhausted 16 GB when these copies were all held until the archive was written.
     """
     turns, held, copies = [[]], 0, 0
     for key, value in arrays.items():
         flags = getattr(value, "flags", None)
-        size = 0 if flags is None or flags.c_contiguous or flags.f_contiguous else value.nbytes
+        size = 0 if key in layouts or flags is None or flags.c_contiguous or flags.f_contiguous else value.nbytes
         if size and held and held + size > _TURN:
             turns.append([])
             held = 0

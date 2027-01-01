@@ -1,9 +1,11 @@
 """CUDA driver for the field-derived pressure and 150 km wind diagnostics."""
-def surface_pressure_hpa(state):
+def surface_pressure_hpa(state, dx):
+    """Sea-level pressure (hPa) over water from the ground planes of ``state`` (gpuwm.core.ground_planes), ``dx`` in metres."""
     import cupy as cp
+    from gpuwm.tc.ground_pressure import ground_pressure
     fields = state.physics.fields
     tv = fields['t2'] * (1.0 + 0.608 * cp.maximum(fields['q2'], 0.0))
-    pressure = fields['psfc'] * 0.01 * cp.exp(9.80665 * state.ht / (287.0 * (tv + 0.00325 * state.ht)))
+    pressure = ground_pressure(state, dx) * 0.01 * cp.exp(9.80665 * state.ht / (287.0 * (tv + 0.00325 * state.ht)))
     return cp.where((fields['xland'] > 1.5) & cp.isfinite(pressure), pressure, cp.nan)
 
 

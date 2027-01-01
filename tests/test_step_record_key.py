@@ -13,16 +13,17 @@ from tilestream import step_record as sr
 #: "answer": which code runs; step_record.suite_key asks it.  "column": numbers inside a column that every spacing works
 #: through.  "check": a value or a shape that is refused.  "clock": a step length.  "other": not a grid spacing.
 PLACES = {
-    "hail.py": ("answer", 1), "les_fast.py": ("answer", 4), "kernels/mskf.cu": ("answer", 3),
+    "hail.py": ("answer", 1), "les_fast.py": ("answer", 5), "kernels/mskf.cu": ("answer", 3),
     "ntiedtke.py": ("column", 1), "kernels/ntiedtke.cu": ("column", 2), "gfl_873b414.py": ("column", 5),
     "lightning.py": ("other", 1),      # the width of the domain: how storm cells are counted, from the same fields
-    "adaptive_clock.py": ("clock", 1),
+    "adaptive_clock.py": ("answer", 2),
     "dycore.py": ("check", 1), "gsfcgce4ice.py": ("check", 1), "mynn_sfclay.py": ("check", 1), "mynn_surface.py": ("check", 1),
     "noahmp_scf.py": ("check", 1), "scalar_pack.py": ("check", 1), "sfire_coupler.py": ("check", 2), "shinhong.py": ("check", 1),
     "storm_tracking.py": ("check", 1), "kernels/nest_base.cu": ("check", 2),
     "kernels/chem_optics.cu": ("other", 2), "kernels/gfs_v17_start.cu": ("other", 1), "kernels/hail.cu": ("other", 1),
-    "kernels/noahmp_groundwater_options.cuh": ("other", 2), "kernels/ntu.cu": ("other", 3), "kernels/sf_gfs.cu": ("other", 2),
+    "kernels/noahmp_groundwater_options.cuh": ("other", 2), "kernels/ntu.cu": ("other", 3), "ntu_corrections.py": ("other", 6), "kernels/sf_gfs.cu": ("other", 2),
     "kernels/wind_mav.cu": ("other", 2),
+    "kernels/live_frame.cu": ("other", 1),      # a guard against dividing by zero
 }
 NAME = r"(?:dx|dy|dx_m|dy_m|dxkm|dx_km|DX|DY|spacing|spacing_m|deltax|deltay)"
 VALUE = rf"(?:\w+\.)?{NAME}(?:\[[^\]\n]*\])?\)*"
@@ -59,8 +60,28 @@ def test_spacing_size_levels_and_step_are_not_part_of_the_key(change):
     assert sr.suite_key(dataclasses.replace(base, **change)) == sr.suite_key(base)
 
 
+def test_a_suite_on_the_storm_scale_step_can_be_recorded():
+    """THE BREAKAGE THIS PREVENTS: the recording has no adaptive clock, so its small domain never took the clock's jet limit,
+    and 92 of the 263 suites of the program, every nest on that step, had no record."""
+    cfg = _cfg(dx=2000.0, dy=2000.0, use_adaptive_time_step=True, zadvect_implicit=1, max_time_step=24, target_hcfl=1.10, hailcast_opt=0)
+    assert sr.spacing_answers(cfg)["jet_cfl"]
+    small = sr.as_settled(cfg, sr.recording_config(cfg))
+    assert "jet_cfl" not in sr.spacing_answers(small) and "jet_cfl" in sr.spacing_answers(cfg)
+
+
 def test_the_answers_of_the_spacing_are_part_of_the_key():
     key = lambda **more: sr._digest(sr.suite_key(_cfg(**more)))
+    # 24 s equals the usual 3 km cap but exceeds the 2 km cap.
+    adaptive = dict(use_adaptive_time_step=True, zadvect_implicit=1,
+                    max_time_step=24, target_hcfl=1.10, hailcast_opt=0)
+    assert key(dx=2000.0, dy=2000.0, **adaptive) != key(dx=3000.0, dy=3000.0, **adaptive)
+    assert key(dx=2000.0, dy=2000.0, **adaptive) == key(dx=2500.0, dy=2500.0, **adaptive)
+    # The extra square-grid check is inside the storm-nest answer.
+    from test_les_diagnostic_ccn import _storm
+    moist = _storm(dx=750., dy=750., use_theta_m=1, use_adaptive_time_step=False,
+                   time_step_sound=4, v_mom_adv_order=3, v_sca_adv_order=3, zadvect_implicit=0)
+    assert sr.spacing_answers(moist)["large_eddy_nest_in_reach"] is True
+    assert sr.spacing_answers(dataclasses.replace(moist, dy=740.))["large_eddy_nest_in_reach"] is False
     hail = dict(hailcast_opt=-1, haildt=60.0)      # its default: on from 4 km down
     assert key(dx=3000.0, dy=3000.0, **hail) != key(dx=9000.0, dy=9000.0, **hail)
     assert key(cu_physics=11, dx=30000.0, dy=30000.0) != key(cu_physics=11, dx=12000.0, dy=12000.0)

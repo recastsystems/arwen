@@ -423,7 +423,7 @@ class AsosSurfaceSource:
 
     def __init__(self, record_path):
         self.path = Path(record_path)
-        self.record = json.loads(self.path.read_text())
+        self.record = json.loads(self.path.read_text(encoding="utf-8"))
         schema = str(self.record.get("schema", ""))
         if schema not in self.SCHEMAS:
             raise ValueError(

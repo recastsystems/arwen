@@ -293,6 +293,21 @@ def prep_main(args) -> int:
         raise StageRefusal(
             "gpuwm prep was dispatched without its own parser, so a "
             "usage error would print the wrong usage line")
+    config, root = getattr(args, "experiment_config", None), getattr(args, "output_root", None)
+    if config is not None and root is not None:
+        from gpuwm import storm_nests
+        try:
+            args.experiment_config = storm_nests.for_door(
+                config, storm_nests.prepared_folder(root), vram_gib=getattr(args, "vram_gib", None),
+                say=lambda line: print(f"prep: {line}", file=sys.stderr))
+            own = getattr(args, "wps_namelist", None)
+            if own is not None and Path(args.experiment_config) != Path(config):
+                args.wps_namelist = storm_nests.wps_for_copy(own, args.experiment_config)
+            args.source_sha256s, args.source_sha256s_sha256 = storm_nests.pinned_manifest(
+                getattr(args, "source_sha256s", None), getattr(args, "source_sha256s_sha256", None),
+                config, args.experiment_config, namelists=(own, getattr(args, "wps_namelist", None)))
+        except storm_nests.StormNestsRefusal as error:
+            raise StageRefusal(str(error)) from None
     return source_cli.dispatch(args, parser=parser, program="gpuwm prep")
 
 
@@ -1275,6 +1290,11 @@ def sim_main(args) -> int:
             print(f"sim: {args.prepared_root} is still being prepared; "
                   f"binding its head {bundle['head_sha256']} and starting "
                   "the forecast beside it", file=sys.stderr)
+        from gpuwm import storm_nests
+        try:
+            args.experiment_config = storm_nests.prepared_copy(args.experiment_config, args.prepared_root)
+        except storm_nests.StormNestsRefusal as error:
+            raise StageRefusal(str(error)) from None
         layout = bundle["layout"] if args.runner == "auto" else args.runner
         # Check the actual bundle adapter before allocating an output folder.
         _restart_flags(layout, getattr(args, "restart", None),

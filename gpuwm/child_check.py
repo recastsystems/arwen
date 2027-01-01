@@ -47,9 +47,10 @@ _ROOT_ONLY = (("prepared_root", "--prepared-root"),
 def _card(args):
     """``(free bytes, capacity in GiB or None, device profile, basis)``."""
     from gpuwm import downscale_pricing
-    from gpuwm.core.preflight import EXTERNAL_MARGIN_BYTES, GIB
+    from gpuwm.core.preflight import EXTERNAL_MARGIN_BYTES, GIB, apply_check_card
     from gpuwm.domain_wizard import card_assumed_free_gib, resolve_sizing_budget
 
+    apply_check_card(args)
     for option, value in (("--vram-gib", args.vram_gib),
                           ("--free-gib", args.free_gib),
                           ("--budget-gib", args.budget_gib)):
@@ -69,6 +70,8 @@ def _card(args):
                 downscale_pricing.MEASURED_BASIS)
     if args.vram_gib is not None:
         free = min(free, int(args.vram_gib * GIB))
+    if getattr(args, "_declared_card_profile", None) is not None:
+        return free, args.vram_gib, args._declared_card_profile, declared
     from gpuwm.core.preflight import card_local_memory_profile
     return free, args.vram_gib, (
         None if args.vram_gib is None else card_local_memory_profile(args.vram_gib)), declared

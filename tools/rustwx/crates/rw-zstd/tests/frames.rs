@@ -76,7 +76,9 @@ fn a_damaged_or_false_frame_is_refused() {
 
 #[test]
 fn a_frame_of_the_c_library_is_read() {
-    let data: Vec<u8> = (0..200_000u32).flat_map(|at| ((at * at / 977) as u16).to_le_bytes()).collect();
+    let data: Vec<u8> = (0..200_000u32)
+        .flat_map(|at| ((at.wrapping_mul(at) / 977) as u16).to_le_bytes())
+        .collect();
     for level in [1, 3, 19] {
         let frame = zstd::stream::encode_all(&data[..], level).unwrap();
         assert!(rw_zstd::decompress(&frame, data.len(), 27).unwrap() == data);

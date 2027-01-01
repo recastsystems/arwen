@@ -53,7 +53,7 @@ def sha(path):
 
 
 def dump(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
+    Path(path).write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding="utf-8")
 
 
 def binary(name):
@@ -194,12 +194,12 @@ def normalize_manifest(doc, root=Path('.')):
 
 def history_export_vocabulary():
     """The field vocabulary produced by the declared history export."""
-    return json.loads(TABLE.read_text())['history_export']['vocabulary']
+    return json.loads(TABLE.read_text(encoding="utf-8"))['history_export']['vocabulary']
 
 
 def history_export_arguments(domain, threads):
     """Shared ArWen history export vocabulary for standalone and roster tracks."""
-    rules = json.loads(TABLE.read_text())['history_export']
+    rules = json.loads(TABLE.read_text(encoding="utf-8"))['history_export']
     return ['--domains', domain, '--levels', ','.join(map(str, rules['levels_hpa'])),
             '--grid', rules['grid'], '--names', rules['names'],
             '--variables', ','.join(rules['variables']), '--threads', str(threads)]
@@ -211,7 +211,7 @@ def earth2_receipt(path):
     for name in ('earth2-run.json', 'fetch-manifest.json'):
         receipt = folder / name
         if receipt.is_file():
-            doc = json.loads(receipt.read_text())
+            doc = json.loads(receipt.read_text(encoding="utf-8"))
             if str(doc.get('schema', '')).startswith('gpuwm-earth2-fetch') and doc.get('runner', {}).get('files'):
                 return receipt, doc
     return None, None
@@ -271,7 +271,7 @@ def hex_input(path, mesh, work, *, initial=None, window="global", workers=4):
     provenance = dict(format_bridge="rw_mpas_convert -> rw_mlexport -> rw_tc_fields",
         mesh=dict(path=str(mesh), sha256=sha(mesh)),
         history=[dict(path=str(p), sha256=sha(p)) for p in history],
-        window=window, remap="product", conversion=json.loads(receipt.read_text()))
+        window=window, remap="product", conversion=json.loads(receipt.read_text(encoding="utf-8")))
     if initial:
         provenance["initial"] = dict(path=str(Path(initial).resolve()), sha256=sha(initial))
     manifest = shortcut(frames, work)
@@ -336,7 +336,7 @@ def refine_centers(tracks, memberframes, rule):
             if fix.get('lat') is None or d is None:
                 continue
             if d not in planes:
-                grid = json.loads((d / 'grid.json').read_text())
+                grid = json.loads((d / 'grid.json').read_text(encoding="utf-8"))
                 plane = npfiles.fromfile(d / f"{rule['field']}.f32", dtype='<f4').reshape(grid['shape']).astype(np.float64)
                 mask = npfiles.fromfile(d / 'mask.u8', dtype=np.uint8).reshape(grid['shape']).astype(bool)
                 planes[d] = (np.asarray(grid['lat'], float), np.asarray(grid['lon'], float), np.where(mask, plane, np.nan))
@@ -368,7 +368,7 @@ def best_track(path, storm=None, *, start=None):
         # The native ATCF reader already owns gzip decoding. Only probe plain
         # text for saved JSON; decoding a compressed b-deck here aborts first.
         if not compressed:
-            text = Path(path).read_text()
+            text = Path(path).read_text(encoding="utf-8")
     if text.lstrip().startswith('{'):
         saved = json.loads(text)
         # A scored result carries best_track; a tracker document (cyclone-tracks output, same schema) carries
@@ -426,7 +426,7 @@ def scores(members, tracks, best):
     """Score event-matched tracks in Rust with fixed trajectory identity."""
     import tempfile
     from gpuwm.cyclone_tracks import native_track_binary
-    limit = json.loads(TABLE.read_text())['verification']['association_max_distance_km']
+    limit = json.loads(TABLE.read_text(encoding="utf-8"))['verification']['association_max_distance_km']
     with tempfile.TemporaryDirectory(prefix="track-score-") as temporary:
         request = Path(temporary)/"request.json"
         dump(request, dict(members=members, tracks=tracks, best=best,
@@ -444,7 +444,7 @@ def missing(valid, init):
 
 
 def write_csv(path, tracks):
-    with Path(path).open('w', newline='') as stream:
+    with Path(path).open('w', newline='', encoding="utf-8") as stream:
         w = csv.DictWriter(stream, fieldnames=COLUMNS)
         w.writeheader()
         for t in tracks:
@@ -470,7 +470,7 @@ def tempest(member, frames, config, work, workers=1, tools=None):
     stages=[]
     start=time.monotonic();run([binary('rw_tc_fields'),'tempest',request]);stages.append(dict(stage='tempest_write',seconds=time.monotonic()-start,parallelism='1 thread; bounded native NetCDF staging'))
     nodes=work/'nodes.txt';stitched=work/'stitched.txt'
-    grid=json.loads((Path(frames[0]['directory'])/'grid.json').read_text())
+    grid=json.loads((Path(frames[0]['directory'])/'grid.json').read_text(encoding="utf-8"))
     regional=grid['route']!='global_exact_lattice'
     detect_exe,stitch_exe=tools or earth2_env.tempest_tools('--backend tempestextremes')
     detect=[detect_exe,'--in_data',nc,'--out',nodes,*config['detect']]
@@ -493,26 +493,26 @@ def tempest(member, frames, config, work, workers=1, tools=None):
         cmd+=['--timefilter',pattern]
         start=time.monotonic()
         logpath=work/f'detect-{i:04d}.log'
-        with logpath.open('w') as log:run(cmd,stdout=log,stderr=subprocess.STDOUT)
-        if 'EXCEPTION (' in logpath.read_text():
+        with logpath.open('w', encoding="utf-8") as log:run(cmd,stdout=log,stderr=subprocess.STDOUT)
+        if 'EXCEPTION (' in logpath.read_text(encoding="utf-8"):
             raise ValueError(f'TempestExtremes detect failed; see {logpath}')
         return part,dict(stage='detect_time_group',seconds=time.monotonic()-start,parallelism=f'1 process in {slots} concurrent member workers',command=cmd)
     start=time.monotonic()
     with ThreadPoolExecutor(max_workers=slots) as pool:parts=list(pool.map(detect_group,enumerate(groups)))
-    with nodes.open('w') as stream:
+    with nodes.open('w', encoding="utf-8") as stream:
         for part,stage in parts:
-            stream.write(part.read_text());stages.append(stage)
+            stream.write(part.read_text(encoding="utf-8"));stages.append(stage)
     stages.append(dict(stage='detect_all_times',seconds=time.monotonic()-start,parallelism=f'{slots} concurrent processes; disjoint valid times'))
     for name,cmd in [('stitch',stitch)]:
         start=time.monotonic()
-        with (work/f'{name}.log').open('w') as log:run(cmd,stdout=log,stderr=subprocess.STDOUT)
+        with (work/f'{name}.log').open('w', encoding="utf-8") as log:run(cmd,stdout=log,stderr=subprocess.STDOUT)
         # These upstream tools catch their own exceptions and can exit zero.
-        backend_log=(work/f'{name}.log').read_text()
+        backend_log=(work/f'{name}.log').read_text(encoding="utf-8", errors="replace")
         if 'EXCEPTION (' in backend_log or 'do not have matching --in_fmt entries' in backend_log:
             raise ValueError(f'TempestExtremes {name} failed; see {work/name}.log')
         stages.append(dict(stage=name,seconds=time.monotonic()-start,parallelism='1 process per member; short complete-path association',command=[str(x) for x in cmd]))
     bytime={f['valid']:i for i,f in enumerate(frames)}; tracks=[];fixes=None
-    for line in stitched.read_text().splitlines():
+    for line in stitched.read_text(encoding="utf-8").splitlines():
         f=line.split()
         if not f:continue
         if f[0]=='start':
@@ -565,12 +565,12 @@ def backend_runtime(backend):
 
 def execute_work(args, out, work):
     begin=time.monotonic();stages=[]
-    table=json.loads(TABLE.read_text());config=table['backends'][args.backend]
+    table=json.loads(TABLE.read_text(encoding="utf-8"));config=table['backends'][args.backend]
     start=time.monotonic();resolved=backend_runtime(args.backend)
     stages.append(dict(stage='backend_runtime',seconds=time.monotonic()-start,parallelism='1 thread; interpreter probe (a first-use build runs its downloads concurrently)',**resolved))
     bridge_start=time.monotonic()
     if args.manifest:
-        manifest=normalize_manifest(json.loads(Path(args.manifest).read_text()),Path(args.manifest).resolve().parent)
+        manifest=normalize_manifest(json.loads(Path(args.manifest).read_text(encoding="utf-8")),Path(args.manifest).resolve().parent)
     elif getattr(args, 'mesh', None):
         manifest=hex_input(args.input,args.mesh,work,initial=getattr(args,'hex_init',None),
                            window=getattr(args,'hex_window','global'),workers=args.workers)
@@ -592,7 +592,7 @@ def execute_work(args, out, work):
     start=time.monotonic()
     def extract(req):
         env=dict(os.environ,RAYON_NUM_THREADS=str(threads))
-        with req.with_suffix('.log').open('w') as log:run([binary('rw_tc_fields'),'extract',req],env=env,stdout=log,stderr=subprocess.STDOUT)
+        with req.with_suffix('.log').open('w', encoding="utf-8") as log:run([binary('rw_tc_fields'),'extract',req],env=env,stdout=log,stderr=subprocess.STDOUT)
     with ThreadPoolExecutor(max_workers=slots) as pool:list(pool.map(extract,jobs))
     stages.append(dict(stage='extract_regrid_write',seconds=time.monotonic()-start,parallelism=f'{slots} processes x {threads} Rust threads'))
     backend_results=[]
@@ -611,11 +611,11 @@ def execute_work(args, out, work):
             if extra:env['PYTHONPATH']=extra+os.pathsep+env.get('PYTHONPATH','')
             gpu_log = mdir/'gpu.log'
             try:
-                with gpu_log.open('w') as log:run([interpreter,Path(__file__).with_name('tc_tracks_gpu.py'),req],env=env,stdout=log,stderr=subprocess.STDOUT)
+                with gpu_log.open('w', encoding="utf-8") as log:run([interpreter,Path(__file__).with_name('tc_tracks_gpu.py'),req],env=env,stdout=log,stderr=subprocess.STDOUT)
             except subprocess.CalledProcessError as error:
                 raise ValueError(f'{args.backend} tracker exited {error.returncode}; log {gpu_log}\n'
-                                 + gpu_log.read_text(errors='replace')[-4000:]) from error
-            backend_results.append(json.loads(result.read_text()))
+                                 + gpu_log.read_text(errors='replace', encoding="utf-8")[-4000:]) from error
+            backend_results.append(json.loads(result.read_text(encoding="utf-8")))
     tracks=[t for r in backend_results for t in r['tracks']]
     for r in backend_results:stages.extend(r['stages'])
     if config.get('center_refinement'):
@@ -663,7 +663,7 @@ def execute_work(args, out, work):
         from gpuwm.rustwx import renderer_env
         start=time.monotonic()
         run([binary('rw_wrfbatch'),'--tc-track-landfalls',out/'tracks.json',out/'landfalls.json'],env=renderer_env())
-        landfalls=json.loads((out/'landfalls.json').read_text())
+        landfalls=json.loads((out/'landfalls.json').read_text(encoding="utf-8"))
         comparisons=[]
         for b in document['best_track']['fixes']:
             if 'landfall' not in b['flags']:continue

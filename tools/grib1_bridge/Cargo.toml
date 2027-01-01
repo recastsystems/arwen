@@ -10,6 +10,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false }
 # jpeg2000 (GRIB2 DRT 5.40) is ON: several agencies pack operational
 # GRIB2 with it -- every RAP/NAM AWIPS-grid Lambert product and MSC

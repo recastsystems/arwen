@@ -18,6 +18,7 @@ from gpuwm.core.ad_seams import seam as _ad_seam
 from gpuwm.core.column_schemes import COLUMN_SCHEMES
 
 import math
+import os
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from functools import lru_cache
@@ -533,6 +534,22 @@ def _slot_dtype(slot: str) -> np.dtype:
     return np.dtype(np.int32 if slot in COUNTERS else np.float32)
 
 
+#: "1": a domain without map factors runs the kernels of one that has them.
+FLAT_FAST_ENV = "GPUWM_FLAT_FAST"
+
+
+def flat_runs_mapped(cfg) -> bool:
+    """Whether a flat domain is stepped as a mapped one with factors of one and its own (or no) rotation.
+
+    The joined kernels of a step are written for domains with map factors, which every forecast on a map has.  A made-up
+    world has none, and by its flags it takes the ordinary kernels.  Its factors are arrays of ones anyway, so the joined
+    kernels compute the same thing; the order of a few operations differs, and with it the last digits.  Off by default
+    for that reason, and only for edges those kernels are written for.
+    """
+    return os.environ.get(FLAT_FAST_ENV, "").strip().lower() in ("1", "true", "yes", "on") and bool(
+        cfg.specified or cfg.nested) and not (cfg.open_x or cfg.open_y)
+
+
 class DomainState:
     """All prognostic, diagnostic, and reference arrays for one domain.
 
@@ -540,6 +557,8 @@ class DomainState:
     CuPy; NumPy states are not valid inputs to the CUDA forecast integrator.
     """
 
+    _flat_runs_mapped = False
+    _flat_world = True
     _tslist_output = None
     _tslist_resume = None
 
@@ -804,15 +823,15 @@ class DomainState:
                     setattr(self, f"{name}0",
                             rebuilt(f"{name}0", nz, ny, nx))
             elif cfg.mp_physics == 30:
-                from gpuwm.core.fast_sbm_contract import (BIN_SPECIES,EXTRA_SPECIES,
-                                                         NUMBER_SPECIES)
+                from gpuwm.core.fast_sbm_contract import BIN_SPECIES,NUMBER_SPECIES
+                from gpuwm.core.fast_sbm_groups import saved_species
                 self.fast_sbm_bins=zeros(len(BIN_SPECIES),nz,ny,nx)
                 for index,name in enumerate(BIN_SPECIES):
                     setattr(self,name,self.fast_sbm_bins[index])
                 for name in ("qi","qs","qg",*NUMBER_SPECIES,"th_old","qv_old",
                              "effc","effi","effs"):
                     setattr(self,name,zeros(nz,ny,nx))
-                for name in EXTRA_SPECIES:
+                for name in saved_species(cfg):
                     setattr(self,name+"0",rebuilt(name+"0",nz,ny,nx))
                 self.effc.fill(DTYPE(10.)); self.effi.fill(DTYPE(25.)); self.effs.fill(DTYPE(50.))
             elif cfg.mp_physics == 2:
@@ -1319,9 +1338,9 @@ class DomainState:
         self.sina = zeros(ny, nx)
         self.cosa = xp.ones((ny, nx), dtype=np.float32)
         #: any map factor != 1 (selects the msf-weighted flux forms).
-        self.has_msf = False
+        self.has_msf = self._flat_runs_mapped = flat_runs_mapped(cfg)
         #: has_msf or any f/e != 0 (gates the Coriolis+curvature kernel).
-        self.rotational = False
+        self.rotational = self._flat_runs_mapped
 
         # Phase 3 Task 8: optional setup-time lateral forcing and model
         # clock.  The object is deliberately untyped here to avoid making
@@ -1615,8 +1634,11 @@ class DomainState:
             return any(field_formula.count("field != value", field=getattr(self, name), value=value) if xp is np
                        else bool((getattr(self, name) != value).any()) for name in names)
 
-        self.has_msf = other_than(1.0, "msft", "msfu", "msfv", "msfv_inv")
-        self.rotational = self.has_msf or other_than(0.0, "f", "e")
+        mapped, turns = other_than(1.0, "msft", "msfu", "msfv", "msfv_inv"), other_than(0.0, "f", "e")
+        #: No map factors and no rotation in the arrays themselves, whatever kernels the domain takes.
+        self._flat_world = not (mapped or turns)
+        self.has_msf = self._flat_runs_mapped or mapped
+        self.rotational = self.has_msf or turns
 
     def transient_block(self):
         """The device bytes scheme-local workspaces of disjoint lifetimes

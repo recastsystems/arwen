@@ -27,6 +27,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import requires_cupy
 
 ROOT = Path(__file__).resolve().parents[1]
 SINGLE = ROOT / "gpuwm" / "prepared_single_domain_forecast.py"
@@ -112,6 +113,7 @@ def test_the_run_reports_the_physics_the_filter_left():
 ACTED_ON_IN_SHARED_CODE = {
     "bldt": ("gpuwm/core/physics.py", "PhysicsDriver's STEPBL calendar; runtime's read is the retired compatibility integrator"),
     "diff_opt": ("gpuwm/core/dycore.py", "the diffusion option; the tree runner's read is a nest born mid-run"),
+    "column_chunk_by": ("gpuwm/core/streaming.py", "radiation_pieces_that_run, which every runner calls; the tree runner's read hands its answer to the preparation of the nests"),
     "polar": ("gpuwm/core/dycore.py", "the polar boundary; the tree runner's read is a nest born mid-run"),
     "sst_update": ("gpuwm/core/physics.py", "the surface update; the tree runner's read binds each domain's records"),
     "surface_analysis": ("gpuwm/core/physics.py", "the records of the surface update; the tree runner's read is a nest that brings its own"),
@@ -143,7 +145,7 @@ ACTED_ON_IN_SHARED_CODE = {
 # Options with no meaning on a one-domain run: nests, their birth, motion,
 # feedback and smoothing.
 NEST_ONLY = {
-    "nest_microphysics_transition", "relocation", "smooth_option", "follow",
+    "nest_microphysics_transition", "nest_storm_start", "relocation", "smooth_option", "follow",
     "spawn", "retire", "chem_sets", "blend_width", "smooth_cg_topo",
     "end_time",         # refused by name on the main domain (gpuwm/experiment.py): the run ends with it
 }
@@ -493,6 +495,7 @@ def test_the_radiation_calendar_reads_a_time_before_the_start():
         wrf_calendar_scalars(start, float("nan"))
 
 
+@requires_cupy
 @pytest.mark.parametrize("rdlai2d", [True, False])
 def test_a_filter_phase_keeps_the_seeded_leaf_area(monkeypatch, rdlai2d):
     """phy_init at a DFI phase keeps RUC's seeded LAI under rdlai2d.

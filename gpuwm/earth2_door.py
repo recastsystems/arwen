@@ -186,7 +186,7 @@ def load_spec(path):
     import jsonschema
     spec = json.loads(Path(path).read_text(encoding="utf-8"))
     try:
-        jsonschema.Draft202012Validator(json.loads(SCHEMA_FILE.read_text())).validate(spec)
+        jsonschema.Draft202012Validator(json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))).validate(spec)
     except jsonschema.ValidationError as error:
         raise ValueError(f"Invalid JobSpec at {'.'.join(map(str, error.path))}: {error.message}") from None
     options = {k: spec[k] for k in ("model", "cycle", "hours", "ic_source", "storm", "nest_km", "area", "diagnose", "export")}

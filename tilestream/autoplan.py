@@ -1486,8 +1486,12 @@ def _balanced_axes(n, halo, band, limit):
             yield tile, count, _spec.balanced_window(n, count, halo)
 
 
-def _window_shapes(cfg, halo, max_redundancy, align_writeback=False):
-    """Clamped edges only. Keep the entire dependency cone at every seam.
+#: How many windows the search by expected time looks at first, and then, as far as they could still win.
+WINDOWS, MANY_WINDOWS = (2, 32), (33, 1024)
+
+
+def _window_shapes(cfg, halo, max_redundancy, align_writeback=False, counts=WINDOWS):
+    """Clamped edges only. Keep the entire dependency cone at every seam. ``counts``: the fewest and the most windows.
 
     On a balanced axis the first internal window begins at
     floor((n - 2 * halo) / count). The same bound at the other end
@@ -1495,24 +1499,43 @@ def _window_shapes(cfg, halo, max_redundancy, align_writeback=False):
     to win a memory or time comparison.
     """
     nx, ny = int(cfg.nx), int(cfg.ny)
-    band = max(1, edge_band(cfg))
-    # Bound the extra search. The exact ring construction is quadratic
-    # in tile count. The general host-store planner remains available
+    band = max(1, edge_band(cfg, halo))
+    # Bound the extra search. The general host-store planner remains available
     # when this many windows cannot hold a device or host candidate.
-    for tx, ax, wx in _balanced_axes(nx, halo, band, 32):
+    fewest, most = counts
+    for tx, ax, wx in _balanced_axes(nx, halo, band, most):
         if align_writeback:
             # Rounding an interior cut can move it eight cells toward
             # either forced margin. Keep those margins entirely owned.
             if ax > 1 and (nx - 2 * halo) // ax < max(32, band + 8):
                 continue
             wx = _spec.aligned_window_x(nx, ax, halo)
-        for ty, ay, wy in _balanced_axes(ny, halo, band, 32 // ax):
+        for ty, ay, wy in _balanced_axes(ny, halo, band, most // ax):
             count = ax * ay
-            if count < 2:
+            if count < fewest:
                 continue
             red = count * wx * wy / (nx * ny)
             if max_redundancy is False or red <= max_redundancy:
                 yield tx, ty, ax, ay, wx, wy, halo, red
+
+
+def _fewest_rows(layouts, holds, may_win=lambda buffers, shape: True):
+    """Of ``layouts``, ``(buffers, shape)``, with as many buffers and columns the one with the fewest rows ``holds`` says yes
+    to, and one row more, as far as they ``may_win``.
+
+    Hundreds of layouts have more than 32 windows and every price takes milliseconds. More rows hold less and take longer,
+    so the first number that fits is found by halving, below the first that is too slow whatever it holds.
+    """
+    alike: dict[tuple[int, int], list] = {}
+    for buffers, shape in layouts:
+        alike.setdefault((buffers, shape[2]), []).append(shape)
+    for (buffers, _), same in alike.items():
+        same = sorted((shape for shape in same if may_win(buffers, shape)), key=lambda shape: shape[3])
+        low, high = 0, len(same)
+        while low < high:
+            middle = (low + high) // 2
+            low, high = (low, middle) if holds(buffers, same[middle]) else (middle + 1, high)
+        yield from ((buffers, shape) for shape in same[low:low + 2])
 
 
 def smallest_legal_window(cfg, halo, *, balanced, aligned=False, limit=False):
@@ -1522,7 +1545,7 @@ def smallest_legal_window(cfg, halo, *, balanced, aligned=False, limit=False):
     footprint as well. They give the edge windows the outer margins, so their windows can be narrower than those of
     equal tiles, whose counts come back as None.
     """
-    band = edge_band(cfg)
+    band = edge_band(cfg, halo)
     px, py = is_periodic_x(cfg), is_periodic_y(cfg)
     equal = (_smallest_legal_tile(int(cfg.nx), halo, px, band, 16 if aligned else 1) + 2 * halo,
              _smallest_legal_tile(int(cfg.ny), halo, py, band) + 2 * halo)
@@ -2026,7 +2049,7 @@ def with_mynn_width(fp, width):
 
 
 def fill_room(cfg, specs, nbuffers, price_of, budget, step_ms, edges_of, *, carriers, walks=((None, 0.),),
-              margin=CARD_HOME_MARGIN, limit=float("inf")):
+              margin=CARD_HOME_MARGIN, limit=float("inf"), retain_fields=True):
     """What the card memory beside a layout's windows is spent on, or None where the windows alone do not fit.
 
     A step is at least what it takes when nothing is moved, so the ways are asked for their price from the shortest on
@@ -2053,7 +2076,7 @@ def fill_room(cfg, specs, nbuffers, price_of, budget, step_ms, edges_of, *, carr
         if found is None:
             found = card_home.ledger(cfg, specs, nbuffers, **carriers)
             moved = card_home.fit(found)
-        kept = card_home.fit(found, max(0, int(budget - price - margin)))
+        kept = card_home.fit(found, max(0, int(budget - price - margin)) if retain_fields else 0)
         ms = step_ms(moved.up_bytes - kept.up_bytes, moved.down_bytes - kept.down_bytes,
                      kept.up_bytes + kept.down_bytes, lost) + edges.step_ms
         scored[n] = ms, price + kept.vram_bytes, edges, kept, width
@@ -2118,10 +2141,32 @@ def any_fitting_windows():
         _ANY_WINDOWS.reset(token)
 
 
+def cards_host_arena(cfg, specs, cards, nbuffers, store):
+    """The shared halo and private upload bytes of this exact worker layout."""
+    from math import ceil
+    from tilestream.card_ring import ordered_specs
+    from tilestream.hoststore import pool_rounded_bytes
+
+    ordered, ahead = ordered_specs(specs, cards, nbuffers)
+    cells = max(card_home.ring_cells(tuple(ordered), ahead).values())
+    arena = ceil(1.05 * store * cells / (int(cfg.nx) * int(cfg.ny)))
+    slots = 0
+    if cfg.specified and nbuffers < len(specs):
+        size = edge_store.window_bytes(cfg, max(s.cnx for s in specs), max(s.cny for s in specs), (2, 2))
+        slots = pool_rounded_bytes(size) * min(len(specs), cards * nbuffers)
+    return arena, slots
+
+
 def balanced_root_plan(cfg, options, machine, fp, halo, host_need=None):
     """Rank clamped roots by time and price the winners at their real shapes.
 
     ``host_need(store, arena)`` is the main memory the run holds with them (gpuwm.core.streaming.root_host_need).
+
+    THE BREAKAGE: the ranking ended at 32 windows (:data:`WINDOWS`). Behind it :func:`search` weighs equal tiles by the
+    cells they compute and one flat gain for a second buffer. 1156 x 924 x 200 with Grell-Freitas took 56 tiles on a 32 GB
+    card and 180 with 0.5 GiB more, 1.29 times the cells; 600 x 600 x 129 took 117 tiles at 4,000 MiB, where 72 balanced
+    windows fit, and was refused at 3,500, which hold 162. Asked only where no 32 windows fit, the others left a jump
+    there: 1156 x 924 x 200 in 88 windows with two buffers, and with 0.2 GiB more in 32 with one, a step 1.29 times as long.
     """
     from itertools import product
     from math import ceil
@@ -2138,28 +2183,24 @@ def balanced_root_plan(cfg, options, machine, fp, halo, host_need=None):
         return None
     limit = options.max_redundancy
     rates = _transfer_rates(machine, cfg.nx, halo, fp.align_writeback)
-    shapes = _window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit,
-                            fp.align_writeback)
     # Every fitting layout is scored with what the room beside it holds: few large windows, or smaller ones and a home
     # of the busiest carriers on the card. Solving alone bounds a score from below, so the search ends early.
     window = _root_window_ms(cfg, rates)
-    candidates = sorted(((_root_solve_ms(shape, cfg.nz, rates) + shape[2] * shape[3] * window)
-                         * (SIDE_BY_SIDE if nb == 2 else 1), nb, shape) for shape in shapes for nb in (1, 2))
     carriers = busy_fields(cfg)
     from gpuwm.core.root_tile_price import listed
+    from tilestream.rings import seam_cells
     margin = 0 if getattr(model, "root_route", False) and listed(model) else CARD_HOME_MARGIN
     fitting, too_large = [], []
+    cards = getattr(options, "stream_cards", 1)
 
     def rank(plan):
         """What a plan is compared by: two buffers have to win clearly, their time is estimated less closely."""
         return plan["detail"]["predicted_ms"] * (TWO_BUFFER_LEAD if plan["nbuffers"] == 2 else 1.)
 
-    def planned(nb, shape, bound=None):
-        """The plan of one layout, ``None`` where it does not fit, ranks at ``bound`` ms or more, or, without one, clearly
-        behind a layout that was found."""
-        tx, ty, ax, ay, wx, wy, h, red = shape
-        if any(nb >= b and wx >= x and wy >= y for b, x, y in too_large):
-            return None
+    def least(nb, shape):
+        """The walks of one layout, the narrowest of them, its price by the way of the edge data and the walk, the budget,
+        and whether the card holds it at all."""
+        wx, wy = shape[4:6]
         priced = double if nb == 2 or getattr(model, "root_route", False) else fp
         budget = budget_for(machine, priced)
 
@@ -2168,29 +2209,62 @@ def balanced_root_plan(cfg, options, machine, fp, halo, host_need=None):
             sized = with_gf_blocks(with_mynn_width(with_edge_way(priced, way), width), blocks)
             return ceil(sized.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
 
-        def step_ms(up, down, on_card, takes):
-            lost, longer = takes
-            return _root_host_ms(shape, cfg.nz, nb, up, down, rates, on_card, lost, window + longer)
-
         # Every width of MYNN's walk with every number of blocks for Grell-Freitas.
         walks = [((width, blocks), (lost, longer)) for (width, lost), (blocks, longer) in product(
             mynn_walks(cfg, wx * wy, _processors(fp), nb), gf_walks(cfg, model, wx * wy, _processors(fp)))]
         # The narrowest walk with the fewest blocks and no edge data on the card holds least: where it does not fit no
         # way does.
         narrowest = min(walks, key=lambda walk: (walk[0][0] or 0, walk[0][1] or 0))
-        if price_of(edge_store.SENT, narrowest[0]) > budget:
+        return walks, narrowest, price_of, budget, price_of(edge_store.SENT, narrowest[0]) <= budget
+
+    def in_main_memory(cells):
+        """The bytes of a ring of so many cells a level, ``None`` where main memory does not hold them beside the store."""
+        ring = ceil(store * 1.05 * cells / (cfg.nx * cfg.ny))
+        return ring if (store + ring if host_need is None else host_need(store, ring)) <= machine.host_budget_bytes else None
+
+    def planned(nb, shape, bound=None):
+        """The plan of one layout, ``None`` where it does not fit, ranks at ``bound`` ms or more, or, without one, clearly
+        behind a layout that was found."""
+        tx, ty, ax, ay, wx, wy, h, red = shape
+        if any(nb >= b and wx >= x and wy >= y for b, x, y in too_large):
+            return None
+        # The seams bound the ring from below.  THE BREAKAGE: where main memory held none of them, the exact rings of 3,389
+        # layouts were worked out, 143 s, and ``gpuwm domain --tiles auto`` asks for dozens of sizes.
+        if cards == 1 and in_main_memory(seam_cells(cfg.nx, cfg.ny, tx, ty, h, fp.align_writeback, nb - 1)) is None:
+            return None
+        walks, narrowest, price_of, budget, holds = least(nb, shape)
+        if not holds:
             too_large.append((nb, wx, wy))
             return None
+
+        # Equal compute windows: the last partial set costs a full turn on
+        # its busiest worker. Keep all bounds in whole-sweep units.
+        imbalance = cards * ceil(ax * ay / cards) / (ax * ay)
+
+        def step_ms(up, down, on_card, takes):
+            lost, longer = takes
+            return imbalance * _root_host_ms(shape, cfg.nz, nb, up, down, rates, on_card, lost, window + longer)
+
         specs = _host_tile_specs(cfg, tx, ty, h, fp.align_writeback)
-        ring = ceil(store * 1.05 * max(card_home.ring_cells(tuple(specs), nb - 1).values()) / (cfg.nx * cfg.ny))
-        if (store + ring if host_need is None else host_need(store, ring)) > machine.host_budget_bytes:
-            return None
+        ways = edge_store.choices(cfg, shape, nb, rates)
+        if cards > 1:
+            # A device cannot use another device's cached edge tables.
+            ways = [way for way in ways if way.way == edge_store.SENT]
+            ring, slots = cards_host_arena(cfg, specs, cards, nb, store)
+            need = store + ring + slots if host_need is None else host_need(store, ring + slots)
+            if need > machine.host_budget_bytes:
+                return None
+        else:
+            ring = in_main_memory(max(card_home.ring_cells(tuple(specs), nb - 1).values()))
+            if ring is None:
+                return None
         if _ANY_WINDOWS.get():
             walks = [narrowest]
         lead = TWO_BUFFER_LEAD if nb == 2 else 1.
         behind = TIED * min(map(rank, fitting)) if fitting and bound is None else float("inf")
-        found = fill_room(cfg, specs, nb, price_of, budget, step_ms, edge_store.choices(cfg, shape, nb, rates),
-                          carriers=carriers, walks=walks, margin=margin, limit=behind / lead * (1 + 1e-9))
+        found = fill_room(cfg, specs, nb, price_of, budget, step_ms, ways,
+                          carriers=carriers, walks=walks, margin=margin,
+                          retain_fields=cards == 1, limit=behind / lead * (1 + 1e-9))
         if not found or found[0] * lead > behind:
             return None
         ms, held, edges, kept, (width, blocks) = found
@@ -2209,18 +2283,43 @@ def balanced_root_plan(cfg, options, machine, fp, halo, host_need=None):
                         **({"card_margin_bytes": margin} if margin and kept.names else {}),
                         edge_data=edges.way, forcing_bank_bytes=edges.card_bytes))
 
-    if _ANY_WINDOWS.get():
-        smallest_first = sorted(((nb, shape) for _, nb, shape in candidates), key=lambda row: (row[0], row[1][4] * row[1][5]))
-        return next(filter(None, (planned(nb, shape) for nb, shape in smallest_first)), None)
-    for least, nb, shape in candidates:
-        if fitting and least > TIED * min(map(rank, fitting)):
-            break
-        plan = planned(nb, shape)
-        if plan:
-            fitting.append(plan)
+    def solving_ms(nb, shape):
+        """What a layout takes at least."""
+        return ((_root_solve_ms(shape, cfg.nz, rates) + shape[2] * shape[3] * window)
+                * (SIDE_BY_SIDE if nb == 2 else 1))
+
+    every, few_fit = [], None
+    for counts in (WINDOWS, MANY_WINDOWS):
+        # Keep the next gather in flight on each card. The general planner
+        # can still use one buffer when no such balanced layout fits.
+        layouts = [(nb, shape) for shape in _window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit,
+                                                           fp.align_writeback, counts)
+                   if cards == 1 or shape[2] * shape[3] >= 2 * cards
+                   for nb in ((1, 2) if cards == 1 else (2,))]
+        every += layouts
+        if _ANY_WINDOWS.get():
+            smallest_first = sorted(layouts, key=lambda row: (row[0], row[1][4] * row[1][5]))
+            found = next(filter(None, (planned(nb, shape) for nb, shape in smallest_first)), None)
+            if found:
+                return found
+            continue
+        asked = layouts
+        if counts != WINDOWS:
+            few_fit = bool(fitting)
+            most = TIED * min(map(rank, fitting), default=float("inf"))
+            asked = _fewest_rows(layouts, lambda nb, shape: least(nb, shape)[-1],
+                                 lambda nb, shape: solving_ms(nb, shape) * (TWO_BUFFER_LEAD if nb == 2 else 1.) <= most)
+        for solving, nb, shape in sorted((solving_ms(nb, shape), nb, shape) for nb, shape in asked):
+            if fitting and solving > TIED * min(map(rank, fitting)):
+                break
+            plan = planned(nb, shape)
+            if plan:
+                fitting.append(plan)
     near = TIED * min(map(rank, fitting), default=0.)
     best = min((plan for plan in fitting if rank(plan) <= near),
                key=lambda plan: (plan["ntiles"], plan["resident_bytes"]), default=None)
+    if best and not few_fit:
+        best["detail"]["more_windows_needed"] = True
     # The windows of this domain's last start stay while they are as good: their kernels are there.
     from tilestream import last_layout
     if best and getattr(machine, "probe_device", None) is not None:
@@ -2232,11 +2331,14 @@ def balanced_root_plan(cfg, options, machine, fp, halo, host_need=None):
             best["detail"]["copy_rates_note"] = "; ".join(filter(None, said))
     name = best and not (best["detail"].get("copy_rates_note") and low) and last_layout.key(cfg, options, machine, halo)
     if name:
-        here = {(nb, shape[0], shape[1]): (nb, shape) for _, nb, shape in candidates}
+        if cards > 1:
+            name += f" over {cards} cards"
+        here = {(nb, shape[0], shape[1]): (nb, shape) for nb, shape in every}
         for layout in last_layout.last(name, machine.vram_bytes):
             again = layout in here and planned(*here[layout], last_layout.KEEP * rank(best))
             if again:
-                again["detail"].update({k: v for k, v in best["detail"].items() if k == "copy_rates_note"},
+                again["detail"].update({k: v for k, v in best["detail"].items()
+                                        if k in ("copy_rates_note", "more_windows_needed")},
                                        windows_of_last_start=True)
                 best = again
                 break
@@ -2254,7 +2356,6 @@ def least_root_memory(cfg, options, machine, fp, halo, host_need=None):
     from dataclasses import replace
     from itertools import product
     from math import ceil
-    from tilestream.rings import build_ring_plan
 
     model = fp.prepared_memory
     if not model or model.snapshot_road:
@@ -2274,12 +2375,13 @@ def least_root_memory(cfg, options, machine, fp, halo, host_need=None):
                 edge_store.choices(cfg, shape, 1, rates)))
 
     def in_main_memory(shape):
-        arena = build_ring_plan(_host_tile_specs(cfg, shape[0], shape[1], halo, fp.align_writeback), prefetch_depth=0)
-        ring = ceil(store * 1.05 * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
+        specs = _host_tile_specs(cfg, shape[0], shape[1], halo, fp.align_writeback)
+        ring = ceil(store * 1.05 * max(card_home.ring_cells(tuple(specs), 0).values()) / (cfg.nx * cfg.ny))
         return (store + ring if host_need is None else host_need(store, ring)) <= machine.host_budget_bytes
 
-    shapes = sorted(_window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit, fp.align_writeback),
-                    key=lambda shape: shape[4] * shape[5])
+    shapes = sorted((shape for counts in (WINDOWS, MANY_WINDOWS) for shape in _window_shapes(
+        cfg, halo, MAX_REDUNDANCY if limit is None else limit, fp.align_writeback, counts)),
+        key=lambda shape: shape[4] * shape[5])
     # A wider window of fewer cells can hold a little more than a square one: the smallest few are priced.
     fitting = [shape for shape in shapes[:12] if in_main_memory(shape)]
     if not fitting:
@@ -2959,7 +3061,7 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     halo = _harness.halo_radius(cfg)
     if minimum_halo is not None:
         halo = max(halo, int(minimum_halo))
-    band = edge_band(cfg)
+    band = edge_band(cfg, halo)
     # PER AXIS.  ``open_x`` alone leaves y wrapping, and a plan that clamps
     # a wrapping axis corrupts its two boundary tile rows -- see
     # :func:`is_periodic`.
@@ -3192,7 +3294,7 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                   f"{wnx} x {wny} x {nz}")
         zone = (f" (every seam at least zone + halo = {band + halo} cells "
                 f"from a forced edge or no more than the halo's {halo} "
-                f"cells from it, for the {band}-cell relaxation zone)"
+                f"cells from it, for the {band}-cell zone at its edges)"
                 if band > 0 else "")
         build = None if least.released_child is None else least.released_child.build_card_bytes()
         costs = (f"one buffer of it already costs {floor / GIB:.2f} GiB"
@@ -3553,7 +3655,7 @@ def _too_small_to_tile_message(nx: int, ny: int, halo: int, periodic_x: bool,
         # own, within the halo of its interior, runs unrelaxed and the
         # tiled run stops matching the resident one.
         zone = (f"  The domain is boundary-forced with a {band}-cell "
-                f"relaxation zone, and every seam has to sit at least "
+                f"zone at its edges, and every seam has to sit at least "
                 f"zone + halo = {band + halo} cells from a forced edge or "
                 f"no more than the halo's {halo} cells from it, or the "
                 f"tile beside it would run zone cells with no "

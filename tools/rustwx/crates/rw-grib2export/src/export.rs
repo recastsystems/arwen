@@ -9,7 +9,7 @@ use std::time::Instant;
 use chrono::NaiveDateTime;
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use wx_core::grib2::{Grib2Writer, GridDefinition, MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
+use wx_core::grib2::{GridDefinition, MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
 
 use rw_mlexport::inputs::{self, Candidate};
 use rw_mlexport::{times, zipout};
@@ -84,6 +84,40 @@ pub(crate) struct Planes {
     /// The shared column state (Group A), kept for profiles that derive
     /// more from it (the RRFS field set, `crate::rrfs_upp`).
     pub(crate) state: Option<rw_post::state::ColumnState>,
+    /// What the parcels of a fine grid start from; `None` on every other grid.
+    pub(crate) parcels: Option<ParcelStart>,
+}
+
+/// The pressures the parcels of a fine grid start from, in place of PSFC and what is made of it.
+pub(crate) struct ParcelStart {
+    /// At the ground ([`ground_pressure`]).
+    pub(crate) ground: Vec<f32>,
+    /// 2 m above it.
+    pub(crate) shelter: Vec<f32>,
+    /// At the layers' interfaces, read from the levels' own pressures: an LCL's height is found between them.
+    faces: Vec<f32>,
+}
+
+impl ParcelStart {
+    /// `None` on a grid whose parcels start from PSFC ([`rw_mpas::mslp::starts_from_lowest_level`]).
+    fn on_a_fine_grid(st: &rw_post::state::ColumnState, ground: &[f32], psfc: &[f32], shelter: &[f32], dx: f64) -> Option<Self> {
+        use rw_post::state::{InterfaceState, MassState};
+        if !rw_mpas::mslp::starts_from_lowest_level(dx) {
+            return None;
+        }
+        let n = st.shape.ncell();
+        let (p, z, at) = (st.mass_slot(MassState::PFull), st.mass_slot(MassState::ZMass), st.interface_slot(InterfaceState::ZInt));
+        let mut faces = st.interface_slot(InterfaceState::PInt).to_vec();
+        faces[..n].copy_from_slice(ground);
+        faces[n..st.shape.nz * n].par_iter_mut().enumerate().for_each(|(below, face)| {
+            let above = below + n;
+            let (z0, z1) = (f64::from(z[below]), f64::from(z[above]));
+            let (l0, l1) = (f64::from(p[below]).ln(), f64::from(p[above]).ln());
+            *face = (l0 + (f64::from(at[above]) - z0) / (z1 - z0) * (l1 - l0)).exp() as f32;
+        });
+        let shelter = shelter.iter().zip(ground.iter().zip(psfc)).map(|(s, (g, w))| s * (g / w)).collect();
+        Some(Self { ground: ground.to_vec(), shelter, faces })
+    }
 }
 
 pub(crate) fn utc(seconds: i64) -> Result<NaiveDateTime> {
@@ -318,8 +352,9 @@ impl Devices {
         match self.opened.as_ref().unwrap() {
             Ok(g) => {
                 if self.choice == PostDevice::Auto {
-                    // State plus the largest group's working set, with margin.
-                    let need = rw_post::gpu::GpuPost::state_bytes(shape) * 2 + (512 << 20);
+                    // Column groups run in strips. Membrane smoothing still
+                    // requires at least one complete horizontal pyramid.
+                    let need = rw_post::tiles::BYTES.max(40 * shape.ncell()) + (512 << 20);
                     match g.memory() {
                         Ok((free, _)) if free >= need => Ok(Some(g)),
                         _ => Ok(None),
@@ -353,6 +388,29 @@ fn rotate_pair(u: &mut [f32], v: &mut [f32], sina: &[f32], cosa: &[f32]) {
     }
 }
 
+/// The pressure at the ground (Pa) the sea-level reductions and the parcels start from, as the maps take it: on a fine grid (`dx` in
+/// metres, [`rw_mpas::mslp::starts_from_lowest_level`]) the lowest level's ([`rw_mpas::mslp::ground_pressure_pa`]), else
+/// the frame's surface pressure.
+fn ground_pressure(state: &rw_post::state::StateInputs, psfc: &[f32], dx: f64) -> Vec<f32> {
+    use rw_post::state::MassInput as I;
+    let n = state.shape.ncell();
+    if !rw_mpas::mslp::starts_from_lowest_level(dx) || ![I::P, I::PB, I::T].iter().all(|slot| state.has(*slot)) {
+        return psfc.to_vec();
+    }
+    let level = |slot: I| &state.mass[slot as usize * state.shape.mass_volume()..][..n];
+    let (p, pb, theta, qv) = (level(I::P), level(I::PB), level(I::T), level(I::QVapor));
+    let face = |c: usize| f64::from(state.ph[c]) + f64::from(state.phb[c]);
+    (0..n)
+        .into_par_iter()
+        .map(|c| {
+            let pressure = f64::from(p[c]) + f64::from(pb[c]);
+            let temperature = (f64::from(theta[c]) + 300.0) * (pressure / 100_000.0).powf(2.0 / 7.0);
+            let above = 0.5 * (face(n + c) - face(c)) / rw_mpas::mslp::G;
+            rw_mpas::mslp::ground_pressure_pa(pressure, temperature, f64::from(qv[c]), above).map_or(psfc[c], |v| v as f32)
+        })
+        .collect()
+}
+
 /// Compute every catalog plane of one frame.
 pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &FrameMeta) -> Result<Planes> {
     let t_read = Instant::now();
@@ -384,6 +442,7 @@ pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &
         frame.surface.set(rw_post::surface::SurfaceInput::Hgt, t);
         owned.vars.insert("HGT", t.clone());
     }
+    let ground = ground_pressure(&frame.state, owned.vars.get("PSFC").ok_or_else(|| refuse("PSFC is absent"))?, meta.projection.dx);
     let mut timings = BTreeMap::new();
     timings.insert("read", t_read.elapsed().as_secs_f64());
     let shape = frame.shape;
@@ -485,7 +544,9 @@ pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &
     let vertical_source = frame.coefficients.as_str().to_owned();
     let psfc = get("PSFC").ok_or_else(|| refuse("PSFC is absent"))?;
     let hgt = get("HGT").ok_or_else(|| refuse("HGT is absent"))?;
-    let bf = plev::frame::Frame::new(st, psfc, hgt, dx, pressure_source, &vertical_source);
+    // The sea-level pressures (MSLMA of both reductions) and the parcels start where the maps' do, on a fine grid from the
+    // lowest level's pressure at the ground.  Everything else of the frame keeps its PSFC.
+    let bf = plev::frame::Frame::new(st, &ground, hgt, dx, pressure_source, &vertical_source);
     let levels_pa: Vec<f64> = req.levels_pa();
     let t = Instant::now();
     let breq = plev::Request { levels_pa: levels_pa.clone(), device: device_for_groups, ordinal: 0 };
@@ -519,9 +580,10 @@ pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &
     let t = Instant::now();
     let q2 = get("Q2");
     let (u10s, v10s) = (get("U10"), get("V10"));
+    let parcels = ParcelStart::on_a_fine_grid(st, &ground, psfc, a.plane(SurfaceField::ShelterPressure), dx);
     match (q2, u10s, v10s) {
         (Some(q2), Some(u10s), Some(v10s)) => {
-            let cs = severe::ColumnState::from_shared(
+            let mut cs = severe::ColumnState::from_shared(
                 st,
                 hgt,
                 psfc,
@@ -531,6 +593,9 @@ pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &
                 u10s,
                 v10s,
             );
+            if let Some(start) = &parcels {
+                (cs.psfc, cs.p2, cs.p_int) = (&start.ground, &start.shelter, &start.faces);
+            }
             #[cfg(any(windows, target_os = "linux"))]
             let (c, cdev) = severe::compute_cyclonic(&cs, &meta.lat, gpu, device_for_groups).map_err(|e| fail(format!("group C: {e}")))?;
             #[cfg(not(any(windows, target_os = "linux")))]
@@ -639,6 +704,7 @@ pub(crate) fn compute(path: &Path, req: &Request, devices: &mut Devices, meta: &
         renderer_rows,
         renderer_kept,
         state: Some(a.state),
+        parcels,
     })
 }
 
@@ -667,18 +733,17 @@ pub struct Stat {
 
 /// One message.
 #[allow(clippy::too_many_arguments)]
-fn message(
+fn message<'a>(
     row: &Row,
     level_value: Option<f64>,
-    plane: &[f32],
+    plane: &'a [f32],
     grid: &GridDefinition,
     reference: NaiveDateTime,
     lead: (u8, u32),
     valid: NaiveDateTime,
     req: &Request,
     stat: Option<Stat>,
-) -> MessageBuilder {
-    let values: Vec<f64> = plane.iter().map(|&x| if x.is_finite() { f64::from(x) } else { f64::NAN }).collect();
+) -> MessageBuilder<&'a [f32]> {
     let accumulated = matches!(row.source, Source::Apcp | Source::SnowWater | Source::Snowfall);
     // Accumulation from the start: offset 0, length = the lead.
     let stat = stat.or(accumulated.then_some(Stat { process: 1, unit: lead.0, offset: 0, length: lead.1 }));
@@ -700,7 +765,7 @@ fn message(
     // Bit 5 of the resolution and component flags (code table 3.3): vector
     // components resolved relative to the grid (0x08) or to east/north.
     let flags = if req.winds == "grid" && !matches!(row.source, Source::WindHeight(..)) { 0x38 } else { 0x30 };
-    let mut m = MessageBuilder::new(row.discipline, values)
+    let mut m = MessageBuilder::from_f32(row.discipline, plane)
         .center(centre_for(row), 0)
         .generating_process_identifier(GENERATING_PROCESS_ID)
         .master_table_version(MASTER_TABLES)
@@ -725,21 +790,31 @@ fn message(
     m
 }
 
-pub(crate) fn encode(messages: Vec<MessageBuilder>) -> Result<Vec<u8>> {
-    let parts: Vec<std::result::Result<Vec<u8>, String>> =
-        messages.into_par_iter().map(|m| Grib2Writer::new().add_message(m).to_bytes()).collect();
-    let mut out = Vec::new();
-    for p in parts {
-        out.extend_from_slice(&p.map_err(|e| fail(format!("GRIB2 encoding: {e}")))?);
-    }
-    Ok(out)
+fn pack(messages: Vec<MessageBuilder<&[f32]>>) -> Result<Vec<Vec<u8>>> {
+    messages.into_par_iter()
+        .map(|m| m.to_bytes().map_err(|e| fail(format!("GRIB2 encoding: {e}"))))
+        .collect()
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+#[cfg(test)]
+fn encode(messages: Vec<MessageBuilder<&[f32]>>) -> Result<Vec<u8>> {
+    Ok(pack(messages)?.concat())
+}
+
+/// Keep the ordered, independently packed records through the write. A second
+/// contiguous file buffer would copy hundreds of megabytes per forecast hour.
+pub(crate) fn write_atomic<'a>(path: &Path, records: impl IntoIterator<Item = &'a Vec<u8>>) -> Result<u64> {
+    use std::io::Write;
     let tmp = path.with_extension("grib2.part");
-    std::fs::write(&tmp, bytes).map_err(|e| fail(format!("write {}: {e}", tmp.display())))?;
+    let mut file = std::fs::File::create(&tmp).map_err(|e| fail(format!("create {}: {e}", tmp.display())))?;
+    let mut bytes = 0;
+    for record in records {
+        file.write_all(record).map_err(|e| fail(format!("write {}: {e}", tmp.display())))?;
+        bytes += record.len() as u64;
+    }
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| fail(format!("rename {}: {e}", path.display())))?;
-    Ok(())
+    Ok(bytes)
 }
 
 fn row_json(r: &Row, level: Option<f64>) -> Value {
@@ -855,12 +930,12 @@ fn export_frame(
                 }
             }
         }
-        let bytes = encode(messages)?;
+        let records = pack(messages)?;
         let dest = req.out.join(format!("wrfsfc_{}_{}.grib2", meta.domain, stamp));
-        write_atomic(&dest, &bytes)?;
-        total += bytes.len() as u64;
-        emit(json!({"event": "file", "path": dest.display().to_string(), "fields": written.len(), "bytes": bytes.len()}));
-        files.push(json!({"path": dest.file_name().unwrap().to_string_lossy(), "kind": "surface", "bytes": bytes.len(), "fields": written}));
+        let bytes = write_atomic(&dest, &records)?;
+        total += bytes;
+        emit(json!({"event": "file", "path": dest.display().to_string(), "fields": written.len(), "bytes": bytes}));
+        files.push(json!({"path": dest.file_name().unwrap().to_string_lossy(), "kind": "surface", "bytes": bytes, "fields": written}));
     }
     if req.writes_pressure() {
         let mut messages = Vec::new();
@@ -880,12 +955,12 @@ fn export_frame(
                 written.push(row_json(r, Some(pa)));
             }
         }
-        let bytes = encode(messages)?;
+        let records = pack(messages)?;
         let dest = req.out.join(format!("wrfprs_{}_{}.grib2", meta.domain, stamp));
-        write_atomic(&dest, &bytes)?;
-        total += bytes.len() as u64;
-        emit(json!({"event": "file", "path": dest.display().to_string(), "fields": written.len(), "bytes": bytes.len()}));
-        files.push(json!({"path": dest.file_name().unwrap().to_string_lossy(), "kind": "pressure", "bytes": bytes.len(), "fields": written}));
+        let bytes = write_atomic(&dest, &records)?;
+        total += bytes;
+        emit(json!({"event": "file", "path": dest.display().to_string(), "fields": written.len(), "bytes": bytes}));
+        files.push(json!({"path": dest.file_name().unwrap().to_string_lossy(), "kind": "pressure", "bytes": bytes, "fields": written}));
     }
     let seconds = t0.elapsed().as_secs_f64();
     let record = json!({
@@ -1199,6 +1274,59 @@ mod tests {
         assert_eq!(lead(900).unwrap(), (0, 15));
         assert_eq!(lead(45).unwrap(), (13, 45));
         assert!(lead(-1).is_err());
+    }
+
+    /// THE BREAKAGE THIS PREVENTS: MSLMA started from PSFC, the weight of the column, 11 hPa off the pressure at the
+    /// ground in a storm on a 111 m grid.  On a fine grid it starts from the lowest level's pressure; at 2 km and
+    /// coarser, and in a frame without P and PB, from PSFC, word for word.
+    #[test]
+    fn the_sea_level_reductions_of_a_fine_grid_start_from_the_lowest_levels_pressure() {
+        use rw_post::state::{MassInput as I, Shape, StateInputs};
+        let shape = Shape { nx: 2, ny: 1, nz: 1 };
+        let mut mass = vec![0.0f32; I::COUNT * shape.mass_volume()];
+        let mut fill = |slot: I, values: [f32; 2]| mass[slot as usize * 2..][..2].copy_from_slice(&values);
+        fill(I::PB, [90_000.0, 90_000.0]);
+        fill(I::P, [150.0, -650.0]);
+        fill(I::T, [5.0, 5.0]);
+        let mut state = StateInputs {
+            shape,
+            mass,
+            present: 1 << I::P as u32 | 1 << I::PB as u32 | 1 << I::T as u32,
+            ph: vec![0.0; 4],
+            phb: vec![9_000.0, 9_000.0, 9_600.0, 9_600.0],
+            u_stag: Vec::new(),
+            v_stag: Vec::new(),
+            mu: Vec::new(),
+            mub: Vec::new(),
+            c3f: Vec::new(),
+            c4f: Vec::new(),
+            p_top: 5_000.0,
+        };
+        let weight = [90_470.0f32, 90_470.0];
+        for coarse in [2_000.0, 3_000.0, 0.0] {
+            assert_eq!(ground_pressure(&state, &weight, coarse), weight, "{coarse} m");
+        }
+        let got = ground_pressure(&state, &weight, 1_999.0);
+        // 300 m2/s2 above the ground, dry air at the level's own temperature, warmer by 6.5 K/km below it.
+        for (got, p) in got.iter().zip([90_150.0f64, 89_350.0]) {
+            let t = 305.0 * (p / 100_000.0).powf(2.0 / 7.0) + 0.00325 * 300.0 / 9.80665;
+            assert!((f64::from(*got) - p * (300.0 / (287.04 * t)).exp()).abs() < 0.05, "{got}");
+        }
+        state.present = 1 << I::T as u32;
+        assert_eq!(ground_pressure(&state, &weight, 111.0), weight);
+
+        // The parcels: on a fine grid from the ground's pressure, their LCL between interfaces read from the levels' own.
+        use rw_post::state::{ColumnState, InterfaceState, MassState};
+        let shape = Shape { nx: 1, ny: 1, nz: 2 };
+        let mut st = ColumnState { shape, mass: vec![0.0; MassState::COUNT * 2], interface: vec![0.0; 6] };
+        st.mass[MassState::PFull as usize * 2..][..2].copy_from_slice(&[96_000.0, 90_000.0]);
+        st.mass[MassState::ZMass as usize * 2..][..2].copy_from_slice(&[50.0, 550.0]);
+        st.interface.copy_from_slice(&[98_000.0, 95_000.0, 88_000.0, 0.0, 300.0, 800.0]);
+        assert!(ParcelStart::on_a_fine_grid(&st, &[98_000.0], &[98_000.0], &[97_976.0], 2_000.0).is_none());
+        let start = ParcelStart::on_a_fine_grid(&st, &[96_540.0], &[98_000.0], &[97_976.0], 111.0).unwrap();
+        assert_eq!((start.ground[0], start.faces[0], start.faces[2]), (96_540.0, 96_540.0, 88_000.0));
+        assert!((f64::from(start.faces[1]) - (96_000.0f64 * 90_000.0).sqrt()).abs() < 0.02, "{:?}", start.faces);
+        assert!((start.shelter[0] - 96_516.4).abs() < 0.05, "{:?}", start.shelter);
     }
 
     #[test]

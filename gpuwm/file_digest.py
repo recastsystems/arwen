@@ -36,7 +36,16 @@ _LIMIT = 4096
 
 def _state(path) -> tuple:
     st = os.stat(path)
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    # A new link can share the previous ctime on a coarse filesystem clock.
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+
+
+def path_state(path) -> tuple | None:
+    """Return the digest key for a read-ahead request, or None for a missing file."""
+    try:
+        return _state(path)
+    except OSError:
+        return None
 
 
 def _remember(before, value) -> None:
@@ -68,11 +77,17 @@ def known(path) -> str | None:
 
 def _hash(path, before, block_bytes) -> tuple[str, bool]:
     """``(digest, stable)``: the digest is remembered only when the file kept ``before`` throughout."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while block := stream.read(block_bytes):
-            digest.update(block)
-    value = digest.hexdigest()
+    # Use the same native reader as prefetch for a cache miss. Keep the
+    # metadata-only installation usable even before the bridges are installed.
+    from gpuwm.io import files_ahead
+    if files_ahead._library() is not None:
+        value = files_ahead.begin([path], threads=1)[0].sha256
+    else:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            while block := stream.read(block_bytes):
+                digest.update(block)
+        value = digest.hexdigest()
     stable = _state(path) == before
     if stable:
         with _LOCK:

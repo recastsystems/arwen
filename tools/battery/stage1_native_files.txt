@@ -1,24 +1,9 @@
-# Stage 1 files whose CPU rows require compiled native artifacts.
-# Linux runs every Stage 1 entry and builds the native libraries first.
-# Windows runs the remaining Stage 1 entries plus all publication/CI controls;
-# its separate native Rust job tests the declared Cargo packages on Windows.
-# This is a platform partition, not a skip budget. Every row must remain in
-# stage1_files.txt and in the Linux selection. Each row names its dependency.
+# Stage 1 files whose CPU rows require compiled native artifacts. Each row names its dependency.
+# Both hosted cpu legs build the native libraries first (.github/actions/build-native) and run every file here.
+# Stage 1 refuses to start on Linux when a file of this list is selected and no native is built.
 #
-# A native-dependent file missing from this list passes the private Linux
-# gate, where every native is built, and fails only on the public Windows
-# runner (public CI 37665304517 at 2.8.7: 81 failures and 19 errors in 12
-# files). The release battery catches that on Linux with
-#   python tools/battery/emulate_windows_cpu_partition.py --work-dir <scratch>/winpart
-# which runs the Windows selection of Stage 1 from a fresh clone and virtual
-# environment with every GPUWM_* variable cleared and HOME empty, so no
-# native artifact is reachable but the table fetcher (rw_fetch, built outside
-# the tree and named by GPUWM_RW_FETCH), the one native the Windows cpu job
-# builds, because every staged table is pin-checked through it. A row that
-# needs only rw_fetch therefore stays off this list and runs on Windows.
-# It is not a Stage 1 entry (it runs Stage 1);
-# the integrator runs it on the candidate beside the Stage 1 leg and requires
-# 0 failures.
+# A reason that begins with [linux only] keeps the file off the Windows leg: the hosted Windows runner's MinGW builds a
+# library that needs runtime DLLs Python does not search. Every row must remain in stage1_files.txt.
 
 tests/test_aer_opt2.py # rw_netcdf reads the aer_opt = 2 auxinput15 aerosol file.
 tests/test_analyzed_scalar_boundaries.py # rw_netcdf decodes analyzed NetCDF fields.
@@ -88,9 +73,9 @@ tests/test_noah_init_rust.py # gpuwm_preprocess_cpu executes Noah soil liquid-wa
 tests/test_obs_score_rust_parity.py # obs-score executes retained field/station scoring, exact reductions and missing-export refusals.
 tests/test_renderer_theme_sections.py # netcdf-writer writes the stored-plane section fixture and rw_wrfbatch proves section theme/default pixels at fixed and automatic size.
 tests/test_chem_source_cache_identity.py # gpuwm_preprocess_cpu executes real GRIB2 decoding and axis reads for cache authority and atomic publication controls.
-tests/test_urban_ucm_wrf461_parity.py # C++ compiles the shared-source SLUCM host twin against the original WRF column words.
-tests/test_urban_ucm_host.py # C++ compiles the shared-source SLUCM host twin against every WRF column variant.
-tests/test_urban_slucm_regime_wrf461.py # C++ compiles the shared-source SLUCM host twin for the WRF 4.6.1 regime columns.
+tests/test_urban_ucm_wrf461_parity.py # [linux only] C++ compiles the shared-source SLUCM host twin against the original WRF column words.
+tests/test_urban_ucm_host.py # [linux only] C++ compiles the shared-source SLUCM host twin against every WRF column variant.
+tests/test_urban_slucm_regime_wrf461.py # [linux only] C++ compiles the shared-source SLUCM host twin for the WRF 4.6.1 regime columns.
 tests/test_highres_urban_fraction.py # static-fields computes the land-cover area and URBPARM built-fraction product.
 tests/test_bnu_soil_geog.py # static-fields executes the baseline soil-category carrier.
 
@@ -136,7 +121,7 @@ tests/test_sfclayrev_wrf461_parity.py # compiled pinned WRF Fortran oracle
 tests/test_aerosol_fill_receipt.py # gpuwm_preprocess_cpu executes the bitmap and missing-value carrier.
 tests/test_ruc_layer_moisture_floor.py # static-fields executes the RUC soil-layer moisture floor.
 tests/test_terrain_autosmooth.py # static-fields executes the bounded terrain smoothing passes.
-tests/test_thompson_real_column_host_parity.py # C++ compiles the production Thompson source and its signed collision-pair probe.
+tests/test_thompson_real_column_host_parity.py # [linux only] C++ compiles the production Thompson source and its signed collision-pair probe.
 tests/test_ensemble_restart_roster.py # libnetcdf_writer saves and restores real Rust collector endpoint words.
 tests/test_enprod_v2_engine.py # rw_ensbatch reduces a go --members (v2) run folder and a member_NNN root alike.
 tests/test_render_olr_engine.py # rw_wrfbatch draws --products olr from a history's stored OLR plane.
@@ -156,135 +141,160 @@ tests/test_dfi_startup_contract.py # libarwen_dfi built from the checkout; the f
 tests/test_mix_full_fields_hrrr.py # rw_netcdf built from the checkout; the file refuses without it (3.0.8 sweep).
 tests/test_wrfinput_resume_generation.py # netcdf_writer built from the checkout; the file refuses without it (3.0.8 sweep).
 tests/test_wrfinput_soil_units.py # rw_netcdf built from the checkout; the file refuses without it (3.0.8 sweep).
-tests/test_nest_init.py  # needs gpuwm_preprocess_cpu and rw_netcdf, which the Windows cpu job does not build (15 Dec 2026)
-tests/test_source_hierarchy_projected_source.py  # needs gpuwm_preprocess_cpu, which the Windows cpu job does not build (15 Dec 2026)
+tests/test_nest_init.py # needs gpuwm_preprocess_cpu and rw_netcdf (15 Dec 2026)
+tests/test_source_hierarchy_projected_source.py # needs gpuwm_preprocess_cpu (15 Dec 2026)
 tests/test_tslist_bridge.py # gpuwm_tslist (tools/tslist_bridge) built from the checkout; the file refuses without it (3.0.8 sweep).
 tests/test_wrfout_identity_overlap.py # netcdf-writer writes and completes every wrfout these identity tests bind.
 tests/test_renderer_launchers.py # rw_ensbatch, rw_compare, rw_verify, rw_scorecard and rw_nowcast_frames run the rw_wrfbatch built beside them; rustc builds the stand-in renderer.
-tests/test_adapt_netcdf.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_analysis_bundle_memory.py  # needs libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_audit_acquisition_contract.py  # needs gfs_grib2_bridge, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_cc_qc.py  # needs librw_superob.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_chaos_envelope.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_child_nonfinite_capsule.py  # needs CuPy (the gpu extra), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_downscale_chain_settings.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_downscale_checkpoint_disk.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_downscale_les_regime.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_downscale_pricing.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_enprod.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_ensemble_collector_resume_async.py  # needs libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_ensemble_stamp_labels.py  # needs libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_era5_direct.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_field_metrics.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_fieldwise_snapshot_packing.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_final_digest_history_retention.py  # needs libnetcdf_writer.so and netcdf-writer, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_forecast_offset_init.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_frame_header_portable.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_highres_terrain_lattice.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_history_ledger.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_host_analysis.py  # needs gpuwm_analysis_binary_f64 and rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_hrrr_cycle_flag.py  # needs hrrr_grib2_bridge, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_hydro_world_door.py  # needs static-fields, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_initial_perturbation.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_landusef_rank_init.py  # needs static-fields, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_les_depth_to_card.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_dateline.py  # needs libstatic_fields.so and libgpuwm_preprocess_cpu, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_decode_window.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_landmask_netcdf.py  # needs rw_netcdf and rw_wps, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_multifile_netcdf.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_netcdf_cf.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_snapshot_packing.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_mapped_source.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_metem_differential.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_metem_rh_model_levels.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_moving_downscale.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_namelist_interval_seconds.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_native_level_output.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_netcdf_bridge_prefetch.py  # needs librw_superob.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_nssl1_wrfinput_ccn.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_nudging_prepared.py  # needs the Rust prepared-array writer, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_battery.py  # needs libobs_score.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_controls.py  # needs libobs_score.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_dealias.py  # needs librw_superob.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_dealias_region.py  # needs librw_superob.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_fss.py  # needs libobs_score.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_grid_writer.py  # needs librw_superob.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_radar_grid_build_multi.py  # needs librw_superob.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_scorecard_cli.py  # needs rw_scorecard and rw_verify, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_scorecard_native.py  # needs rw_scorecard and rw_verify, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_stations.py  # needs libobs_score.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_obs_t0_parity.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_offline_child_root_forcing.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_offline_child_stream.py  # needs CuPy (the gpu extra), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_offline_child_tiles.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_output_identity_recovery.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_p3_column_gate.py  # needs librw_p3.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_parent_strip.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_parent_strip_fingerprint.py  # needs rw_netcdf, as test_parent_strip.py does
-tests/test_prep_door_refusals.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_prepared_highres.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_prepared_surface_restore.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_prepared_water.py  # needs libgpuwm_preprocess_cpu and rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_preprocess_backend_default_reach.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_profiles.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_pwp_contract.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_regional_rain_gate.py  # needs libobs_score.so and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_render_history_selection.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_render_law_second_fallback.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_render_scratch_outside_delivery.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_render_storeless_families.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_resident_admission.py  # needs rw_netcdf and CuPy (the gpu extra), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_restart_render_context.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_rrtmgp_upstream_oracle.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_ruc_fractional_seaice_prep.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_runplan_restart_quiescence.py  # needs CuPy (the gpu extra), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_seaice_threshold_prep.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_setup_targets.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_slab_integration.py  # needs netcdf-writer and libgpuwm_preprocess_cpu, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_snapshot_lifetime.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_snow_analysis.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_soil_contract.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_soil_node_contract.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_soil_temperature_rebuild.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_soilgrids_file_server.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_source_coverage_refusal.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_source_intermediate_member.py  # needs rw_wps and gpuwm_mapped_engine, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_ssib_soil_ingest.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_stability_recovery.py  # needs CuPy (the gpu extra), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_stability_recovery_receipt.py  # needs CuPy (the gpu extra), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_fieldset_buffers.py  # needs libstatic_fields.so and static-fields, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_geometry_batch.py  # needs libstatic_fields.so and static-fields, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_highres_coverage.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_highres_landcover_sources.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_highres_production.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_highres_warp_routing.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_projection_portability.py  # needs static-fields, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_rust_parity.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_static_window_seam_invariance.py  # needs static-fields and libstatic_fields.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_statics_corridor.py  # needs libstatic_fields.so and static-fields, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_t0_state_digest.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_tiles_water_route.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_water_temperature_fill.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wind_farm_doors.py  # needs the rw-wind-table decoder (gpuwm fetch-bridges), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wind_legacy.py  # needs the rw-wind-table decoder (gpuwm fetch-bridges), which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrf_input_history_echoes.py  # needs libstatic_fields.so and netcdf-writer, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrf_surface_pressure.py  # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfinput_drag_handoff.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfinput_noahmp.py  # needs rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfout_frame_sink.py  # needs libnetcdf_writer.so and rw_netcdf, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfout_global_attribute_set.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfout_initial_condition_provenance.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfout_surface_identity.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_wrfout_theta_metadata.py  # needs netcdf-writer and libnetcdf_writer.so, which the Windows cpu job does not build (emulated 15 Dec 2026)
-tests/test_verify_ensemble.py  # needs rw_verify with its ensemble scorer (rw_verify --ensemble-score, rw-wrfbatch), which the Windows cpu job does not build (11 of its 14 tests fail with no native reachable, 15 Dec 2026)
-tests/test_static_fields_entry_points.py  # loads the static-fields library built from tools/rustwx and reads its exported names
-tests/test_thompson_snow_moment_table.py  # builds a C++ library with $CXX, which the Windows cpu job does not have
-tests/test_ice_snow_start.py  # maps its start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
-tests/test_open_water_start.py  # maps its start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
-tests/test_leaf_water_start.py  # maps its start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
-tests/test_aerosol_source_report.py  # prepares a real start through gpuwm_preprocess_cpu, which the Windows cpu job does not build
+tests/test_adapt_netcdf.py # needs rw_netcdf
+tests/test_analysis_bundle_memory.py # needs libnetcdf_writer.so
+tests/test_audit_acquisition_contract.py # needs gfs_grib2_bridge
+tests/test_cc_qc.py # needs librw_superob.so
+tests/test_chaos_envelope.py # needs rw_netcdf
+tests/test_child_nonfinite_capsule.py # needs CuPy (the gpu extra)
+tests/test_downscale_chain_settings.py # needs rw_netcdf
+tests/test_downscale_checkpoint_disk.py # needs rw_netcdf
+tests/test_downscale_les_regime.py # needs rw_netcdf
+tests/test_downscale_pricing.py # needs rw_netcdf
+tests/test_enprod.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_ensemble_collector_resume_async.py # needs libnetcdf_writer.so
+tests/test_ensemble_stamp_labels.py # needs libnetcdf_writer.so
+tests/test_era5_direct.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_field_metrics.py # needs rw_netcdf
+tests/test_fieldwise_snapshot_packing.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_final_digest_history_retention.py # needs libnetcdf_writer.so and netcdf-writer
+tests/test_forecast_offset_init.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_frame_header_portable.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_highres_terrain_lattice.py # needs static-fields and libstatic_fields.so
+tests/test_history_ledger.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_host_analysis.py # needs gpuwm_analysis_binary_f64 and rw_netcdf
+tests/test_hrrr_cycle_flag.py # needs hrrr_grib2_bridge
+tests/test_hydro_world_door.py # needs static-fields
+tests/test_initial_perturbation.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_landusef_rank_init.py # needs static-fields
+tests/test_les_depth_to_card.py # needs rw_netcdf
+tests/test_mapped_dateline.py # needs libstatic_fields.so and libgpuwm_preprocess_cpu
+tests/test_mapped_decode_window.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_mapped_landmask_netcdf.py # needs rw_netcdf and rw_wps
+tests/test_mapped_multifile_netcdf.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_mapped_netcdf_cf.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_mapped_snapshot_packing.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_mapped_source.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_metem_differential.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_metem_rh_model_levels.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_moving_downscale.py # needs rw_netcdf
+tests/test_namelist_interval_seconds.py # needs rw_netcdf
+tests/test_native_level_output.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_netcdf_bridge_prefetch.py # needs librw_superob.so
+tests/test_nssl1_wrfinput_ccn.py # needs rw_netcdf
+tests/test_nudging_prepared.py # needs the Rust prepared-array writer
+tests/test_obs_battery.py # needs libobs_score.so
+tests/test_obs_controls.py # needs libobs_score.so
+tests/test_obs_dealias.py # needs librw_superob.so
+tests/test_obs_dealias_region.py # needs librw_superob.so
+tests/test_obs_fss.py # needs libobs_score.so
+tests/test_obs_grid_writer.py # needs librw_superob.so
+tests/test_obs_radar_grid_build_multi.py # needs librw_superob.so
+tests/test_obs_scorecard_cli.py # needs rw_scorecard and rw_verify
+tests/test_obs_scorecard_native.py # needs rw_scorecard and rw_verify
+tests/test_obs_stations.py # needs libobs_score.so
+tests/test_obs_t0_parity.py # needs rw_netcdf
+tests/test_offline_child_root_forcing.py # needs rw_netcdf
+tests/test_offline_child_stream.py # needs CuPy (the gpu extra)
+tests/test_offline_child_tiles.py # needs rw_netcdf
+tests/test_output_identity_recovery.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_p3_column_gate.py # needs librw_p3.so
+tests/test_parent_strip.py # needs rw_netcdf
+tests/test_parent_strip_fingerprint.py # needs rw_netcdf, as test_parent_strip.py does
+tests/test_prep_door_refusals.py # needs static-fields and libstatic_fields.so
+tests/test_prepared_highres.py # needs static-fields and libstatic_fields.so
+tests/test_prepared_surface_restore.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_prepared_water.py # needs libgpuwm_preprocess_cpu and rw_netcdf
+tests/test_preprocess_backend_default_reach.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_profiles.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_pwp_contract.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_regional_rain_gate.py # needs libobs_score.so and libnetcdf_writer.so
+tests/test_render_history_selection.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_render_law_second_fallback.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_render_scratch_outside_delivery.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_render_storeless_families.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_resident_admission.py # needs rw_netcdf and CuPy (the gpu extra)
+tests/test_restart_render_context.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_rrtmgp_upstream_oracle.py # needs rw_netcdf
+tests/test_ruc_fractional_seaice_prep.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_runplan_restart_quiescence.py # needs CuPy (the gpu extra)
+tests/test_seaice_threshold_prep.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_setup_targets.py # needs rw_netcdf
+tests/test_slab_integration.py # needs netcdf-writer and libgpuwm_preprocess_cpu
+tests/test_snapshot_lifetime.py # needs rw_netcdf
+tests/test_snow_analysis.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_soil_contract.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_soil_node_contract.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_soil_temperature_rebuild.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_soilgrids_file_server.py # needs static-fields and libstatic_fields.so
+tests/test_source_coverage_refusal.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_source_intermediate_member.py # needs rw_wps and gpuwm_mapped_engine
+tests/test_ssib_soil_ingest.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_stability_recovery.py # needs CuPy (the gpu extra)
+tests/test_stability_recovery_receipt.py # needs CuPy (the gpu extra)
+tests/test_static_fieldset_buffers.py # needs libstatic_fields.so and static-fields
+tests/test_static_geometry_batch.py # needs libstatic_fields.so and static-fields
+tests/test_static_highres_coverage.py # needs static-fields and libstatic_fields.so
+tests/test_static_highres_landcover_sources.py # needs static-fields and libstatic_fields.so
+tests/test_static_highres_production.py # needs static-fields and libstatic_fields.so
+tests/test_static_highres_warp_routing.py # needs static-fields and libstatic_fields.so
+tests/test_static_projection_portability.py # needs static-fields
+tests/test_static_rust_parity.py # needs static-fields and libstatic_fields.so
+tests/test_static_window_seam_invariance.py # needs static-fields and libstatic_fields.so
+tests/test_statics_corridor.py # needs libstatic_fields.so and static-fields
+tests/test_t0_state_digest.py # needs rw_netcdf
+tests/test_tiles_water_route.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_water_temperature_fill.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_wind_farm_doors.py # needs the rw-wind-table decoder (gpuwm fetch-bridges)
+tests/test_wind_legacy.py # needs the rw-wind-table decoder (gpuwm fetch-bridges)
+tests/test_wrf_input_history_echoes.py # needs libstatic_fields.so and netcdf-writer
+tests/test_wrf_surface_pressure.py # needs libgpuwm_preprocess_cpu and libgpuwm_preprocess_cpu.so
+tests/test_wrfinput_drag_handoff.py # needs rw_netcdf
+tests/test_wrfinput_noahmp.py # needs rw_netcdf
+tests/test_wrfout_frame_sink.py # needs libnetcdf_writer.so and rw_netcdf
+tests/test_wrfout_global_attribute_set.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_wrfout_initial_condition_provenance.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_wrfout_surface_identity.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_wrfout_theta_metadata.py # needs netcdf-writer and libnetcdf_writer.so
+tests/test_verify_ensemble.py # needs rw_verify with its ensemble scorer (rw_verify --ensemble-score, rw-wrfbatch) (11 of its 14 tests fail with no native reachable, 15 Dec 2026)
+tests/test_static_fields_entry_points.py # loads the static-fields library built from tools/rustwx and reads its exported names
+tests/test_thompson_snow_moment_table.py # [linux only] builds a C++ library with $CXX
+tests/test_ice_snow_start.py # maps its start through gpuwm_preprocess_cpu
+tests/test_open_water_start.py # maps its start through gpuwm_preprocess_cpu
+tests/test_leaf_water_start.py # maps its start through gpuwm_preprocess_cpu
+tests/test_aerosol_source_report.py # prepares a real start through gpuwm_preprocess_cpu
 
-tests/test_child_history.py  # writes and reopens real NetCDF frames with the native history writer
-tests/test_child_initial_donors.py  # reads initial donor fields from a parent through rw_netcdf
-tests/test_child_surface_workers.py  # requires the NetCDF bridge to interpolate a parent history
-tests/test_ruc_snow_launch.py  # inspects calls with the CuPy package installed, without a CUDA device
+tests/test_child_history.py # writes and reopens real NetCDF frames with the native history writer
+tests/test_child_initial_donors.py # reads initial donor fields from a parent through rw_netcdf
+tests/test_child_surface_workers.py # requires the NetCDF bridge to interpolate a parent history
+tests/test_ruc_snow_launch.py # inspects calls with the CuPy package installed, without a CUDA device
+
+# The CPU start programs have to be available to each shard on its own.
+tests/test_soil_smcdry_floor.py # gpuwm_preprocess_cpu prepares the Noah soil state
+tests/test_soil_texture_once.py # gpuwm_preprocess_cpu applies the soil texture
+tests/test_wif_above_top.py # gpuwm_preprocess_cpu interpolates the WIF climatology
+tests/test_ssib_soil_mesh_receipt.py # gpuwm_preprocess_cpu prepares the SSiB soil layers
+tests/test_px_soil_start.py # gpuwm_preprocess_cpu prepares the PX land state
+tests/test_frozen_soil.py # gpuwm_preprocess_cpu prepares frozen land
+tests/test_ruc_surface_moisture.py # gpuwm_preprocess_cpu maps initial surface moisture
+tests/test_island_soil_column.py # gpuwm_preprocess_cpu prepares an island column
+
+# These files also have portable tests. Only host comparisons need the compiler.
+tests/test_ruc_ground_vapour_and_heat.py # C++ builds the RUC surface flux reference
+tests/test_milbrandt_melting_balance.py # C++ builds the melting reference
+tests/test_g3_closed_column.py # C++ builds the G3 column reference
+tests/test_ruc_ground_cover.py # C++ builds the RUC cover reference
+tests/test_mynnsfc_part_ice_open_water.py # C++ builds the MYNN surface reference
+tests/test_bmj_wrf461_parity.py # C++ builds the BMJ column reference
+tests/test_ice_size.py # C++ builds the ice particle size reference
+tests/test_weno_scalar_wrf471_parity.py # C++ builds the scalar transport reference
+tests/test_ruc_heat_books.py # C++ builds the RUC heat budget reference
+tests/test_udm_refl_numberless_rain.py # C++ builds the reflectivity reference
+tests/test_gf_closed_column.py # C++ builds the GF column reference
+tests/test_kfcup_column_oracle.py # C++ builds the KF-CuP column reference
+tests/test_renderer_discovery.py # sys.executable supplies the native program copied to the renderer path

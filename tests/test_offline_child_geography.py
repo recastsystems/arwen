@@ -238,7 +238,9 @@ def test_a_moved_nest_keeps_the_parents_pressure_departures(fixture, raised):
 
 
 @pytest.mark.parametrize("table, flag, moving, how, said", [
-    ("", None, False, "", "balanced"),                  # a child that stays: as before
+    ("", None, False, "", "parent"),   # fixed fine child retains dynamic pressure
+    ("", None, False, "exact", "balanced"),  # fixed child with strict arithmetic
+    ("", "balanced", False, "", "balanced"),  # explicit hydrostatic startup
     ("", "parent", False, "", "parent"),
     ('pressure = "parent"', None, False, "", "parent"),
     ('pressure = "parent"', "balanced", False, "", "balanced"),     # --no-parent-pressure
@@ -366,6 +368,35 @@ def test_all_water_is_asked_for_by_the_flag_or_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(wrf_exact, "ENABLED", True)
     with pytest.raises(ValueError, match="GPUWM_WRF_EXACT=1.*--all-water-pressure"):
         load_child_static_policy(config, cfg)
+
+
+@pytest.mark.parametrize("pressure", ["parent", "all-water"])
+@pytest.mark.parametrize("by_flag", [True, False])
+def test_another_pressure_is_refused_on_the_parents_terrain(tmp_path, pressure, by_flag):
+    """The two together changed no word of the child and said nothing."""
+    from argparse import Namespace
+    from gpuwm import downscale
+    from gpuwm.offline_child import OfflineChildContractError, resolve_child_run_config
+
+    config = _child_toml(tmp_path, "" if by_flag else f'\n[static]\npressure = "{pressure}"\n')
+    cfg = resolve_child_run_config(config)
+
+    def ask(parent_terrain=True, **more):
+        return downscale._resolve_static_policy(Namespace(
+            parent_terrain=parent_terrain, parent_pressure=True if by_flag and pressure == "parent" else None,
+            all_water_pressure=by_flag and pressure == "all-water", **more), config, cfg)
+
+    with pytest.raises(OfflineChildContractError) as refused:
+        ask()
+    said = str(refused.value)
+    assert said.startswith(f"--{pressure}-pressure " if by_flag else f'[static] pressure = "{pressure}" ')
+    assert "--parent-terrain" in said and "\n" not in said
+    assert ask(parent_terrain=False).pressure == pressure                    # on its own terrain
+    # A run begun with both goes on with the options it began with.
+    assert ask(carry_on=True).pressure == ask(restart="latest").pressure == pressure
+    plain = _child_toml(tmp_path)
+    policy = downscale._resolve_static_policy(Namespace(parent_terrain=True, parent_pressure=False), plain, cfg)
+    assert (policy.terrain, policy.pressure) == ("parent", "balanced")
 
 
 def test_blend_is_wrfs(fixture):

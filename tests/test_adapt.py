@@ -584,6 +584,29 @@ def test_a_descriptor_fault_is_not_reported_as_a_vtable_fault(tmp_path):
     assert "air_temperature" in message and "air_temperature_2m" in message
 
 
+def test_vtable_option_keeps_the_install_location_private(monkeypatch):
+    import argparse
+
+    def option():
+        parser = argparse.ArgumentParser()
+        commands = parser.add_subparsers(dest="command")
+        adapt.register_cli(commands)
+        return next(action.help for action in commands.choices["adapt"]._actions
+                    if "--vtable" in action.option_strings)
+
+    relative = VTABLE.relative_to(Path(adapt.__file__).resolve().parent)
+    assert f"<gpuwm package>/{relative.as_posix()}" in option()
+    assert str(VTABLE) not in option()
+
+    def missing():
+        raise FileNotFoundError(f"missing {VTABLE}")
+
+    monkeypatch.setattr("gpuwm.source_authorities.packaged_gfs_vtable", missing)
+    message = option()
+    assert "unavailable" in message
+    assert str(VTABLE) not in message
+
+
 def test_the_gfs_vtable_ships_in_the_wheel():
     """A pip user must have the file the documented flow tells them to pass.
 

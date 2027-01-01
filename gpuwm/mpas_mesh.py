@@ -311,7 +311,7 @@ class MpasBridge:
         try:
             result = subprocess.run(
                 [str(path), "--abi"], capture_output=True, text=True,
-                errors="replace", timeout=_PROBE_TIMEOUT_S)
+                errors="replace", timeout=_PROBE_TIMEOUT_S, encoding="utf-8")
         except (OSError, subprocess.SubprocessError) as error:
             return False, f"{path} did not run: {error}"
         if result.returncode != 0:
@@ -1028,7 +1028,7 @@ def _run_mesh(arguments: list[str], *, progress=None) -> dict:
     command = [str(binary), *arguments]
     try:
         result = subprocess.run(command, capture_output=True, text=True,
-                                errors="replace")
+                                errors="replace", encoding="utf-8")
     except OSError as error:
         raise MeshRequestError(
             f"rw_mpas_mesh failed to launch: {error}") from error

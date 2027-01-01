@@ -73,6 +73,7 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.core.nest_reach import placed_at_birth
 from gpuwm.native_wrf_contract import (
     NATIVE_LANDUSE_IDENTITY,
     NATIVE_CHEM_STATIC_PLANES,
@@ -480,15 +481,6 @@ def relocating_subtree_grid_ids(exp, *, moving_roots=None) -> tuple[int, ...]:
         out.add(gid)
         stack.extend(by_parent.get(gid, ()))
     return tuple(sorted(out))
-
-
-def placed_at_birth(dc) -> bool:
-    """Is this domain's placement chosen by a trigger during the run?
-
-    A ``time`` trigger opens the nest where it is declared; the field
-    triggers centre it on what they found."""
-    spawn = getattr(dc, "spawn", None)
-    return spawn is not None and getattr(spawn, "trigger", None) != "time"
 
 
 def corridor_frame_kwargs(exp, child_dc) -> dict[str, object]:

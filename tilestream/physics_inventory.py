@@ -630,6 +630,35 @@ _HAILCAST_CADENCE_2D = frozenset((
 ))
 
 
+#: The acoustic loop's pressure velocity: every column anew before its first reader, but for the domain's outermost
+#: ones, which the specified boundary leaves out and which the time mean of the mass flux reads.
+ACOUSTIC_EDGE = frozenset(("acoustic/ww_pp",))
+
+
+def edge_transfers(run=None) -> bool:
+    """Opt in to reading just the specified boundary on audited single-card suites."""
+    import os
+    # A shared ring or a card-resident store has a different owner of the edge.
+    return (os.environ.get("GPUWM_WINDOW_EDGE_FIELDS") == "1"
+            and not getattr(run, "_outer_domain_step", False)
+            and not getattr(run, "ranked", False)
+            and getattr(run, "_card", None) is None)
+
+
+def acoustic_edge(cfg) -> frozenset:
+    """:data:`ACOUSTIC_EDGE` where nothing but the acoustic loop writes it, and nothing before the loop reads it."""
+    return ACOUSTIC_EDGE if (
+        getattr(cfg, "specified", False) and not any(getattr(cfg, key, 0) for key in (
+            "nested", "open_x", "open_y", "periodic_x", "periodic_y", "cu_physics", "do_avgflx_em", "dfi_opt"))
+    ) else frozenset()
+
+
+def reflectivity_every_step(cfg) -> bool:
+    """Whether every step makes the reflectivity anew: all of it but the specified ring, which keeps its words."""
+    from gpuwm.core.nwp_diagnostics import hourly_reflectivity_due
+    return cfg.mp_physics in (8, 18, 28) and hourly_reflectivity_due(cfg)
+
+
 def _refreshes_radii(cfg):
     return (cfg.mp_physics == 18 or
             (cfg.mp_physics == 8 and getattr(cfg, "thompson_version", None) == "wrf_461"))
@@ -684,7 +713,7 @@ _SHIN_WINDOW = frozenset("scratch/" + name for name in (
     "hail_maxk1", "hail_max2d", "hail_maxk1_run", "hail_max2d_run",
     "up_heli_max", "up_heli_max01", "up_heli_max02", "up_heli_max03",
     "sv_uh25_min", "sv_uh03_min", "sv_uh02_min", "sv_max_gust10",
-    "sv_ltg_max", "sv_ltg_jump", "sv_hail_diam_max",
+    "sv_ltg_max", "sv_ltg_jump", "sv_hail_diam_max", "sv_mslp_min", "sv_mslp_max",
 ))
 
 
@@ -817,6 +846,8 @@ class StepInventory:
     def __init__(self, inventory):
         self.inventory = inventory
         self.interior_only = frozenset()
+        #: Up: the domain's outermost cells only, everything else is written before it is read.
+        self.edge_only = frozenset()
         self.zeros = None
         self.no_seaice_model = None
         self.inputs = self.outputs = frozenset()
@@ -881,6 +912,13 @@ class StepInventory:
         inputs = _NOAH_STATIC if _standalone_shin(cfg) else _STANDALONE_STATIC_OUT
         return skipped - inputs - _RAD_HELD_2D_OUT, skipped | inputs | _RAD_HELD_2D_OUT | {
             "scratch/diff1_theta_initial", "driver/radiation_tendencies/rtheta"}
+
+    @staticmethod
+    def edge_keys(cfg) -> frozenset[str]:
+        """Fields replaced on all but the specified domain boundary."""
+        if not edge_transfers() or not _mynn_severe(cfg):
+            return frozenset()
+        return acoustic_edge(cfg) | ({REFL_KEY} if reflectivity_every_step(cfg) else frozenset())
 
     @contextmanager
     def sweep(self, run, cfg, control, scalars, *, refl_due=False,
@@ -968,15 +1006,19 @@ class StepInventory:
             # window fields may discard their halos. The lightning filters
             # and the HAILCAST updraft mask still need neighbouring cells.
             # REFD_MAX samples level 0 on *every* diagnostic step, after
-            # restoration of the specified-edge ring. Keep REFL_10CM both
-            # ways even between frames. Current diagnostics are complete
-            # replacements. Publish them at every normal reader boundary.
+            # restoration of the specified-edge ring. That ring is all of
+            # REFL_10CM a step still reads (edge_keys, MYNN). Current
+            # diagnostics are complete replacements. Publish them at every
+            # normal reader boundary.
             interior_only = _SHIN_WINDOW
             skip_in |= _SEVERE_CURRENT
             ephemeral_out.update(_SEVERE_CURRENT)
         elif not refl_due:
             skip_in |= {REFL_KEY}
             skip_out |= {REFL_KEY}
+
+        edge_only = self.edge_keys(cfg) if edge_transfers(run) else frozenset()
+        ephemeral_out.update(edge_only)
 
         # The buffer has not yet received the current domain clock during
         # prefetch. Use the override the driver WILL impose, not its stale
@@ -1095,6 +1137,7 @@ class StepInventory:
                 skip_in |= _RAD_ONLY_2D_IO
                 rad_held_out = _RAD_HELD_2D_OUT | _RAD_ONLY_2D_IO
         self.interior_only = interior_only
+        self.edge_only = edge_only - moved
         self.inputs = skip_in - moved
         self.outputs = skip_out - moved
         self.radiation_count = count
@@ -1102,7 +1145,7 @@ class StepInventory:
         try:
             yield
         finally:
-            self.interior_only = frozenset()
+            self.interior_only = self.edge_only = frozenset()
             self.inputs = self.outputs = frozenset()
             self.radiation_count = None
             self.rad_held_out = frozenset()

@@ -318,8 +318,8 @@ def _extra_water_species(state: DomainState) -> tuple[str, ...]:
     if getattr(state, "etanew_restart_state", None) is not None:
         return ETAMPNEW_SPECIES
     if getattr(state,"fast_sbm_bins",None) is not None:
-        from gpuwm.core.fast_sbm_contract import EXTRA_SPECIES
-        return EXTRA_SPECIES
+        from gpuwm.core.fast_sbm_groups import species
+        return species(state)
     registered = getattr(state, "_registered_transport_species", ())
     if registered:
         return tuple(n for n in registered if n not in SPECIES)
@@ -1273,6 +1273,12 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
             f"(the joined transport keeps the ordinary words with 3 and 0, or 5{'' if spectral else ' and 1'})"
             if all(opt == 1 for _, _, opt in scalar_pack._species(state, cfg)) else
             "another limiter than the positive-definite one (moist_adv_opt and scalar_adv_opt 1)"))
+    # Only the final flux updates the water budget. Its high-order stencil
+    # reads the live predictor, distinct from the time-t and specified data.
+    if (final and not WRF_EXACT and cfg.specified and cfg.dt > 0
+            and getattr(getattr(state, "lateral_boundaries", None), "advected_condensate", ())):
+        from gpuwm.ingest.lateral_bc import open_child_outflow
+        open_child_outflow(state, ru, rv, cfg.spec_zone)
     if packed and (not compact or ordered):
         forced = scalar_pack.advance(
             state, cfg, ru, rv, ww, mu0, mu, dt_eff, final=final, first=apply_relax,

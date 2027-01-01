@@ -1,3 +1,4 @@
+//! GPU fill for structured maps, seeded from rustwx-production-cuda's
 //! rasterize_grid.cu. Binary64, no contraction, same masks and palette lookup.
 //! One shared low-priority nonblocking stream bounds concurrent GPU allocation
 //! even when the caller draws many products on CPU workers. No device-wide wait.

@@ -35,7 +35,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from conftest import requires_gpu
+from conftest import requires_cupy, requires_gpu
 from gpuwm.core.shinhong import SHINHONG_TKE_FLOOR
 
 F = np.float32
@@ -210,6 +210,7 @@ def _seam_stubbed_driver(monkeypatch, e_sgs):
     return ph, driver, atmosphere, cfg, captured
 
 
+@requires_cupy
 def test_driver_heals_degenerate_entry_before_launch(monkeypatch, capsys):
     """Zero/negative/NaN/sub-floor entries reach the launch AT the WRF
     floor, healed in place, healthy values untouched, said once."""
@@ -253,6 +254,7 @@ def test_driver_heals_degenerate_entry_before_launch(monkeypatch, capsys):
     np.testing.assert_array_equal(captured["tke_values"], before)
 
 
+@requires_cupy
 def test_driver_healthy_entry_is_untouched_and_silent(monkeypatch, capsys):
     """The floor is the identity on every legal state: no copy, no write,
     no advisory -- a healthy run's trajectory is bit-identical."""

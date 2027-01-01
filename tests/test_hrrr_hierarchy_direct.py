@@ -250,6 +250,9 @@ def test_join_highres_cache_survives_publication_and_reuses_tiles(
                 return original_sha256(path)
 
             tracking.setattr(stage_reuse, "_sha256", sha256)
+            from gpuwm.io import files_ahead
+            begin = files_ahead.begin           # the native reader takes the same files beside the caller
+            tracking.setattr(files_ahead, "begin", lambda paths, **k: hashed.extend(map(Path, paths)) or begin(paths, **k))
             stage_reuse._published_files(output, ())
         assert hashed
         assert all(not path.is_relative_to(resolved) for path in hashed)

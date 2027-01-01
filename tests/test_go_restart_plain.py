@@ -37,7 +37,7 @@ def _settings(path: Path) -> dict:
 
 
 def _go_run(tmp_path: Path, monkeypatch, *, prepare_only: bool = True,
-            elapsed: float = 3600.0) -> dict:
+            elapsed: float = 3600.0, named: str = "prepared_root", fetch: bool = False) -> dict:
     """A go run folder as an HRRR launch leaves it, and its checkpoint."""
 
     case = tmp_path / "case"
@@ -51,6 +51,9 @@ def _go_run(tmp_path: Path, monkeypatch, *, prepare_only: bool = True,
     generated = bundle / "experiment.toml"
     generated.write_text("# published by the preparation\n"
                          + config.read_text(encoding="utf-8"), encoding="utf-8")
+    if fetch:
+        with config.open("a", encoding="utf-8") as stream:
+            stream.write('\n[fetch]\nsource = "hrrr"\ncycle = "2024-05-07T00"\nhours = 2\n')
     wps = bundle / "namelist.wps"
     wps.write_text("&share\n wrf_core = 'ARW'\n/\n", encoding="utf-8")
     (bundle / "public-wrapper-result.json").write_text(json.dumps({
@@ -78,7 +81,7 @@ def _go_run(tmp_path: Path, monkeypatch, *, prepare_only: bool = True,
                    "run_options": {"prepared_root": None, "wps_namelist": None},
                    "configuration": {"experiment": _settings(config)}},
                   {"event": "stage_finished", "stage": "prepare",
-                   "prepared_root": str(bundle)}]
+                   named: str(bundle)}]
     run = forecast / "chain" / "run"
     run.mkdir(parents=True)
     (forecast / "events.jsonl").write_text(
@@ -125,10 +128,43 @@ def test_the_plain_form_resumes_with_the_launched_config(tmp_path, monkeypatch,
     assert Path(seen["plan_config"]) == run["generated"]
 
 
-def test_a_nested_run_resumes_under_the_file_its_forecast_ran(tmp_path, monkeypatch):
+@pytest.mark.parametrize("explicit_wps", (True, False))
+def test_a_start_prepared_during_a_forecast_accepts_the_case_with_fetch(tmp_path, monkeypatch,
+                                                                       explicit_wps):
+    run = _go_run(tmp_path, monkeypatch, prepare_only=False, fetch=True)
+    args = ["--prepared-root", run["bundle"]]
+    if explicit_wps:
+        args += ["--wps-namelist", run["wps"]]
+    seen = _launch(monkeypatch, run["config"], *args)
+    assert seen["plan_config"] == run["generated"]
+    assert seen["wps_namelist"] == run["wps"]
+    # A different physics choice must never be silently replaced with the
+    # prepared file. The bundle's own immutable inputs remain authoritative.
+    case = run["config"]
+    case.write_text(case.read_text(encoding="utf-8").replace("epssm = 0.5", "epssm = 0.31"),
+                    encoding="utf-8")
+    with pytest.raises(go_cli.GoRefusal, match="was prepared from"):
+        _launch(monkeypatch, case, *args)
+
+
+def test_the_same_case_does_not_bind_an_unrelated_prepared_root(tmp_path, monkeypatch):
+    run = _go_run(tmp_path, monkeypatch, prepare_only=False, fetch=True)
+    events = run["folder"] / "events.jsonl"
+    launch, stage = map(json.loads, events.read_text(encoding="utf-8").splitlines())
+    stage["prepared_root"] = str(run["folder"] / "chain" / "another")
+    events.write_text(json.dumps(launch) + "\n" + json.dumps(stage) + "\n", encoding="utf-8")
+    seen = _launch(monkeypatch, run["config"], "--prepared-root", run["bundle"])
+    assert seen["plan_config"] is None and seen["wps_namelist"] is None
+
+
+@pytest.mark.parametrize("named", ("prepared_root", "hierarchy_root"))
+def test_a_nested_run_resumes_under_the_file_its_forecast_ran(tmp_path, monkeypatch, named):
     """Before: a resumed HRRR nest took its bundle's experiment.toml, written from the WRF namelists, and was
-    refused for the birth of its nest ("these identity fields differ: spawn") or lost its cards."""
-    run = _go_run(tmp_path, monkeypatch, prepare_only=False)
+    refused for the birth of its nest ("these identity fields differ: spawn") or lost its cards.
+
+    ``hierarchy_root`` is what the record says where the preparation was finished before the forecast began: that run
+    was refused for a --prepared-root it had named (3.1.4)."""
+    run = _go_run(tmp_path, monkeypatch, prepare_only=False, named=named)
     (run["bundle"] / "public-wrapper-result.json").unlink()
     (run["bundle"] / "receipt.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(go_cli, "_checkpoint_header", lambda path: {

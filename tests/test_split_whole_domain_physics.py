@@ -21,6 +21,7 @@ import pytest
 from gpuwm.config import SASE_PBL_SCHEME, RunConfig
 from gpuwm.core.devices import DevicesRefused, validate_ranked_physics, whole_domain_physics
 from gpuwm.core.streaming import StreamingRefused, attach
+from conftest import requires_cupy
 
 GRID = dict(nx=150, ny=150, nz=49, dx=3000.0, dy=3000.0, ztop=16000.0, dt=12.0,
             run_seconds=60.0)
@@ -379,6 +380,7 @@ def test_a_digital_filter_too_big_for_the_card_runs_in_tiles_with_nests_too(tmp_
     assert go_cli.memory_gate({"config": str(plain), "source": "gfs", "cadence": 3})["phases"].streamed_forecast
 
 
+@requires_cupy
 @pytest.mark.parametrize("flag", ["off", "auto"])
 def test_the_run_flag_replaces_a_mode_on_that_cannot_run(tmp_path, monkeypatch, capsys, flag, uncompared_chemistry):
     """``gpuwm run FILE --tiles off`` runs the domain whole; the file's own ``mode = "on"`` must not refuse it first."""

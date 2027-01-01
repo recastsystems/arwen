@@ -1,4 +1,4 @@
-// Severe weather fields, two launches per step, one thread per mass column.
+// Severe weather fields, three launches per step, one thread per mass column.
 //
 //   UH25, UH03_NOW   updraft helicity 2-5 km and 0-3 km AGL of this step, made as WRF makes UP_HELI_MAX
 //   UH25_MIN, UH03_MIN, UH02_MIN   minima of 2-5, 0-3 and 0-2 km helicity: anticyclonic updrafts
@@ -8,6 +8,7 @@
 //   LTG_RATE         flash rate (McCaul et al. 2009); LTG_MAX its maximum
 //   LTG_JUMP         largest rise of the flash rate, in standard deviations of its recent change
 //   HAIL_DIAM_2D     largest hailstone in the column; HAIL_DIAM_MAX its maximum
+//   MSLP_MIN, MSLP_MAX   extremes of sea-level pressure; 0 where no step has counted yet
 //
 // Maxima run since the last history write and are folded only when `fold` is set. The two filter
 // planes behind LTG_JUMP move with the 0-6 km mean wind, so that a storm that keeps its flash rate
@@ -620,4 +621,101 @@ severe_diagnostics_step(
 
     out_hail_diam_2d[c] = hail_col_mm;
     if (fold && hail_col_mm > out_hail_diam_max[c]) out_hail_diam_max[c] = hail_col_mm;
+}
+
+// Reduce the lowest mass level to sea level. Sample the temperature and height 100 hPa above it.
+// Keep the least and most pressure since the last history write. Zero marks a column without a counted step.
+#define SV_SLP_DP      10000.0f
+#define SV_SLP_PREF    100000.0f
+#define SV_SLP_GZ      9.80665f
+#define SV_SLP_DG      0.00335f       // 9.81 - 9.80665
+#define SV_SLP_RD      287.0f
+#define SV_SLP_LAPSE   0.0065f
+#define SV_SLP_TC      290.66f
+#define SV_SLP_QUAD    0.005f
+#define SV_SLP_VIRT    0.608f
+#define SV_SLP_FMAX    3.402823466e+38f
+
+__device__ __forceinline__ float sv_slp_tv(float pk, float theta, float r, int use_theta_m) {
+    // Keep the signed mixing ratio for moist potential temperature.
+    const float m = use_theta_m ? SV_RV_OVER_RD * r : 0.0f;
+    const float v = SV_SLP_VIRT * sv_pos(r);
+    const float e = expm1f(SV_KAPPA * log1pf(__fdiv_rn((pk - SV_SLP_PREF), SV_SLP_PREF)));
+    const float change = (fmaf(e, v, e) + (v - m)) / (1.0f + m);
+    return fmaf(theta, change, theta);
+}
+
+extern "C" __global__ void severe_sea_level_pressure(
+    const float* __restrict__ p,      // (nz, ny, nx) full pressure, Pa
+    const float* __restrict__ php,    // (nz+1, ny, nx) perturbation geopotential, m2 s-2, on the interfaces
+    const float* __restrict__ phb,    // (nz+1, ny, nx) or (nz+1,) base geopotential
+    int phb3d,
+    const float* __restrict__ thp,    // (nz, ny, nx) potential temperature, K, less thb
+    const float* __restrict__ thb,    // (nz, ny, nx) or (nz,)
+    int thb3d,
+    int use_theta_m,                  // 1: thp + thb is moist, theta (1 + Rv/Rd qv)
+    const float* __restrict__ qv,     // (nz, ny, nx) kg/kg, or null: dry
+    int nx, int ny, int nz,           // nz >= 5
+    int counted_only,                 // 1: leave cells alone whose planes hold no counted step (0)
+    float* __restrict__ least,        // (ny, nx) Pa, in and out; 0: no counted step yet
+    float* __restrict__ most          // (ny, nx) Pa, in and out; 0: no counted step yet
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n2d = nx * ny;
+    if (c >= n2d) return;
+    const float old_min = least[c];
+    if (counted_only && old_min == 0.0f) return;
+
+    // Keep the last pair if the column ends before the pressure falls by 100 hPa.
+    const float p0 = p[c];
+    const float pr = p0 - SV_SLP_DP;
+    int a = 1;
+    float pb = p0, pa = p[n2d + c];
+    while (a < nz - 1 && p0 - pa < SV_SLP_DP) {
+        pb = pa;
+        ++a;
+        pa = p[a * n2d + c];
+    }
+    const int b = a - 1;
+    const int ia = a * n2d + c, ib = ia - n2d;
+    const float f = log1pf((pr - pb) / pb) / log1pf((pa - pb) / pb);
+
+    const float tb = thp[ib] + (thb3d ? thb[ib] : thb[b]);
+    const float ta = thp[ia] + (thb3d ? thb[ia] : thb[a]);
+    const float tvb = sv_slp_tv(pb, tb, qv ? qv[ib] : 0.0f, use_theta_m);
+    const float tva = sv_slp_tv(pa, ta, qv ? qv[ia] : 0.0f, use_theta_m);
+    const float tr = fmaf(f, tva - tvb, tvb);
+
+    // The two mass levels share interface a. Reuse the lowest interfaces where they overlap.
+    const float ph0 = php[c] + (phb3d ? phb[c] : phb[0]);
+    const float ph1 = php[n2d + c] + (phb3d ? phb[n2d + c] : phb[1]);
+    const float lower = b == 0 ? ph0 : (b == 1 ? ph1 : php[ib] + (phb3d ? phb[ib] : phb[b]));
+    const float middle = a == 1 ? ph1 : php[ia] + (phb3d ? phb[ia] : phb[a]);
+    const float upper = php[ia + n2d] + (phb3d ? phb[ia + n2d] : phb[a + 1]);
+    const float zb = __fdiv_rn(0.5f * (lower + middle), SV_SLP_GZ);
+    const float za = __fdiv_rn(0.5f * (middle + upper), SV_SLP_GZ);
+    const float zr = fmaf(f, za - zb, zb);
+
+    const float power = SV_SLP_LAPSE * SV_SLP_RD / SV_G;
+    const float ts = fmaf(tr, expm1f(power * log1pf(SV_SLP_DP / pr)), tr);
+    float tl = fmaf(SV_SLP_LAPSE, zr, tr);
+    if (ts <= SV_SLP_TC && tl >= SV_SLP_TC) {
+        tl = SV_SLP_TC;
+    } else {
+        const float d = ts - SV_SLP_TC;
+        tl = fmaf(-SV_SLP_QUAD, d * d, SV_SLP_TC);
+    }
+
+    // Twice the lowest height is (ph0 + ph1) / SV_SLP_GZ.
+    // Carry the division remainders into the small correction for the two values of gravity.
+    const float sum = tl + ts;
+    const float y = (ph0 + ph1) / sum;
+    const float dy = (fmaf(-y, tl, ph0) + fmaf(-y, ts, ph1)) / sum;
+    const float x = __fdiv_rn(y, SV_SLP_RD);
+    const float dx = __fdiv_rn((fmaf(-x, SV_SLP_RD, y) + fmaf(y, SV_SLP_DG / SV_SLP_GZ, dy)), SV_SLP_RD);
+    const float slp = fmaf(p0, expm1f(x + dx), p0);
+
+    if (!(slp > 0.0f && slp <= SV_SLP_FMAX)) return;
+    if (old_min == 0.0f || slp < old_min) least[c] = slp;
+    if (slp > most[c]) most[c] = slp;
 }

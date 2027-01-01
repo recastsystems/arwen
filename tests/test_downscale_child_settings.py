@@ -32,6 +32,16 @@ def test_each_option_sets_its_own_field_and_nothing_else():
     assert type(given["enable_severe_diagnostics"]) is bool     # the configuration refuses a 1 here
 
 
+def test_the_snow_number_of_nssl_is_set_by_name_and_only_where_the_scheme_has_one(capsys):
+    from gpuwm.core.nssl2_contract import SNOW_NUMBERS
+    for name in SNOW_NUMBERS:
+        given = downscale.given_child_settings(_parsed("--nssl-snow-number", name))
+        assert given == {"nssl_snow_number": name}
+    with pytest.raises(SystemExit):
+        _parsed("--nssl-snow-number", "wrf_480")
+    assert "invalid choice" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("option", ["--moist-adv-opt", "--scalar-adv-opt"])
 def test_the_values_are_the_ones_of_the_main_setting(option, capsys):
     for value in SCALAR_ADV_OPTIONS:

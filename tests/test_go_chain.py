@@ -566,7 +566,18 @@ def _printed_flags(lines) -> dict:
         # Strip only a TRAILING continuation backslash; a backslash
         # inside a value is part of that value.
         command_lines.append(text[:-1] if text.endswith("\\") else text)
-    return _flags(shlex.split(" ".join(command_lines)))
+    # Bare PowerShell paths contain literal backslashes. Normalize them
+    # before POSIX tokenization can consume a directory separator.
+    return _flags(shlex.split(" ".join(command_lines).replace("\\", "/")))
+
+
+def test_printed_flags_keep_windows_path_separators():
+    from gpuwm.prep_output import shell_command
+
+    line = shell_command(["gpuwm", "run", "--experiment-config", r"C:\runs\case.toml",
+                          "--wps-namelist", r"D:\weather area\namelist.wps"], shell="powershell")
+    assert _printed_flags([line]) == {"--experiment-config": "C:/runs/case.toml",
+                                     "--wps-namelist": "D:/weather area/namelist.wps"}
 
 
 def _stage_a_fetched_directory(out: Path, gfs_config: Path, authority: Path):
@@ -1371,14 +1382,21 @@ def test_a_dry_run_says_whether_the_run_fits_the_card(
     monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
     text = re.sub(r"(?m)^nx = .*$", "nx = 400", gfs_config.read_text(encoding="utf-8"))
     text = re.sub(r"(?m)^ny = .*$", "ny = 360", text)
-    gfs_config.write_text(text, encoding="utf-8")
+    # Resize a private copy. The original belongs to the whole module.
+    edited = tmp_path / "edited.toml"
+    edited.write_text(text, encoding="utf-8")
+    edited.with_suffix(".namelist.wps").write_bytes(
+        gfs_config.with_suffix(".namelist.wps").read_bytes())
+    config = tmp_path / "memory.toml"
+    assert cli_main(["domain-sync", str(edited), "--out", str(config)]) == 0
+    capsys.readouterr()
 
     def dry_run(card_gib, *extra):
         monkeypatch.setattr(
             preflight, "device_memory_probe_subprocess",
             lambda **_kwargs: {"free_bytes": int(card_gib * 0.94 * 2**30),
                                "total_bytes": card_gib * 2**30, "profile": None})
-        code = cli_main(["go", str(gfs_config), "--dry-run",
+        code = cli_main(["go", str(config), "--dry-run",
                          "--outdir", str(tmp_path / "go"), *extra])
         said = capsys.readouterr()
         return code, said.out, said.err
@@ -1397,7 +1415,8 @@ def test_a_dry_run_says_whether_the_run_fits_the_card(
     code, out, err = dry_run(2)
     assert code == 0 and "the run would refuse: this configuration will not fit" in err
     # A config that says how it runs is not moved into tiles.
-    gfs_config.write_text(text + '\n[tiles]\nmode = "off"\n', encoding="utf-8")
+    config.write_text(config.read_text(encoding="utf-8") + '\n[tiles]\nmode = "off"\n',
+                      encoding="utf-8")
     code, out, err = dry_run(8)
     assert code == 0 and "the run would refuse: this configuration will not fit" in err
     assert not (tmp_path / "go").exists()
@@ -2257,6 +2276,7 @@ def _in_process_cupy_poisoned(monkeypatch):
     monkeypatch.setattr(device_probe, "process_holds_primary_context", lambda device=0: False)
 
 
+@requires_cupy
 def test_the_gate_asks_the_card_in_a_subprocess_and_prices_its_answer(
         gfs_config, tmp_path, monkeypatch, _in_process_cupy_poisoned):
     """The gate's device questions run in a short-lived subprocess.
@@ -2308,6 +2328,7 @@ def test_the_gate_asks_the_card_in_a_subprocess_and_prices_its_answer(
     assert gate["warn"] == (peak > gate["budget_bytes"])
 
 
+@requires_cupy
 def test_a_card_the_probe_cannot_see_never_refuses(
         gfs_config, tmp_path, monkeypatch, _in_process_cupy_poisoned):
     """No readable device (a planning box, a CI runner): the phases are

@@ -27,9 +27,9 @@ struct FsbmGrow : FsbmCells {
   __device__ __forceinline__ FsbmGrow(GROW_ARGS) : FsbmCells(dims, tp, ikr, ap, work), hold(hold), sup(sup), masses(masses), stage(stage),
     lists(lists), counts(counts), kz(kz), cells((long)nx * ny * nz), dt(dt), now(round) {}
   __device__ __forceinline__ int* place(int round, int kind, int at) const {
-    const int q = kind == GROW_DROPS || kind == GROW_ICE || kind == GROW_UNSURE + 2 ? 0 : kind == GROW_BOTH ? 1 : 2;
+    const int q = kind == GROW_DROPS || kind == GROW_ICE || kind == GROW_UNSURE + 2 ? 0 : kind == GROW_BOTH || kind == GROW_LEFT ? 1 : 2;
     int* p = q ? lists + ((round & 1) * 2 + q - 1) * cells : reinterpret_cast<int*>(tail) + (round & 1) * cells;
-    return kind == GROW_ICE || kind == GROW_BASE || kind == GROW_UNSURE + 1 ? p + (cells - 1 - at) : p + at;
+    return kind == GROW_ICE || kind == GROW_BASE || kind == GROW_LEFT || kind == GROW_UNSURE + 1 ? p + (cells - 1 - at) : p + at;
   }
   __device__ __forceinline__ void put(int round, int kind, int c) const { *place(round, kind, atomicAdd(counts + round * GROW_KINDS + kind, 1)) = c; }
   __device__ __forceinline__ bool at_base(int c) const { return kz[c % nx + c / nx / nz * nx] == (c / nx) % nz + 1; }
@@ -118,8 +118,15 @@ struct FsbmGrow : FsbmCells {
 extern "C" __global__ void fsbm_growth_tables_f32(GROW_ARGS) {
   if (blockIdx.x || threadIdx.x) return;
   const FsbmCells C(dims, tp, ikr, ap, work);
+#ifdef WOOF_FAST_SBM_COND_SHORT_CUH      // the numbers of the 32 bit form in the same place
+  static_assert(sizeof(CondShort) <= sizeof(CondTab), "the 32 bit numbers need more room");
+  static_assert(sizeof(NuclShort) <= 4096 && sizeof(NuclTab) <= 4096, "the 32 bit numbers need more room");
+  cond_short_build(C.T, fsbm_fixed_flags().hail, *reinterpret_cast<CondShort*>(pairs));
+  nucl_short_build(C.T, *reinterpret_cast<NuclShort*>(seeds));
+#else
   cond_tables_build(C.T, fsbm_fixed_flags().hail, *pairs);
   nucl_tables_build(C.T, *seeds);
+#endif
 }
 
 // Every cell: negative bins to zero, is there cloud work, then its first pass is opened.
@@ -176,13 +183,11 @@ __device__ __forceinline__ int* fsbm_seed(const FsbmGrow& C, int at) {
   return at < n ? C.place(C.now, GROW_NUCLEATE, at) : C.place(C.now, GROW_BASE, at - n);
 }
 
-// Drop activation and new crystals. What the short form does not take stays in the list for the next launch, and so does every cell
+// Drop activation and new crystals. What the short form does not take goes into the list of the next launch, which takes every cell
 // when the tallies are wanted.
 extern "C" __global__ void fsbm_nucleate_f32(GROW_ARGS) {
   GROW_CELL(masses ? 0 : GROW_COUNT(GROW_NUCLEATE) + GROW_COUNT(GROW_BASE));
-  int* own = fsbm_seed(C, gid);
-  const int c = *own;
-  *own = -1;
+  const int c = *fsbm_seed(C, gid);
   const long o = C.cell(c), n = C.n;
   const int k = (c / C.nx) % C.nz + 1;
   int st = stage[c];
@@ -200,28 +205,35 @@ extern "C" __global__ void fsbm_nucleate_f32(GROW_ARGS) {
   }
   const R w_stag = (k < C.nz) ? RL(50.) * (C.S.w[o] + C.S.w[o + C.sk]) : (R)100 * C.S.w[o];
   int top = st >> GROW_TOP & 63;
+#ifdef WOOF_FAST_SBM_COND_SHORT_CUH
+  if (nucl_short(*reinterpret_cast<const NuclShort*>(seeds), b, top,
+                 st, tt, qq, C.rhocgs[o], C.pcgs[o], del1in, del2in, C.before(o), C.dsupice[o], base, w_stag)) {
+#else
   if (nucl_fast(*seeds, b, top, st, tt, qq, C.rhocgs[o], C.pcgs[o], del1in, del2in, C.before(o), C.dsupice[o], base, w_stag)) {
+#endif
     stage[c] = st;
-    *own = c;
-    atomicAdd(&GROW_COUNT(GROW_LEFT), 1);
+    C.put(round, GROW_LEFT, c);
     return;
   }
   st = (st & ~(63 << GROW_TOP)) | top << GROW_TOP;
   fsbm_seeded(C, c, o, tt, qq, del1in, del2in, st);
 }
 
+// The 64 bit routines below keep their arrays in the room (gpuwm/core/fast_sbm_room.py), not on the stack: as many warps as it has
+// places for go through a list, each from one group of 32 cells to its next.
+#define GROW_THREAD (blockIdx.x * blockDim.x + threadIdx.x)
+#define GROW_THREADS (gridDim.x * blockDim.x)
+
 // The nucleation as it stands in fast_sbm_nucl.cuh, for the cells the launch before left.
-extern "C" __global__ void fsbm_nucleate_left_f32(GROW_ARGS) {
-  GROW_CELL(masses || GROW_COUNT(GROW_LEFT) ? GROW_COUNT(GROW_NUCLEATE) + GROW_COUNT(GROW_BASE) : 0);
-  const int c = *fsbm_seed(C, gid);
-  if (c < 0) return;
+__device__ __forceinline__ void fsbm_nucleate_slowly(GROW_ARGS, const FsbmGrow& C, int c, LaneRoom room) {
+  typedef float R;
   const long o = C.cell(c), n = C.n;
   const int k = (c / C.nx) % C.nz + 1;
   int st = stage[c];
   double tt = hold[2 * (long)c], qq = hold[2 * (long)c + 1], del1in = sup[2 * (long)c], del2in = sup[2 * (long)c + 1];
   R* b = C.bins(o);
   const R col = FSBM_COL;
-  R ff1in[FSBM_NKR + 1], fccn[FSBM_NKR_AERO + 1], ff2in[FSBM_NKR * FSBM_ICEMAX + 1];
+  Lane<R> ff1in = room.take<R>(FSBM_NKR + 1), fccn = room.take<R>(FSBM_NKR_AERO + 1), ff2in = room.take<R>(FSBM_NKR * FSBM_ICEMAX + 1);
 #pragma unroll 1
   for (int kr = 1; kr <= FSBM_NKR; ++kr) {
     ff1in[kr] = b[(FSBM_OFF_DROP + kr - 1) * n];
@@ -235,7 +247,7 @@ extern "C" __global__ void fsbm_nucleate_left_f32(GROW_ARGS) {
   const int is_this_cloudbase = C.at_base(c) && col * sx < RL(5.0);
   const R w_stag = (k < C.nz) ? RL(50.) * (C.S.w[o] + C.S.w[o + C.sk]) : (R)100 * C.S.w[o];
   FsbmNuclTally nucl = {};
-  const int e = jernucl01_ks<R>(ff1in, ff2in, fccn, C.T, tt, qq, C.rhocgs[o], C.pcgs[o], del1in, del2in, col, C.before(o), C.dsupice[o], w_stag,
+  const int e = lanes::jernucl01_ks<R>(room, ff1in, ff2in, fccn, C.T, tt, qq, C.rhocgs[o], C.pcgs[o], del1in, del2in, col, C.before(o), C.dsupice[o], w_stag,
                                 is_this_cloudbase, fsbm_fixed_flags().nucleation_water_sink, masses ? &nucl : 0);
   if (e) { stage[c] = FSBM_FAILED(e); return; }
   if (masses) {
@@ -265,9 +277,16 @@ extern "C" __global__ void fsbm_nucleate_left_f32(GROW_ARGS) {
   if (most3 > RL(1.E-10)) st |= GROW_SNOW;
   fsbm_seeded(C, c, o, tt, qq, del1in, del2in, st);
 }
+extern "C" __global__ void fsbm_nucleate_left_f32(GROW_ARGS, char* room) {
+  typedef float R;
+  const FsbmGrow C(GROW_GIVEN);
+  const int all = masses ? GROW_COUNT(GROW_NUCLEATE) + GROW_COUNT(GROW_BASE) : GROW_COUNT(GROW_LEFT);
+  for (int at = GROW_THREAD; at < all; at += GROW_THREADS)
+    fsbm_nucleate_slowly(GROW_GIVEN, C, masses ? *fsbm_seed(C, at) : *C.place(round, GROW_LEFT, at), LaneRoom(room, GROW_THREAD));
+}
 
 // Which species a condensation pass leaves, and that it ran.
-__device__ __forceinline__ int fsbm_grown(int st, int kind, const float* g1, const float* g3, const float* g6) {
+template <class Bins> __device__ __forceinline__ int fsbm_grown(int st, int kind, const Bins g1, const Bins g3, const Bins g6) {
   typedef float R;
   float most3 = 0, most6 = 0;
   if (g1) st &= ~GROW_DROP;
@@ -301,10 +320,19 @@ template <bool WATER, bool ICE> __device__ __forceinline__ void fsbm_condense(GR
   R *g1 = WATER ? f1 : 0, *g3 = ICE ? f3 : 0, *g6 = ICE ? f6 : 0;
   const R factor_p = (R)fx_sqrt(1.0e6 / (double)C.pcgs[o]);
   bool changed = false;
+#ifdef WOOF_FAST_SBM_COND_SHORT_CUH
+  bool again = false;
+#endif
   do {
     // The bins, tt and qq change only where the pass is certain.
+#ifdef WOOF_FAST_SBM_COND_SHORT_CUH
+    const int unsure = cond_short<WATER, ICE>(*reinterpret_cast<const CondShort*>(pairs), tt, qq, C.pcgs[o], C.rhocgs[o], factor_p, del1in, del2in,
+                                              C.length(st & 3), (st & GROW_SNOW) != 0, (st & GROW_DENSE) != 0, g1, g3, g6);
+    again = unsure;
+#else
     const int unsure = cond_fast<WATER, ICE>(*pairs, tt, qq, (double)C.pcgs[o], C.rhocgs[o], factor_p, del1in, del2in, C.length(st & 3),
                                              (st & GROW_SNOW) != 0, (st & GROW_DENSE) != 0, g1, g3, g6, g1, g3, g6);
+#endif
     if (unsure) k = GROW_UNSURE + kind - GROW_DROPS;
     else {
       changed = true;
@@ -312,6 +340,9 @@ template <bool WATER, bool ICE> __device__ __forceinline__ void fsbm_condense(GR
       k = C.next(c, o, tt, qq, del1in, del2in, st);
     }
   } while (k == kind);
+#ifdef WOOF_FAST_SBM_COND_SHORT_CUH
+  if (again) { C.put(round, k, c); return; }      // nothing of this launch is kept: the 64 bit routine takes its passes again, one a round
+#endif
   if (changed) {
 #pragma unroll 1
     for (int kr = 1; kr <= FSBM_NKR; ++kr) {
@@ -326,14 +357,8 @@ extern "C" __global__ void fsbm_condense_ice_f32(GROW_ARGS) { fsbm_condense<fals
 extern "C" __global__ void fsbm_condense_both_f32(GROW_ARGS) { fsbm_condense<true, true>(GROW_GIVEN); }
 
 // The cells whose rounding was not certain, by the 64 bit routines as they stand in fast_sbm_core.cuh.
-extern "C" __global__ void fsbm_condense_unsure_f32(GROW_ARGS) {
-  // Whole warps of one kind: each list starts a new one.
-  int at = blockIdx.x * blockDim.x + threadIdx.x, list = GROW_UNSURE;
-  while (list < GROW_KINDS && at >= ((GROW_COUNT(list) + 31) & ~31)) at -= (GROW_COUNT(list++) + 31) & ~31;
-  if (list == GROW_KINDS || at >= GROW_COUNT(list)) return;
+__device__ __forceinline__ void fsbm_condense_slowly(GROW_ARGS, const FsbmGrow& C, int c, LaneRoom room) {
   typedef float R;
-  const FsbmGrow C(GROW_GIVEN);
-  const int c = *C.place(round, list, at);
   const long o = C.cell(c), n = C.n;
   const FsbmFlags F = fsbm_fixed_flags();
   const FsbmTab<R>& T = C.T;
@@ -341,16 +366,14 @@ extern "C" __global__ void fsbm_condense_unsure_f32(GROW_ARGS) {
   R* b = C.bins(o);
   double tt = hold[2 * (long)c], qq = hold[2 * (long)c + 1], del1in = sup[2 * (long)c], del2in = sup[2 * (long)c + 1];
   const int st = stage[c], kind = C.kind(tt, st);
-  R ff1r[FSBM_NKR + 1], ff3r[FSBM_NKR + 1], ff4r[FSBM_NKR + 1], ff5r[FSBM_NKR + 1], ff2r[FSBM_NKR * FSBM_ICEMAX + 1];
-  R ff1in[FSBM_NKR + 1], ff3in[FSBM_NKR + 1], ff4in[FSBM_NKR + 1], ff5in[FSBM_NKR + 1], ff2in[FSBM_NKR * FSBM_ICEMAX + 1];
-  R vr1_z[FSBM_NKR + 1], vr3_z[FSBM_NKR + 1], vr4_z[FSBM_NKR + 1], vr5_z[FSBM_NKR + 1], vr2_z[FSBM_NKR * FSBM_ICEMAX + 1];
+#define GROW_BINS(name) name = room.take<R>(FSBM_NKR + 1)
+  Lane<R> GROW_BINS(ff1r), GROW_BINS(ff3r), GROW_BINS(ff4r), GROW_BINS(ff5r), GROW_BINS(ff1in), GROW_BINS(ff3in), GROW_BINS(ff4in), GROW_BINS(ff5in),
+    GROW_BINS(vr1_z), GROW_BINS(vr3_z), GROW_BINS(vr4_z), GROW_BINS(vr5_z);
+#undef GROW_BINS
+  const Lane<R> crystals(0);      // there are none here, and the routines are built without them
   const R factor_p = (R)fx_sqrt(1.0e6 / (double)C.pcgs[o]);
 #pragma unroll 1
   for (int kr = 1; kr <= FSBM_NKR; ++kr) {
-    for (int ice = 1; ice <= FSBM_ICEMAX; ++ice) {
-      A2(vr2_z, kr, ice) = T2(T.vr2, kr, ice, FSBM_NKR) * factor_p;
-      A2(ff2r, kr, ice) = A2(ff2in, kr, ice) = RL(0.0);
-    }
     vr1_z[kr] = T.vr1[kr - 1] * factor_p; vr3_z[kr] = T.vr3[kr - 1] * factor_p;
     vr4_z[kr] = T.vr4[kr - 1] * factor_p; vr5_z[kr] = T.vr5[kr - 1] * factor_p;
     ff1r[kr] = ff1in[kr] = b[(FSBM_OFF_DROP + kr - 1) * n];
@@ -365,15 +388,15 @@ extern "C" __global__ void fsbm_condense_unsure_f32(GROW_ARGS) {
   const double pp = (double)C.pcgs[o];
   const R dtcond = C.length(st & 3), rhocgs = C.rhocgs[o];
   if (kind == GROW_DROPS)
-    e = onecond1<R>(tt, qq, pp, rhocgs, vr1_z, del1in, del2in, ff1r, ff1in, T, bb1_my, bb2_my, col, dtcond, isym1, isym2, isym3, isym4, isym5);
+    e = lanes::onecond1<R>(room, tt, qq, pp, rhocgs, vr1_z, del1in, del2in, ff1r, ff1in, T, bb1_my, bb2_my, col, dtcond, isym1, isym2, isym3, isym4, isym5);
   else if (kind == GROW_ICE)
-    e = onecond2<R>(tt, qq, pp, rhocgs, vr2_z, vr3_z, vr4_z, vr5_z, del1in, del2in, ff2r, ff2in, ff3r, ff3in, ff4r, ff4in, ff5r, ff5in, T, bb1_my,
-                    bb2_my, col, dtcond, isym1, isym2, isym3, isym4, isym5);
+    e = lanes::onecond2<R>(room, tt, qq, pp, rhocgs, crystals, vr3_z, vr4_z, vr5_z, del1in, del2in, crystals, crystals, ff3r, ff3in, ff4r, ff4in,
+                    ff5r, ff5in, T, bb1_my, bb2_my, col, dtcond, isym1, isym2, isym3, isym4, isym5);
   else
-    e = onecond3<R>(tt, qq, pp, rhocgs, vr1_z, vr2_z, vr3_z, vr4_z, vr5_z, del1in, del2in, ff1r, ff1in, ff2r, ff2in, ff3r, ff3in, ff4r, ff4in, ff5r,
-                    ff5in, T, bb1_my, bb2_my, col, dtcond, isym1, isym2, isym3, isym4, isym5, F.supsat_rederived);
+    e = lanes::onecond3<R>(room, tt, qq, pp, rhocgs, vr1_z, crystals, vr3_z, vr4_z, vr5_z, del1in, del2in, ff1r, ff1in, crystals, crystals, ff3r,
+                    ff3in, ff4r, ff4in, ff5r, ff5in, T, bb1_my, bb2_my, col, dtcond, isym1, isym2, isym3, isym4, isym5, F.supsat_rederived);
   if (e) { stage[c] = FSBM_FAILED(e); return; }
-  const R* ffd = F.hail ? ff5r : ff4r;
+  const Lane<R> ffd = F.hail ? ff5r : ff4r;
 #pragma unroll 1
   for (int kr = 1; kr <= FSBM_NKR; ++kr) {
     b[(FSBM_OFF_DROP + kr - 1) * n] = ff1r[kr];
@@ -382,6 +405,19 @@ extern "C" __global__ void fsbm_condense_unsure_f32(GROW_ARGS) {
   }
   C.open(c, o, tt, qq, fsbm_grown(st, kind, ff1r, ff3r, ffd));
 }
+extern "C" __global__ void fsbm_condense_unsure_f32(GROW_ARGS, char* room) {
+  typedef float R;
+  const FsbmGrow C(GROW_GIVEN);
+  // Whole warps of one kind: each list starts a new one.
+  for (int gid = GROW_THREAD; ; gid += GROW_THREADS) {
+    int at = gid, list = GROW_UNSURE;
+    while (list < GROW_KINDS && at >= ((GROW_COUNT(list) + 31) & ~31)) at -= (GROW_COUNT(list++) + 31) & ~31;
+    if (list == GROW_KINDS) return;
+    if (at < GROW_COUNT(list)) fsbm_condense_slowly(GROW_GIVEN, C, *C.place(round, list, at), LaneRoom(room, GROW_THREAD));
+  }
+}
+#undef GROW_THREAD
+#undef GROW_THREADS
 
 #undef GROW_CELL
 #undef GROW_COUNT

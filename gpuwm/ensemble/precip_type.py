@@ -128,7 +128,7 @@ def _await_nbm_step(directory, valid, key):
         return
     pending = directory / NBM_PENDING
     try:
-        start = int(pending.read_text().strip())
+        start = int(pending.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return
     if valid <= start:
@@ -194,11 +194,11 @@ class SavedFramePrecipType:
         prior = self.history.get(key)
         if prior is not None:
             for name in TOTALS:
-                prior[name].fill(np.nan)
+                prior[name] = np.full_like(prior[name], np.nan)      # a member's marks keep the old plane (step_back)
 
     def _kernel(self, device):
         if device not in self.kernels:
-            source = (Path(__file__).parents[1] / "core/kernels/precip_type.cu").read_text()
+            source = (Path(__file__).parents[1] / "core/kernels/precip_type.cu").read_text(encoding="utf-8")
             # --fmad=false: no multiply-add is fused, so each total is rounded as the Rust single-run path rounds it
             # (rw_wrfbatch ptype_series; ens-ptype check r2, defect 2).
             module = self.xp.RawModule(code=source, options=KERNEL_OPTIONS)

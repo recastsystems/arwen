@@ -12,7 +12,7 @@ Windows. On Linux:
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.1.4'
+python -m pip install 'gpuwm[all-cu13]==3.1.5'
 gpuwm doctor
 ```
 
@@ -22,7 +22,7 @@ On Windows, in PowerShell:
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu13]==3.1.4'
+python -m pip install 'gpuwm[all-cu13]==3.1.5'
 gpuwm doctor
 ```
 

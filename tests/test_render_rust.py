@@ -1441,7 +1441,8 @@ def test_list_products_reports_the_full_catalog(wrfout, tmp_path, capsys):
     # the 10 m wind times the 2 m deficit). This fixture stores T and REFL_10CM as its only 3-D fields, so
     # var:wrf_hdw is not listed for it: 452 - 1 = 451.
     # The 13 severe weather maps of enable_severe_diagnostics (3.1.2): 451 + 13 = 464.
-    assert "total=464" in out
+    # The five maps of a moving nest (gpuwm hunt): 469.
+    assert "total=469" in out
     for slug in ("uh_0to1km", "uh_0to2km", "uh_0to3km",
                  "composite_reflectivity_uh0to1km",
                  "composite_reflectivity_uh0to2km",
@@ -1999,7 +2000,7 @@ def test_an_adaptive_clocks_live_step_does_not_split_its_series(tmp_path):
     from gpuwm.render import history_series_groups
 
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00", "1974-04-03_20:00:00")
-    frames = [_write_wrfout(tmp_path / f"wrfout_d02_{stamp}", (stamp,), seed_offset=index)
+    frames = [_write_wrfout(tmp_path / f"wrfout_d02_{stamp.replace(':', '_')}", (stamp,), seed_offset=index)
               for index, stamp in enumerate(stamps)]
     for frame, step in zip(frames, (6.0, 4.5, 3.0)):
         with netCDF4.Dataset(frame, "a") as dataset:
@@ -2018,12 +2019,12 @@ def test_a_moving_nests_earlier_places_close_its_later_places_windows(tmp_path):
 
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00",
               "1974-04-03_20:00:00", "1974-04-03_21:00:00")
-    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    second = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00", stamps[1:2],
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    second = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_19_00_00", stamps[1:2],
                            seed_offset=1)
-    third = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_20:00:00",
+    third = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_20_00_00",
                                 stamps[2:3], i_parent_start=6, seed_offset=2)
-    fourth = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_21:00:00",
+    fourth = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_21_00_00",
                                  stamps[3:], i_parent_start=7, seed_offset=3)
     groups = history_series_groups([fourth, third, second, first])
     assert ([first, second], []) in groups
@@ -2048,8 +2049,8 @@ def test_a_moving_nests_earlier_places_close_its_later_places_windows(tmp_path):
 @needs_renderer
 def test_the_first_hour_after_a_move_draws_its_1h_rain(tmp_path, capsys):
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00")
-    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    moved = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    moved = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19_00_00",
                                 stamps[1:], i_parent_start=6, seed_offset=1)
     out = tmp_path / "png"
     rc = cli.main(["render", str(first), str(moved), "--engine", "rust", "--series",
@@ -2065,8 +2066,8 @@ def test_the_first_hour_after_a_move_draws_its_1h_rain(tmp_path, capsys):
     # is never subtracted.
     lying = tmp_path / "lying"
     lying.mkdir()
-    early = _write_wrfout(lying / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    late = _write_moved_wrfout(lying / "wrfout_d02_1974-04-03_19:00:00", stamps[1:],
+    early = _write_wrfout(lying / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    late = _write_moved_wrfout(lying / "wrfout_d02_1974-04-03_19_00_00", stamps[1:],
                                i_parent_start=6, seed_offset=1)
     import netCDF4
     with netCDF4.Dataset(late, "a") as dataset:
@@ -2108,9 +2109,9 @@ def test_a_moving_nests_maps_follow_the_nest_frame_by_frame(tmp_path, capsys):
     whole track it covers."""
 
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00")
-    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
     # Three parent cells east: nine of the sixteen nest columns.
-    moved = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+    moved = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19_00_00",
                                 stamps[1:], i_parent_start=8, seed_offset=1)
     series_out, alone_out = tmp_path / "series", tmp_path / "alone"
     rc = cli.main(["render", str(first), str(moved), "--engine", "rust", "--series",
@@ -2121,7 +2122,7 @@ def test_a_moving_nests_maps_follow_the_nest_frame_by_frame(tmp_path, capsys):
     alone = tmp_path / "alone-history"
     alone.mkdir()
     rc = cli.main(["render", str(_write_moved_wrfout(
-                       alone / "wrfout_d02_1974-04-03_19:00:00", stamps[1:],
+                       alone / "wrfout_d02_1974-04-03_19_00_00", stamps[1:],
                        i_parent_start=8, seed_offset=1)),
                    "--engine", "rust", "--products", "2m_temperature",
                    "--size", "400x300", "--run-stamp", "off", "--out", str(alone_out)])
@@ -2132,7 +2133,7 @@ def test_a_moving_nests_maps_follow_the_nest_frame_by_frame(tmp_path, capsys):
     still.mkdir()
     still_out = tmp_path / "still"
     rc = cli.main(["render", *(str(_write_moved_wrfout(
-                       still / f"wrfout_d02_{stamp}", (stamp,), i_parent_start=8,
+                       still / f"wrfout_d02_{stamp.replace(':', '_')}", (stamp,), i_parent_start=8,
                        seed_offset=index)) for index, stamp in enumerate(stamps)),
                    "--engine", "rust", "--series", "--products", "2m_temperature,qpf_1h",
                    "--size", "400x300", "--run-stamp", "off", "--out", str(still_out)])
@@ -2183,8 +2184,8 @@ def test_a_nest_fixed_in_a_moving_parent_draws_its_1h_rain_after_the_parent_move
     from gpuwm.render import history_series_groups
 
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00")
-    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    ridden = _write_ridden_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    ridden = _write_ridden_wrfout(tmp_path / "wrfout_d02_1974-04-03_19_00_00",
                                   stamps[1:], cells=6, seed_offset=1)
     assert ([first, ridden], [first]) in history_series_groups([ridden, first])
 
@@ -2201,8 +2202,8 @@ def test_a_nest_fixed_in_a_moving_parent_draws_its_1h_rain_after_the_parent_move
     # not joined, and the series stays on its own.
     far = tmp_path / "far"
     far.mkdir()
-    early = _write_wrfout(far / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    gone = _write_ridden_wrfout(far / "wrfout_d02_1974-04-03_19:00:00", stamps[1:],
+    early = _write_wrfout(far / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    gone = _write_ridden_wrfout(far / "wrfout_d02_1974-04-03_19_00_00", stamps[1:],
                                 cells=_NX + 2, seed_offset=1)
     assert sorted(history_series_groups([gone, early])) == sorted(
         [([early], []), ([gone], [])])
@@ -2218,12 +2219,12 @@ def _far_travelled_nest(root):
 
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00",
               "1974-04-03_20:00:00", "1974-04-03_21:00:00")
-    first = _write_wrfout(root / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    second = _write_wrfout(root / "wrfout_d02_1974-04-03_19:00:00", stamps[1:2],
+    first = _write_wrfout(root / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    second = _write_wrfout(root / "wrfout_d02_1974-04-03_19_00_00", stamps[1:2],
                            seed_offset=1)
-    third = _write_moved_wrfout(root / "wrfout_d02_1974-04-03_20:00:00",
+    third = _write_moved_wrfout(root / "wrfout_d02_1974-04-03_20_00_00",
                                 stamps[2:3], i_parent_start=8, seed_offset=2)
-    fourth = _write_moved_wrfout(root / "wrfout_d02_1974-04-03_21:00:00",
+    fourth = _write_moved_wrfout(root / "wrfout_d02_1974-04-03_21_00_00",
                                  stamps[3:], i_parent_start=11, seed_offset=3)
     return first, second, third, fourth
 
@@ -2309,10 +2310,10 @@ def test_a_series_joined_across_moves_asks_for_each_wanted_frame(monkeypatch):
 def test_a_place_with_two_frames_draws_them_without_its_baselines(tmp_path, capsys,
                                                                    monkeypatch):
     stamps = ("1974-04-03_18:00:00", "1974-04-03_19:00:00", "1974-04-03_20:00:00")
-    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18:00:00", stamps[:1])
-    second = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19:00:00",
+    first = _write_wrfout(tmp_path / "wrfout_d02_1974-04-03_18_00_00", stamps[:1])
+    second = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_19_00_00",
                                  stamps[1:2], i_parent_start=8, seed_offset=1)
-    third = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_20:00:00",
+    third = _write_moved_wrfout(tmp_path / "wrfout_d02_1974-04-03_20_00_00",
                                 stamps[2:], i_parent_start=8, seed_offset=2)
     launched = []
     real = rustwx.run_renderer_series
@@ -3566,7 +3567,7 @@ def _write_plane_history(path, stamps, *, coordinates="absent", dx=120.0, winds=
 def test_an_idealized_plane_history_draws_on_kilometre_axes(tmp_path, capsys, coordinates):
     import json
 
-    paths = [_write_plane_history(tmp_path / f"wrfout_d01_{stamp}", (stamp,),
+    paths = [_write_plane_history(tmp_path / f"wrfout_d01_{stamp.replace(':', '_')}", (stamp,),
                                   coordinates=coordinates)
              for stamp in _PLANE_STAMPS]
     out = tmp_path / "png"
@@ -3591,7 +3592,7 @@ def test_an_idealized_plane_history_draws_on_kilometre_axes(tmp_path, capsys, co
 def test_series_grouping_reads_an_idealized_plane(tmp_path):
     from gpuwm.render import group_history_series
 
-    first, last = (_write_plane_history(tmp_path / f"wrfout_d01_{stamp}", (stamp,))
+    first, last = (_write_plane_history(tmp_path / f"wrfout_d01_{stamp.replace(':', '_')}", (stamp,))
                    for stamp in _PLANE_STAMPS)
     # The same folder, grid number and times on another spacing is another plane.
     coarse = _write_plane_history(tmp_path / "wrfout_d01_coarse", _PLANE_STAMPS[1:], dx=240.0)
@@ -3612,7 +3613,7 @@ def test_a_plain_render_of_an_idealized_plane_draws_its_hub_and_catalog_maps(tmp
     still draws the plane's maps without reading XLAT."""
     import json
 
-    history = _write_plane_history(tmp_path / f"wrfout_d01_{_PLANE_STAMPS[1]}",
+    history = _write_plane_history(tmp_path / f"wrfout_d01_{_PLANE_STAMPS[1].replace(':', '_')}",
                                    _PLANE_STAMPS[1:], winds=True)
     plain = tmp_path / "plain"
     rc = cli.main(["render", str(history), "--engine", "rust", "--out", str(plain)])

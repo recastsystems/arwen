@@ -157,6 +157,9 @@ BRIDGE_ABI_MARKERS = {
     # ``--abi`` prints it and the binary carries it as bytes.
     "rw_nbm_slr": b"gpuwm-rw-nbm-slr.v1 --frame --hours snowlr_index.json GPUWM_NBM_SNOW_RATIO_DIR",
     "rw_verify": b"gpuwm.verify-visuals.request.v1",
+    # The storm door ``gpuwm hunt`` asks (``rw_wrfbatch --storms``), as its ``--storms --abi`` prints it.  What the
+    # renderer draws is asked apart from this, by gpuwm.rustwx.RENDERER_ABI_MARKER.
+    "rw_wrfbatch": b"gpuwm.storms.v1 find again look sum",
     "rw_scorecard": b"gpuwm.obs-scorecard.manifest.v1",
     "rw_compare": b"gpuwm.reference-input.v1",
     # The nowcast frames converter's ``--abi`` line, which its main()

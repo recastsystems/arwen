@@ -100,11 +100,15 @@ def upload_buffer(cp, nbytes):
     return np.empty(nbytes, np.uint8) if owner is None else owner
 
 
-def download_buffer(cp, shape, dtype, purpose):
-    """Return (owner, array). A missing pinned owner requires a blocking copy."""
+def download_buffer(cp, shape, dtype, purpose, *, lock=True):
+    """Return (owner, array). A missing pinned owner requires a blocking copy.
+
+    ``lock=False`` asks for ordinary memory, which goes back to the system
+    when the array does: locked blocks are kept for the next one.
+    """
     size = int(np.prod(shape, dtype=np.int64)) * np.dtype(dtype).itemsize
     owner = try_pinned(cp, size, f"Could not lock {purpose} memory. "
-                       "Synchronous copies may pause stepping.")
+                       "Synchronous copies may pause stepping.") if lock else None
     # With buffer=None the array owns ordinary memory, including for a
     # scalar, whose zero-dimensional shape must survive the transfer.
     return owner, np.ndarray(shape, dtype=dtype, buffer=owner)

@@ -34,7 +34,7 @@ RANKED_PROCESSES = frozenset({
     "emission.fire", "plumerise.freitas", "wetdep.ls", "optics.gocart",
     "mixing.vertmx", "convection.grell",
     "emission.dust", "settling.gocart", "drydep.gocart", "coupling.thompson",
-    "emission.seasalt", "emission.inventory", "aging.gocart", "drydep.wesely",
+    "emission.seasalt", "emission.inventory", "aging.gocart", "drydep.wesely", "chem.sulfur",
 })
 
 

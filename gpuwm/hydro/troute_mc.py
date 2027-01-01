@@ -176,9 +176,9 @@ def module(strict=None):
 def _module(device_id, strict):
     from gpuwm.core.ieee_module import compile_module
     root = Path(__file__).parent
-    source = (root / "kernels/troute_mc.cu").read_text()
+    source = (root / "kernels/troute_mc.cu").read_text(encoding="utf-8")
     if strict:
-        witness = (root.parent / "core/kernels/glibc_flt32.cuh").read_text()
+        witness = (root.parent / "core/kernels/glibc_flt32.cuh").read_text(encoding="utf-8")
         source = "#define GPUWM_MC_STRICT\n" + witness + "\n" + source
     options = ("--std=c++17", "--ftz=false", "--prec-div=true", "--prec-sqrt=true")
     if strict:

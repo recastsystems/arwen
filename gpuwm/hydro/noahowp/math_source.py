@@ -15,12 +15,12 @@ def preamble(numerics):
                           ("LOG10","log10f"),("TANH","tanhf"),("ATAN","atanf"),
                           ("SIN","sinf"),("COS","cosf"),("ASIN","asinf")))+"\n"
     root = Path(__file__).resolve().parents[2]/"core/kernels"
-    leaves = (root/"noahmp_leaves.cu").read_text()
+    leaves = (root/"noahmp_leaves.cu").read_text(encoding="utf-8")
     leaves = leaves[leaves.index("#define AD"):leaves.index("// module_sf_noahmplsm.F:204-220")]
-    energy = (root/"noahmp_energy.cu").read_text()
+    energy = (root/"noahmp_energy.cu").read_text(encoding="utf-8")
     energy = energy[energy.index("__constant__ float NMPE_EXPM1F_Q"):energy.index("// Flat slot layout.")]
-    log10 = Path(__file__).with_name("log10.cu").read_text()
-    trig = (root/"glibc_trig_flt32.cuh").read_text()
+    log10 = Path(__file__).with_name("log10.cu").read_text(encoding="utf-8")
+    trig = (root/"glibc_trig_flt32.cuh").read_text(encoding="utf-8")
     return "typedef float real;\n"+leaves+energy+log10+trig+"\n"+"\n".join(
         f"#define OWP_{a} {b}" for a,b in (("POW","r_pow"),("EXP","r_exp"),
             ("LOG","r_log"),("LOG10","owp_log10"),("TANH","nmpe_tanhf"),("ATAN","glibc_atanf"),

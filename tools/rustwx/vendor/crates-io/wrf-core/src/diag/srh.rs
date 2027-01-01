@@ -70,7 +70,7 @@ impl WindColumns {
 fn storm_stack(f: &WrfFile, t: usize, method: StormMotionMethod) -> WrfResult<SharedField> {
     let weighted = method == StormMotionMethod::PressureWeighted;
     let inputs = || {
-        let pressure = if weighted { Some((f.pressure_hpa(t)?, f.psfc(t)?)) } else { None };
+        let pressure = if weighted { Some((f.pressure_hpa(t)?, f.ground_pressure(t)?)) } else { None };
         Ok((WindColumns::read(f, t)?, pressure))
     };
     f.stack(&storm_stack_key(method, t), inputs, |(columns, pressure)| {
@@ -157,7 +157,7 @@ pub fn compute_srh_field(
     let cosa = f.cosalpha(t)?;
     let h_agl = f.height_agl(t)?;
     let pres_hpa = f.pressure_hpa(t)?;
-    let psfc_hpa: Vec<f64> = f.psfc(t)?.iter().map(|p| p / 100.0).collect();
+    let psfc_hpa: Vec<f64> = f.ground_pressure(t)?.iter().map(|p| p / 100.0).collect();
     let u10_grid = f.u10(t)?;
     let v10_grid = f.v10(t)?;
 

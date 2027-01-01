@@ -7,6 +7,12 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+if __name__ != "__main__":
+    from conftest import requires_cupy
+else:                                   # test_first_window_without_device starts this file as a program
+    def requires_cupy(test):
+        return test
+
 
 def _cfg():
     return SimpleNamespace(nz=49, moist=True, specified=True, spec_zone=1,
@@ -76,6 +82,7 @@ def _check_sources():
     assert not collect(shape)
 
 
+@requires_cupy
 def test_first_window_without_device():
     # The numerics mode and driver visibility must be fixed before imports.
     import gpuwm

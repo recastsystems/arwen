@@ -162,7 +162,7 @@ def reclaim(root=None, *, keep=KEEP_STARTS, protected=(), dry_run=False, include
         pinned = {str(p) for v in protected if (p := _start(v, root)) is not None}
         for path in (root / ".references").glob("*.json"):
             try:
-                row = json.loads(path.read_text())
+                row = json.loads(path.read_text(encoding="utf-8"))
                 live = (_alive(row["pid"]) if row.get("pid") is not None
                         else Path(row["owner"]).exists())
                 if live:
@@ -186,7 +186,7 @@ def reclaim(root=None, *, keep=KEEP_STARTS, protected=(), dry_run=False, include
                 if not include_legacy and not (start / "retention-managed.json").is_file():
                     pinned.add(str(start))
                 try:
-                    request = json.loads((start / "door-request.json").read_text())
+                    request = json.loads((start / "door-request.json").read_text(encoding="utf-8"))
                     group = (provider.name, _domain(request))
                     stamp = (start / "hydro-door.toml").stat().st_mtime_ns
                 except (OSError, ValueError, KeyError, TypeError):

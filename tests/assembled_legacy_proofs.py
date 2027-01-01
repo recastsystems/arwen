@@ -3,8 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = 'd103c24b4fec5e4b6e081126098c7c830049d42b0559b472cc22a9d598ffbc0e'
-DIFFUSION_CACHE_EXTENSION_SHA = "75b11d2ebb0f8467c21d2183717b9442aa3b256e4bfc42270c514e62f68f3959"
+SOURCE_EXTENSION_SHA = '33ee9297e77ab2eeba00a65767f83499a5b30cf8222e4a0d22e498f6e801f8d7'
+DIFFUSION_CACHE_EXTENSION_SHA = "6e427eac6a1ed622a0c1a8fdfc8c419bc26b81ae052744e3e366f89d379c5313"
 
 PROOF_SHAS = {
     # Recaptured for the 3.0.0 fix batch after a comment-only glibc_flt32.cuh edit moved smag2d's
@@ -383,7 +383,8 @@ def _source_extension(root, name, before, after, schema=None):
         # Re-measured for 3.1.4 (the loader, acoustic.py, dycore.py, nvrtc_ptx_cache.py and smallstep_vertical_oracle.py): base
         # 02daa8a760 (the tip of the previous seal) against a3646e9cdf, CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
         # differing words in all three families; the four beside the loader re-earned as moved sources.  Previously 57d11aed91.
-        assert replay["base"] == "02daa8a76008d787ed0db3ec44f74d7bbff31b06"
+        # Strict replay of a3646e9cdf and f6bfe0a34c matched every word after the dynamics and compiler cache changes.
+        assert replay["base"] == "a3646e9cdf722dacb90b3df69e3aa0d04e927141"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

@@ -17,7 +17,7 @@ def _num(v):
 
 def write(doc: dict, out: Path):
     groups = doc["groups"]
-    with open(out / "points.csv", "w", newline="") as f:
+    with open(out / "points.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["group", "kind", "members", "var", "units", "lead", "n", "bias", "rmse", "mae", "spread", "spread_obs",
                     "spread_error_ratio", "spread_error_ratio_corrected", "crps", "crps_fair", "rank_outer_over_flat"])
@@ -28,7 +28,7 @@ def write(doc: dict, out: Path):
                                 *(_num(row.get(k)) for k in ("bias", "rmse", "mae", "spread", "spread_obs",
                                                              "spread_error_ratio", "spread_error_ratio_corrected",
                                                              "crps", "crps_fair", "rank_outer_over_flat"))])
-    with open(out / "rank.csv", "w", newline="") as f:
+    with open(out / "rank.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["group", "var", "lead", "n", "bins"])
         for g, gd in groups.items():
@@ -38,7 +38,7 @@ def write(doc: dict, out: Path):
                 for row in [dict(vd["all"], lead="all")] + vd["leads"]:
                     if row.get("rank"):
                         w.writerow([g, var, row["lead"], row["n"], " ".join(str(x) for x in row["rank"])])
-    with open(out / "events.csv", "w", newline="") as f, open(out / "reliability.csv", "w", newline="") as fr:
+    with open(out / "events.csv", "w", newline="", encoding="utf-8") as f, open(out / "reliability.csv", "w", newline="", encoding="utf-8") as fr:
         w, wr = csv.writer(f), csv.writer(fr)
         w.writerow(["group", "kind", "event", "where", "radius_cells", "lead", "n", "base_rate", "brier",
                     "brier_climatology", "bss", "roc_area"])
@@ -52,7 +52,7 @@ def write(doc: dict, out: Path):
                                 *(_num(row.get(k)) for k in ("base_rate", "brier", "brier_climatology", "bss", "roc_area"))])
                 for p, o, c in ed["all"].get("reliability", []):
                     wr.writerow([g, name, where, r, p, o, c])
-    with open(out / "fss.csv", "w", newline="") as f:
+    with open(out / "fss.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["group", "event", "window_cells", "lead", "efss", "member_fss_mean", "dispersion_fss", "obs_frac", "fc_frac"])
         for g, gd in groups.items():

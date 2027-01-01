@@ -53,9 +53,17 @@ products are computed on the CPU ...`), then computes on the CPU. `gpuwm
 doctor` checks the same thing before a run on its "GPU post kernels" line,
 and `manifest.json` records the device of every group of every frame.
 
-Measured on a 600 x 353 x 50 CONUS 9 km WOOF frame (279 messages): 6.6 s
-with one RTX 5090 (post-processing about 1 s, the rest reading the history
-and packing) and 12.1 s on 8 CPU threads.
+The postprocessor divides independent columns into strips and processes
+horizontal stencils in batches of whole levels. Its target for the arrays
+in each batch is 256 MiB. Driver memory, kernels and a minimum of one
+complete level for horizontal operations also need space. Intermediate
+volumes and finished fields live in host memory.
+
+Rust packs the model's binary32 planes in parallel on the CPU, then writes
+the records in field order and renames the completed file. Packing itself
+does not open a GPU. The same code handles simple packing, complex packing
+with spatial differences and fixed-scale product profiles. The default
+remains 20-bit complex packing with second differences.
 
 ## Options
 

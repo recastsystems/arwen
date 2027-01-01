@@ -521,6 +521,51 @@ def fit_main(args):
     return 0
 
 
+def sync_main(args):
+    """Write a complete new set from the dimensions already in the TOML."""
+    from gpuwm.companion_domains import (
+        _build, _refresh_root_fetch, _with_edge_cadence, candidate_route_files)
+    from gpuwm.companion_setups import _resolve_declared_paths
+    from gpuwm.config_authority import read_config_authority
+    from gpuwm.hrrr_route_inputs import route_input_paths
+    from gpuwm.toml_document import emit_experiment_toml
+
+    authority = read_config_authority(args.template)
+    target = (args.out or args.template.with_name(args.template.stem + "-synced.toml")).expanduser()
+    out = target.absolute()
+    if out.suffix.lower() != ".toml":
+        raise ValueError("Choose a file ending in .toml for --out.")
+    if any(os.path.lexists(path) for path in (out, *route_input_paths(out).values())):
+        raise ValueError("That name is already in use. Choose a new file with --out.")
+
+    raw = config_tables(authority.payload)
+    original = _build(raw, authority.source)
+    if original.projection is None:
+        raise ValueError("Add [projection] to the configuration so the grid can be rebuilt.")
+    if out.parent.resolve() != authority.base_dir:
+        _resolve_declared_paths(raw, base_dir=authority.base_dir, source=authority.source)
+        if raw.get("fetch", {}).get("out"):
+            from gpuwm.case_data import config_fetch_out
+            raw["fetch"]["out"] = str(config_fetch_out(raw, base_dir=authority.base_dir))
+        if raw.get("fetch", {}).get("source_root"):
+            root = Path(raw["fetch"]["source_root"]).expanduser()
+            raw["fetch"]["source_root"] = str(authority.base_dir / root)
+    wps = authority.source.with_suffix(".namelist.wps")
+    if raw.get("case_data", {}).get("wps_namelist"):
+        wps = authority.base_dir / raw["case_data"]["wps_namelist"]
+        raw["case_data"]["wps_namelist"] = out.with_suffix(".namelist.wps").name
+    _refresh_root_fetch(raw, original)
+    text = emit_experiment_toml(raw)
+    exp = _build(tomllib.loads(text), out)
+    _, companions = candidate_route_files(
+        _with_edge_cadence(raw), original, exp, out, original_wps=wps)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _publish_new_files([*companions, (out, text)])
+    command = "go" if raw.get("fetch") and "case_data" not in raw else "check"
+    print(f"Wrote {target} and its matching grid files.\ngpuwm {command} {_command_path(target)}")
+    return 0
+
+
 def _tiles_grid_names(grids):
     return ", ".join(f"d{int(grid):02d}" for grid in grids)
 
@@ -910,6 +955,11 @@ def register_cli(subparsers):
     parser.add_argument("--write", action="store_true", help="write the reviewed TOML, "
                         "the fit receipt, and every file its input route reads beside it")
     parser.set_defaults(func=fit_main)
+    sync = subparsers.add_parser(
+        "domain-sync", help="rebuild grid files and the download area after editing nx or ny")
+    sync.add_argument("template", type=Path, metavar="CONFIG", help="the edited .toml file")
+    sync.add_argument("--out", type=Path, help="new file name (default CONFIG-synced.toml)")
+    sync.set_defaults(func=sync_main)
     tiles = subparsers.add_parser(
         "domain-tiles", help="review an automatic tile-streaming copy; preserve forecast settings")
     tiles.add_argument("template", type=Path, help="ordinary complete experiment TOML")

@@ -40,7 +40,7 @@ def matched_gauges(manifest_path, node_ids):
         return [], f"prepared fabric has no gauges.json ({gauges_path.parent})"
     roster = set(node_ids)
     matched, stations = [], {}
-    for row in json.loads(gauges_path.read_text()).get("rows", []):
+    for row in json.loads(gauges_path.read_text(encoding="utf-8")).get("rows", []):
         feature = str(row.get("feature_id", ""))
         local = feature.rsplit("-", 1)[-1]
         if local.isdigit() and str(int(local)) in roster and str(int(local)) not in stations:
@@ -58,7 +58,7 @@ def water_cells(physics, manifest_path, out):
     """
     from .windows import whole_field
     mask = whole_field(physics, "landmask")
-    grid = json.loads(Path(manifest_path).read_text()).get("grid") or {}
+    grid = json.loads(Path(manifest_path).read_text(encoding="utf-8")).get("grid") or {}
     if mask is None or tuple(mask.shape) != (grid.get("ny"), grid.get("nx")):
         return None
     out.write_bytes((mask < 0.5).astype("u1").tobytes())
@@ -103,7 +103,7 @@ def publish(physics, settings, *, outdir, dx_m, begin=0.0, renderer_runner=None)
                 receipt["products"].append({"history": history, "status": "gap",
                                             "gap": "history formats exclude renderer_request"})
                 continue
-            request = json.loads(request_path.read_text())
+            request = json.loads(request_path.read_text(encoding="utf-8"))
             gauges, why = matched_gauges(manifest, request.get("node_ids", []))
             request["gauges"] = gauges
             request["domain"] = domain
@@ -117,14 +117,14 @@ def publish(physics, settings, *, outdir, dx_m, begin=0.0, renderer_runner=None)
                 water = water_cells(physics, manifest, request_path.parent / "water-cells.u8")
                 if water is not None:
                     argv.append(str(water))
-                result = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+                result = subprocess.run(argv, capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace")
                 if result.returncode:
                     raise RuntimeError(f"routing map binding failed: {result.stderr[-2000:]}")
                 binding = json.loads(result.stdout)
                 request["terrain"] = binding["terrain"]
                 request["source_label"] = "Coupled discharge; prepared channel cells; no obs"
                 receipt["map_binding"] = binding
-            request_path.write_text(json.dumps(request, indent=2) + "\n")
+            request_path.write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
             entry = {"history": history, "request": str(request_path), "domain": domain,
                      "gauges": gauges, "gauge_gap": why}
             if why:
@@ -138,7 +138,7 @@ def publish(physics, settings, *, outdir, dx_m, begin=0.0, renderer_runner=None)
                 # prevents: every covered run without a gauge table reported
                 # hydro_products "partial" (a 5070 Ti host, 2026-10-21), so a
                 # real missing product read the same.
-                rendered = json.loads(Path(entry["renderer_receipt"]).read_text())
+                rendered = json.loads(Path(entry["renderer_receipt"]).read_text(encoding="utf-8"))
                 maps = [p for p in rendered.get("outputs", [])
                         if Path(p).suffix == ".png" and "streamflow_map" in Path(p).parts
                         and Path(p).is_file()]
@@ -205,7 +205,7 @@ def finalize_forecast(physics, *, outdir, dx_m, forecast_seconds, atmosphere_ste
     block["hydro_products"] = publish(physics, current_settings(), outdir=outdir, dx_m=dx_m, begin=begin)
     path = Path(outdir) / "hydro-receipt.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(block, indent=2) + "\n")
+    path.write_text(json.dumps(block, indent=2) + "\n", encoding="utf-8")
     if error is not None:
         raise error
     refuse_if_over_budget(block["hydro_cost"])

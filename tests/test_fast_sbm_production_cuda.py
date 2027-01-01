@@ -8,6 +8,22 @@ from gpuwm.core.fast_sbm_cuda import launch
 from tools.fast_sbm_host import host as H,replay as RP
 from tools.fast_sbm_wrf480_oracle import fixtures as fx
 
+
+@pytest.fixture(autouse=True, scope="module")
+def strict_numerics():
+    """The processor's program holds WRF's statements, each product rounded. THE BREAKAGE THIS PREVENTS: outside strict numerics the
+    card's program has a correction of its own (FSBM_COLLISIONS_KEEP_DIGITS) and fuses multiply-adds, so 18 comparisons word for word
+    were red though both sides did what they should. test_fast_sbm_cells.py and test_fast_sbm_short.py hold a default run's forms."""
+    from gpuwm.core import fast_sbm_cuda as sbm
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GPUWM_NUMERICS", "strict")
+        patch.setattr("gpuwm.numerics._mode", None)
+        for name in ("GPUWM_BINARY32", "GPUWM_BINARY64"): patch.delenv(name, raising=False)
+        sbm.module.cache_clear()
+        yield
+    sbm.module.cache_clear()
+
+
 @pytest.mark.parametrize("family",("kc1","kc2edge"))
 def test_packaged_cuda_entry_matches_host(family):
     case=RP.Case(family,"o32")

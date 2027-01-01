@@ -15,7 +15,7 @@ from gpuwm.ensemble.prepared_batch import (
 
 
 def _source():
-    cfg = RunConfig(nx=8, ny=8, nz=8, dx=3000.0, dy=3000.0, ztop=12000.0, dt=12.0,
+    cfg = RunConfig(nx=8, ny=8, nz=8, dx=3000.0, dy=3000.0, hailcast_opt=0, ztop=12000.0, dt=12.0,
         run_seconds=120.0, time_step_sound=4, moist=True, mp_physics=8,
         sf_sfclay_physics=91, sf_surface_physics=2, bl_pbl_physics=1,
         ra_lw_physics=4, ra_sw_physics=4, ra_rrtmg_variant="rrtmg_legacy")

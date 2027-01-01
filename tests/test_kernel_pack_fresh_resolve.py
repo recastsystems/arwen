@@ -56,6 +56,12 @@ SERVED = {**{(*combination, "cupy-14.3"): identity for combination, identity in 
           **{(*combination, "cupy-14.2"): identity for combination, identity in EARLIER_CUPY.items()}}
 
 
+def test_startup_recognises_the_cupy_releases_recorded_for_each_install():
+    from gpuwm.kernel_aot import RECORDED_CUPY
+    for combination in FRESH_RESOLVES:
+        assert {row["cupy"] for key, row in SERVED.items() if key[:-1] == combination} == set(RECORDED_CUPY)
+
+
 def test_every_measured_extra_is_a_gpu_extra_of_this_package():
     extras = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
     declared = extras["project"]["optional-dependencies"]

@@ -55,7 +55,7 @@ def build_request(args):
         profile = profile_table['profiles'][args.earth2]
     except KeyError:
         raise ml.MlExportRefusal('unknown Earth2 grid profile: ' + args.earth2) from None
-    consumers = json.loads(AUTHORITY.read_text())['consumers']
+    consumers = json.loads(AUTHORITY.read_text(encoding="utf-8"))['consumers']
     channels = []
     for name in (args.consumers or '').split(','):
         if not name:
@@ -101,7 +101,7 @@ def main(args):
     try:
         if args.list:
             document = dict(profiles=ml._load('profiles')['profiles'],
-                            consumers=json.loads(AUTHORITY.read_text())['consumers'])
+                            consumers=json.loads(AUTHORITY.read_text(encoding="utf-8"))['consumers'])
             print(json.dumps(document, indent=2))
             return ml.EXIT_OK
         request = build_request(args)

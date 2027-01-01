@@ -1124,8 +1124,8 @@ using namespace ad;
 
     out_cu = OUT_DIR / FORMS[form][0]
     out_manifest = OUT_DIR / FORMS[form][1]
-    out_cu.write_text("\n".join(parts), encoding="utf-8")
-    out_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    out_cu.write_text("\n".join(parts), encoding="utf-8", newline="\n")
+    out_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

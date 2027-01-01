@@ -24,10 +24,10 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - **`gpuwm domain` fits larger domains on the same card** on Linux: at 3 km 438 x 350 points on 8 GB, 512 x 408 on 10 GB, 584 x 466 on 12 GB,
   694 x 556 on 16 GB, 868 x 694 on 24 GB and 1012 x 810 on 32 GB; at 12 km from the GFS 374 x 298 on 8 GB, 444 x 354 on 10 GB and
   500 x 400 on 12 GB. Arrays of a step that are never needed at the same time share their memory, with the same numbers in the
-  files. A larger domain takes longer by as much, and the command names the option that gives a smaller, faster one.
+  files. The command names the option for a smaller domain.
 - `gpuwm domain` never offers a smaller domain for a card with more memory, plans large domains in tiles on 9 to 11 GB cards too, and
   says when the computer's own memory sets the size.
-- The RUC land surface takes a shorter pass over the soil columns, in nests and in the 3 km default of `gpuwm domain`.
+- In nests and in the 3 km default of `gpuwm domain`, the RUC land surface can reuse the memory MYNN uses for its columns.
 - A 3 km main domain of up to a full HRRR cut-out runs whole on a 16 GB card where its memory allows, and a run that just misses
   says how much card memory is free and how much it needs.
 - **Main domains of ordinary size stay whole on a 16 GB card.** The card memory a whole main domain needs is counted from what such
@@ -36,8 +36,8 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
   stay whole on the card and take 229 ms a step. 3.1.2 ran this forecast in 8 tiles at 1,989 ms a step.
 - MYNN takes as many columns at a time as the card has processors for, in whole domains and in every window of a run in tiles.
 - Domains that choose their own time step keep their fields on the card in tiles when the step changes.
-- A run goes on while its log, its progress record, a checkpoint and a history frame are written, and a frame is packed on the card
-  where that saves time; the pause after a frame is shorter.
+- A run continues while the program writes the log, progress record, checkpoints and history frames. The program can pack
+  history frames on the card.
 - Main domains with moist theta (`use_theta_m = 1`) and `diff_opt = 2`, as in WRF's own example settings, take the fast steps.
 - Main domains with fifth-order vertical advection move and mix their water species and number concentrations in fewer passes over
   the card's memory, the 3 km default of `gpuwm domain` among them.
@@ -45,7 +45,8 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - Storm nests, and main domains with Thompson microphysics, skip the empty blocks in the transport of their moisture and
   hydrometeors where they run with moist theta (`use_theta_m = 1`), `diff_opt = 1`, `km_opt = 4` and third-order vertical
   advection, with the same results to the last bit.
-- **Fast SBM (`mp_physics = 30`) takes much less time a step and less card memory**, with the same results to the last bit.
+- **Fast SBM (`mp_physics = 30`) processes columns in batches and transports groups of scalars together**, with the same results
+  to the last bit.
 - NSSL microphysics takes its short column loops up to 128 levels, and its first step above 64 levels leaves up to 3 GB more of the
   card free.
 - Every microphysics scheme takes up to 1,024 levels, whole and in tiles. The partly implicit vertical advection runs with up to
@@ -66,7 +67,7 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
   preparation and with `gpuwm go --prepared-root`.
 - A run in tiles keeps one row of its start on the card while it loads, so a large domain starts within its planned card memory.
 - `gpuwm run --met-em` and `gpuwm run --wrfinput` take the fast steps and the memory plan of `gpuwm go` for one main domain.
-- Large-eddy nests in windows keep their fields on the card where that is faster, and the review announces the windows that run.
+- Large-eddy nests in windows can keep their fields on the card. The review announces the windows that run.
 - Large-eddy nests inside one forecast take the fast mixing, filter and, with moist theta, transport steps, each by its own size, at
   the sizes and levels of a downscaled nest: up to 2,880 x 640 with NSSL and 500 x 500 with Thompson, 49 to 320 levels.
 - Slope radiation with topographic shading (`slope_rad = 1`, `topo_shading = 1`) runs in tiles.
@@ -98,7 +99,7 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - Main domains with GFDL (`ra_lw_physics = 99`) or CAM (`3`) radiation in tiles stay within the card memory their plan names.
 - Grell-Freitas cumulus shares the memory of a window with the other schemes, which leaves room for larger windows.
 - Domains in tiles with Grell-Freitas cumulus give the same result as the whole domain on busy machines too.
-- A nest that moves inside a run in tiles gets its next window ready beside the steps, so the pause at a move is shorter.
+- A run in tiles prepares a moving nest's next window while the nest is still taking steps.
 - Runs in tiles give the fields of the whole domain for more settings, among them Noah-MP across the equator, `uh_layers` over high
   ground, the deep-soil update (`tmn_update = 1`) and the storm-scale profile.
 - **Wind farms, three-dimensional cloud shadows (`cloud_shadow_3d = 1`), storm-cell lightning (`lightning_option` 1 and 2) and
@@ -174,7 +175,7 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - With the older RRTMG and `[tiles] mode = "auto"`, a run with nests under `vram_budget_bytes` stays in one piece from a limit 1 GB lower:
   12 and 4 km under 7.5 GB take 0.15 s a step.
 - A nested run in strict arithmetic keeps its few large windows on a card with more memory, and a nest that is born during the run gets
-  the fastest windows that fit.
+  the windows with the lowest estimated time that fit.
 - Tiles asked for with `--tiles on` run on small domains too, and the run says how many times each step does the work of the whole
   domain. `max_redundancy` still sets a limit.
 - A large domain in tiles starts also when only part of its fields fit on the card.
@@ -187,7 +188,8 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - A first start goes on while the ready kernels are downloaded: only a kernel the package does not hold waits for the file, 20 seconds
   at most. `gpuwm go` says which kernels it downloads.
 - A first start compiles only the boundary-layer kernels the run uses.
-- The GFDL eta radiation (`ra_physics = 99`) compiles in much less time when no ready kernel is at hand.
+- GFDL eta radiation (`ra_physics = 99`) handles longwave and shortwave radiation in one call. The compiler leaves most
+  of the loops over a column intact.
 - Fire, WSM7 and smoke plume-rise kernels are kept after the first start.
 - Forecasts with Grell-Freitas compile its program once and keep it.
 - With `mp_physics = 8`, a forecast larger than the card compiles its kernels while the start is still being checked
@@ -201,8 +203,7 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - A run whose start waited for card memory can be stopped and carried on like any other.
 - **A nest from `gpuwm downscale` reads from its parent only the columns under it**, and each file once: a nest of 360 x 360 cells in
   a 1 km parent of 920 x 1000 cells was ready to step after 15 to 26 seconds. `gpuwm nests` does the same. A nest that follows a storm (`--follow`) reads as before.
-- The list of maps at the end of `gpuwm go` reads only the headers of the earlier frames, so a long run with winter maps ends
-  sooner.
+- To list the maps at the end of a run, `gpuwm go` reads only the headers of earlier frames.
 - With a slow disk a run holds a set number of finished history frames in memory and waits for the disk. A
   stop writes the frames it holds, then its checkpoint.
 
@@ -532,8 +533,8 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 - With another program on the card a run is asked for the memory it takes at that room: a domain that fits with smaller radiation
   pieces starts whole.
 - `gpuwm run --met-em` with `--vertical-levels` or `--vertical-grid` asks the card for the memory of the levels they give.
-- A budget that leaves a domain in very small tiles is named before the start, with the work a step then does and the budget that
-  makes it faster.
+- If the memory budget allows only very small tiles, the run reports the work per step and the budget for larger tiles
+  before it starts.
 - A radiation call that finds less card memory than planned takes fewer columns at a time and goes on, with the same numbers.
 - A full disk ends a nest's run with one sentence: which disk it is, which segments are finished and the command that goes on.
 - **A run begun with 3.1.2 or 3.1.3 goes on with 3.1.4 and keeps the settings it began with**, the versions of its schemes among
@@ -686,8 +687,8 @@ This list holds everything since 3.1.2. Install or upgrade with `python -m pip i
 ## Derivatives (docs/adjoint.md)
 
 - `gpuwm sensitivity` runs through storms, and counts what enters at the edges for every species.
-- The TEMPO derivative of the GFS v17 suite runs on cards of compute capability 8.9 with any mix of columns. A faster version is
-  an experimental option, `GPUWM_GFS_V17_ANALYTICAL_AD=1`.
+- The TEMPO derivative of the GFS v17 suite runs on cards of compute capability 8.9 with any mix of columns. To try the experimental
+  analytical derivative, set `GPUWM_GFS_V17_ANALYTICAL_AD=1`.
 
 ## Maps
 

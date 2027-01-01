@@ -6,10 +6,14 @@ from pathlib import Path
 
 
 def diagnose(state, grid, centre, *, swath=None, radii_centre=None):
+    # A domain in tiles or over cards keeps the planes of its last step in its store, not on ``state``.
+    from gpuwm.core.ground_planes import ground_of
+    from gpuwm.tc.ground_pressure import ground_pressure
+    state = ground_of(state)
     fields = state.physics.fields
     lat, lon = grid.latlon_mass()
-    raw = dict(lat=lat, lon=lon, ht=state.ht,
-               **{k: fields[k] for k in ('psfc', 't2', 'q2', 'u10', 'v10', 'xland')})
+    raw = dict(lat=lat, lon=lon, ht=state.ht, psfc=ground_pressure(state, getattr(grid, 'dx', None)),
+               **{k: fields[k] for k in ('t2', 'q2', 'u10', 'v10', 'xland')})
     return diagnose_arrays(raw, centre, swath=swath, radii_centre=radii_centre)
 
 

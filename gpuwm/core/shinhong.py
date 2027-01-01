@@ -534,7 +534,7 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
     if nz > _KMAX:
         kernel = _deep_shinhong480(nz, generation).get_function(entry)
     elif shinhong_storm.eligible(nz, flags, topo, _resident_slab):
-        kernel = shinhong_storm.kernel(generation)
+        kernel = (shinhong_storm.one_pass_kernel if shinhong_storm.one_pass_wanted(uoce) else shinhong_storm.kernel)(generation)
     elif generation == "wrf_481":
         kernel = _shinhong481().get_function(entry)
     else:

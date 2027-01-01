@@ -386,6 +386,40 @@ def test_the_maps_a_land_option_reads_are_read_when_asked_for(tmp_path):
     assert "CROPTYPE" not in statics
 
 
+def test_land_maps_are_checked_once_in_native_float32(tmp_path, monkeypatch):
+    from gpuwm.ingest import host_arrays
+
+    def add(ds):
+        ds.createDimension("soil", 8)
+        ds.createVariable("IRRIGATION", "f4", ("Time", "south_north", "west_east"))[0] = 40.
+        ds.createVariable("SOILCOMP", "f8", ("Time", "soil", "south_north", "west_east"))[0] = 30.1
+
+    checked = []
+    original = host_arrays.all_finite
+
+    def record(value, **kw):
+        checked.append(value)
+        return original(value, **kw)
+
+    monkeypatch.setattr(host_arrays, "all_finite", record)
+    fields = read_met_em(case(tmp_path, mutate=add), maps=("IRRIGATION", "SOILCOMP")).statics
+    for name, value in (("IRRIGATION", 40.), ("SOILCOMP", 30.1)):
+        result = fields[name]
+        assert result.dtype == np.float32 and result.flags.c_contiguous
+        np.testing.assert_array_equal(result, np.full(result.shape, value, np.float32))
+        assert sum(item is result for item in checked) == 1
+
+
+def test_holes_are_counted_separately_from_finite_overflow(tmp_path):
+    def add(ds):
+        field = ds.createVariable("IRRIGATION", "f8", ("Time", "south_north", "west_east"))
+        field[0] = 30.
+        field[0, 0, :3] = [np.nan, 1e300, np.nan]
+
+    with pytest.raises(MetgridRefusal, match="'IRRIGATION' carries 2 non-finite value"):
+        read_met_em(case(tmp_path, mutate=add), maps=("IRRIGATION",))
+
+
 def test_the_words_of_a_met_em_file_are_those_the_decoder_hands_over(tmp_path, monkeypatch):
     from gpuwm import netcdf_bridge
 

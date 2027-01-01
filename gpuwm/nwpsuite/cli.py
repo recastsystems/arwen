@@ -16,7 +16,7 @@ def active_plan(root):
     config = SuiteLedger(root).state()["configuration"]
     if config is None:
         raise ValueError("suite_not_started: run or rehearse FILE first in this state root")
-    return json.loads(Path(config["plan"]).read_text())
+    return json.loads(Path(config["plan"]).read_text(encoding="utf-8"))
 
 
 def runtime_main(args):
@@ -39,7 +39,7 @@ def runtime_main(args):
                 print(json.dumps({"pid": process.pid, "state_dir": str(root)}))
                 return 0
             window = root / "replay-window.json"
-            replay = json.loads(window.read_text()) if args.resume and window.exists() else {}
+            replay = json.loads(window.read_text(encoding="utf-8")) if args.resume and window.exists() else {}
             runner = SuiteRunner(plan, root, rehearsal=bool(replay))
             runner.run(cycles=replay.get("cycles"), once=args.once, poll=args.poll_seconds)
             return publish_status(runner.plan, root)["exit_code"]

@@ -82,7 +82,7 @@ def prepare(plan, *, config_path, exp, observer, run_dir, prepare_only):
         geog_root=plan.run_options['geog_root'],
         wps_namelist=str(Path(config_path).with_suffix('.namelist.wps')))
     target = run_dir / 'experiment.toml'
-    target.write_text(emit_experiment_toml(effective))
+    target.write_text(emit_experiment_toml(effective), encoding="utf-8")
     namelist = Path(config_path).with_suffix('.namelist.wps')
     roles = dict(grib=forcing, vtable=Path(effective['case_data']['vtable']),
                  bridge=Path(bridge), wps_namelist=namelist, experiment_config=target)
@@ -95,7 +95,7 @@ def prepare(plan, *, config_path, exp, observer, run_dir, prepare_only):
     manifest = run_dir / 'source-inputs.json'
     manifest.write_text(json.dumps(dict(schema=era5_direct.INPUT_MANIFEST_SCHEMA,
         files={key: dict(name=value.name, sha256=digest(value))
-               for key, value in roles.items()}), indent=2) + '\n')
+               for key, value in roles.items()}), indent=2) + '\n', encoding="utf-8")
     output = run_dir / 'prepared'
     arguments = ['--source', raw.get('fetch', {}).get('source', 'era5'), '--output-root', str(output),
         '--source-sha256s', str(manifest), '--source-sha256s-sha256', digest(manifest)]

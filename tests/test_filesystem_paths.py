@@ -100,3 +100,12 @@ def test_a_pattern_takes_the_folders_that_are_there_as_written(tmp_path, monkeyp
     monkeypatch.chdir(frames[0].parent)
     assert matching_paths("wrfout_*_18_*") == [frames[0].name]
     assert matching_paths(tmp_path / "run*" / "members") == [str(run / "members")]
+
+
+@pytest.mark.parametrize("system, name", [("nt", "2026-12-31_18_00_00"), ("posix", "2026-12-31_18:00:00")])
+def test_a_time_in_a_files_name_has_no_colon_on_windows(monkeypatch, system, name):
+    from types import SimpleNamespace
+
+    from gpuwm import filesystem_paths
+    monkeypatch.setattr(filesystem_paths, "os", SimpleNamespace(name=system))
+    assert filesystem_paths.time_in_name("2026-12-31_18:00:00") == name

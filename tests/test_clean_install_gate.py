@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("fcntl", reason="the gate installs a release on Linux")
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("clean_install_gate", ROOT / "tools/release/clean_install_gate.py")
 gate = importlib.util.module_from_spec(SPEC)

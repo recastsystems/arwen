@@ -231,6 +231,7 @@ class RecordedInventory(inv.StepInventory):
         self.lists = Lists(row, moved)
         self.bytes = dict(row["carriers"])
         self.watch = Untouched()
+        self._worker_watches = []
         self.full = FULL_STEPS
         #: Written by the last step and not in the store (:func:`gpuwm.core.streaming.store_behind`).
         self.behind = frozenset()
@@ -249,8 +250,16 @@ class RecordedInventory(inv.StepInventory):
         self.full = FULL_STEPS
         self.behind = frozenset()
 
+    def worker_inventory(self):
+        """One domain chooses the fields. Each worker checks its own buffers."""
+        view = _WorkerInventory(self)
+        self._worker_watches.append(view.watch)
+        return view
+
     def settle(self, wait=False):
         self.watch.settle(wait)
+        for watch in self._worker_watches:
+            watch.settle(wait)
 
     def retire(self):
         """The run of these windows has ended and its last check is read: the tables that name their addresses go.
@@ -407,3 +416,24 @@ class RecordedInventory(inv.StepInventory):
         rows = [r for r in self._spans.pop(id(tile), ()) if r[0] in self.idle] + self._held_zero(tile)
         if rows:
             self.watch.check((slot, self.kind, self.fill), rows, stream)
+
+
+class _WorkerInventory(RecordedInventory):
+    """Read the domain's masks and counters, keep device-owned state local.
+
+    The domain enters RecordedInventory.sweep before submitting any workers
+    and leaves it only after they all return. In particular, the first two
+    full steps, the producer checks and the list of unpublished fields are
+    advanced once. Buffer zero, its delayed check and its prefetch flag
+    belong to a worker, even when two workers run on the same device.
+    """
+
+    def __init__(self, domain):
+        self._domain = domain
+        self.watch = Untouched()
+        self._worker_watches = []
+        self._spans = {}
+        self.early = False
+
+    def __getattr__(self, name):
+        return getattr(self._domain, name)

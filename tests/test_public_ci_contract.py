@@ -167,6 +167,12 @@ def test_the_cpu_job_uses_the_complete_release_list_and_platform_worker_counts(c
     assert "--minimum 389 --shard ${{ matrix.shard }} --" in _runs(job)
     shards = job["strategy"]["matrix"]["shard"]
     assert shards == [f"{part}/{len(shards)}" for part in range(1, len(shards) + 1)]
+    # The floor on both systems, and every shard once more on a newer Python on ubuntu.
+    setup = next(step for step in job["steps"] if "setup-python" in step.get("uses", ""))
+    assert setup["with"]["python-version"] == "${{ matrix.python }}" and job["strategy"]["matrix"]["python"] == ["3.11"]
+    newest = [item for item in job["strategy"]["matrix"]["include"] if "python" in item]
+    assert [item["shard"] for item in newest] == shards and len({(item["python"], item["numpy"]) for item in newest}) == 1
+    assert {item["os"] for item in newest} == {"ubuntu-24.04"} and int(newest[0]["python"].split(".")[1]) >= 15
     files = run_stage1.selected_files(ROOT, platform="linux")
     assert set(run_stage1.listed_files(ROOT)) <= set(files)
     assert set(run_stage1.publication_files(ROOT)) <= set(files)
@@ -222,17 +228,23 @@ def test_stage1_runner_passes_the_full_union_without_shell_translation(tmp_path,
                       "tests/test_publication.py", *run_stage1.CONTRACT_FILES], {"cwd": root})]
 
 
-def test_the_shards_deal_every_selected_file_to_exactly_one_part():
+def test_the_shards_deal_every_selected_file_to_exactly_one_part(ci):
     """THE BREAKAGE THIS PREVENTS: a file in no shard is coverage that left the public cpu job unseen, and a
     file in two is run twice; the parts must also come out the same on every runner, or the jobs disagree."""
     seconds = run_stage1.recorded_seconds(ROOT)
     assert seconds, run_stage1.SECONDS + " records no seconds, so the shards are dealt blind"
+    hosted = ci["jobs"]["cpu"]["strategy"]["matrix"]["shard"]
     for platform in ("linux", "windows"):
         files = run_stage1.selected_files(ROOT, platform=platform)
-        parts = [run_stage1.shard_files(files, part, 3, seconds) for part in (1, 2, 3)]
-        assert sorted(name for part in parts for name in part) == sorted(files), platform
-        assert all(parts) and parts == [run_stage1.shard_files(list(files), part, 3, dict(seconds))
-                                        for part in (1, 2, 3)], platform
+        # Cover the undivided release check, the original three-way split and
+        # the exact split of the current job, including its K/N spelling.
+        for shards in (["1/1"], ["1/3", "2/3", "3/3"], hosted):
+            pairs = [run_stage1.parse_shard(shard) for shard in shards]
+            parts = [run_stage1.shard_files(files, part, count, seconds) for part, count in pairs]
+            assert sorted(name for part in parts for name in part) == sorted(files), (platform, shards)
+            assert all(parts) and parts == [
+                run_stage1.shard_files(list(files), part, count, dict(seconds)) for part, count in pairs
+            ], (platform, shards)
     assert run_stage1.shard_files(["tests/a.py", "tests/b.py"], 1, 1, {}) == ["tests/a.py", "tests/b.py"]
 
 
@@ -450,6 +462,30 @@ def test_the_selection_plugin_stops_on_a_listed_file_it_never_collected(tmp_path
     assert "tests/sub/test_elsewhere.py" in result.stdout + result.stderr
 
 
+def test_a_test_that_stands_still_is_ended_once_and_named(tmp_path):
+    """xdist gives the test its worker died in to the next worker, again and again: 16 workers with four."""
+    pytest.importorskip("xdist")
+    (tmp_path / "test_still.py").write_text(
+        "import time\n\n\ndef test_before():\n    pass\n\n\ndef test_still():\n    time.sleep(120)\n\n\n"
+        "def test_after():\n    pass\n", encoding="utf-8")
+    environment = {**os.environ, "PYTHONPATH": str(ROOT), "GPUWM_TEST_LIMIT_SECONDS": "3"}
+    for name in ("GPUWM_TEST_LIMIT_FOLDER", "PYTEST_XDIST_WORKER", "PYTEST_ADDOPTS"):
+        environment.pop(name, None)
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path),
+                             "-p", "tools.battery.time_limit", "-n", "2", "--dist", "loadfile", "test_still.py"],
+                            cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=100)
+    said = result.stdout + result.stderr
+    assert result.returncode == 1, said
+    assert "2 passed" in said and said.count("crashed while running 'test_still.py::test_still'") <= 3, said
+    assert "Timeout (0:00:03)!" in said and "in test_still" in said              # the stack names the line
+    assert "an earlier worker ended inside this test" in said
+
+
+def test_the_hosted_selection_runs_under_that_limit():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    assert "-p tools.battery.time_limit" in _runs(jobs["cpu"])
+
+
 def _known_tree(tmp_path, known):
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_known.py").write_text(
@@ -534,7 +570,8 @@ def test_windows_runner_reads_the_explicit_native_partition_and_preserves_linux_
     for name in ("tests/test_native.py", "tests/test_portable.py", "tests/test_publication.py"):
         (root / name).write_text("def test_x(): pass\n", encoding="utf-8")
     partition = "tools/battery/selected-native.txt"
-    (root / partition).write_bytes(b"tests/test_native.py # rw_netcdf reads a native fixture\r\n")
+    (root / partition).write_bytes(b"tests/test_native.py # [linux only] C++ compiles a library Python there cannot load\r\n"
+                                   b"tests/test_portable.py # rw_netcdf reads a native fixture\r\n")
     monkeypatch.setattr(run_stage1, "publication_files", lambda root: ["tests/test_publication.py"])
     calls = []
     monkeypatch.setattr(run_stage1.subprocess, "call", lambda command, **kwargs: calls.append(command) or 0)
@@ -546,7 +583,9 @@ def test_windows_runner_reads_the_explicit_native_partition_and_preserves_linux_
     windows = set(run_stage1.selected_files(root, native_manifest=partition, platform="windows"))
     assert linux - windows == {"tests/test_native.py"}
     assert set(run_stage1.listed_files(root)) <= linux | windows
-    assert run_stage1.native_files(root, partition) == {"tests/test_native.py": "rw_netcdf reads a native fixture"}
+    assert run_stage1.native_files(root, partition) == {
+        "tests/test_native.py": "[linux only] C++ compiles a library Python there cannot load",
+        "tests/test_portable.py": "rw_netcdf reads a native fixture"}
 
 
 @pytest.mark.parametrize("text, message", [
@@ -562,106 +601,6 @@ def test_native_partition_refuses_uncovered_unexplained_or_duplicate_rows(tmp_pa
     assert message in capsys.readouterr().err
 
 
-# --- the Windows cpu partition, emulated on any host -------------------------
-# Public CI 37665304517 failed 12 native-dependent files on the windows-2025
-# cpu job that no private leg ran without natives.  The emulation that now
-# catches that class must hide every native route and select what the job
-# selects.
-
-def test_the_windows_partition_emulation_reaches_no_native_route(tmp_path):
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    scripts = "Scripts" if os.name == "nt" else "bin"
-    gate = tmp_path / "gate-venv"
-    environ = {"PATH": os.pathsep.join([str(gate / scripts), str(tmp_path / "system")]),
-               "VIRTUAL_ENV": str(gate), "LANG": "C.UTF-8",
-               "GPUWM_CPU_PREPROCESS_BRIDGE": "a", "GPUWM_ENSEMBLE_PREPARATION_BRIDGE": "a",
-               "GPUWM_NCWRITE_BRIDGE": "a", "GPUWM_SUPEROB_BRIDGE": "a", "GPUWM_RW_NETCDF": "a",
-               "RUSTWX_ASSETS_DIR": "a", "XDG_CACHE_HOME": "a", "PYTHONPATH": "a", "CARGO_TARGET_DIR": "a"}
-    home, venv = tmp_path / "home", tmp_path / "venv"
-    env = emulation.emulated_environment(environ, home, venv)
-    assert [key for key in env if key.startswith(("GPUWM_", "RUSTWX_", "XDG_"))] == ["GPUWM_NO_LOCAL_GPU"]
-    assert env["GPUWM_NO_LOCAL_GPU"] == "1" and env["CUDA_VISIBLE_DEVICES"] == ""
-    assert "PYTHONPATH" not in env and "CARGO_TARGET_DIR" not in env
-    assert env["HOME"] == env["USERPROFILE"] == str(home) and env["VIRTUAL_ENV"] == str(venv)
-    assert env["PATH"].split(os.pathsep) == [str(venv / scripts), str(tmp_path / "system")]
-    assert env["LANG"] == "C.UTF-8"
-
-
-def test_the_windows_partition_emulation_keeps_the_runners_cargo_reachable(tmp_path):
-    """The hosted runner has rustup's cargo on PATH and gpuwm builds a missing bridge with it: public ci
-    48251380541 passed test_soil_smcdry_floor, test_island_soil_column and test_domain_wizard_forcing that way,
-    which the emulation, with no cargo under its empty HOME, had called native-only."""
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    real = tmp_path / "real-home"
-    (real / ".cargo" / "bin").mkdir(parents=True)
-    environ = {"PATH": str(tmp_path / "system"), "HOME": str(real)}
-    env = emulation.emulated_environment(environ, tmp_path / "home", tmp_path / "venv")
-    assert env["PATH"].split(os.pathsep)[-1] == str(real / ".cargo" / "bin")
-    assert env["CARGO_HOME"] == str(real / ".cargo") and env["RUSTUP_HOME"] == str(real / ".rustup")
-    assert env["HOME"] == str(tmp_path / "home")
-
-
-def test_the_windows_partition_emulation_names_only_the_fetcher_the_job_builds(tmp_path):
-    """The Windows cpu leg builds rw_fetch alone, outside the tree, and names it.
-
-    Without it the job's fetch-tables refused every table (exit 2) and 58
-    staging cases in six Stage 1 files refused the same way; one inside the
-    clone would be a ``tools/*/target`` route every other row could find.
-    """
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    clone, outside = tmp_path / "checkout", tmp_path / "rw-fetch-target" / "release"
-    clone.mkdir(), outside.mkdir(parents=True)
-    fetcher = outside / "rw_fetch"
-    with pytest.raises(emulation.Refusal, match="does not exist"):
-        emulation.fetcher_environment({}, fetcher, clone)
-    fetcher.write_bytes(b"")
-    env = emulation.fetcher_environment({"GPUWM_NO_LOCAL_GPU": "1"}, fetcher, clone)
-    assert env == {"GPUWM_NO_LOCAL_GPU": "1", "GPUWM_RW_FETCH": str(fetcher.resolve())}
-    inside = clone / "tools" / "rustwx" / "target" / "release" / "rw_fetch"
-    inside.parent.mkdir(parents=True)
-    inside.write_bytes(b"")
-    with pytest.raises(emulation.Refusal, match="inside the clone"):
-        emulation.fetcher_environment({}, inside, clone)
-    assert emulation.FETCHER_ENV in (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-
-
-def test_the_windows_partition_emulation_names_every_in_tree_native_directory(tmp_path):
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    built = ["tools/rustwx/target", "tools/rw_wps/crates/target", "libexec/bridges",
-             "gpuwm-native/gpuwm_native/bridges"]
-    assert emulation.reachable_native_directories(tmp_path) == []
-    for name in built:
-        (tmp_path / name).mkdir(parents=True)
-    (tmp_path / "tools/rustwx/src").mkdir()
-    assert emulation.reachable_native_directories(tmp_path) == sorted(tmp_path / name for name in built)
-
-
-def test_the_windows_partition_emulation_never_removes_a_directory_it_did_not_make(tmp_path, capsys):
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    kept = tmp_path / "work" / "kept.txt"
-    kept.parent.mkdir()
-    kept.write_text("not the emulation's\n", encoding="utf-8")
-    assert emulation.main(["--work-dir", str(kept.parent)]) == 2
-    assert "is not empty" in capsys.readouterr().err
-    assert kept.read_text(encoding="utf-8") == "not the emulation's\n"
-
-
-def test_the_windows_partition_emulation_installs_what_the_cpu_job_installs(ci):
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    step = next(step for step in ci["jobs"]["cpu"]["steps"]
-                if step.get("name") == "install matching editable packages from this checkout")
-    assert tuple(re.findall(r'-e\s+"?([^\s"]+)"?', step["run"])) == emulation.EDITABLE_PACKAGES
-
-
-def test_the_windows_partition_emulation_selects_what_the_cpu_job_selects(ci):
-    from tools.battery import emulate_windows_cpu_partition as emulation
-    assert emulation.cpu_leg(ROOT, "windows")["os"] == "windows-2025"
-    assert emulation.cpu_leg(ROOT, "linux")["os"] == "ubuntu-24.04"
-    assert f'-m "{emulation.CPU_JOB_MARKERS}"' in _runs(ci["jobs"]["cpu"])
-    header = (ROOT / run_stage1.NATIVE_MANIFEST).read_text(encoding="utf-8")
-    assert "python tools/battery/emulate_windows_cpu_partition.py --work-dir" in header
-
-
 # --- oracles ----------------------------------------------------------------
 
 def test_the_oracles_job_hands_the_list_to_the_runner_not_to_a_shell(ci):
@@ -674,7 +613,7 @@ def test_the_oracles_job_hands_the_list_to_the_runner_not_to_a_shell(ci):
 @pytest.mark.parametrize("job", ["cpu", "oracles"])
 def test_numeric_hosted_jobs_pin_the_measured_platform_numpy_profiles(ci, job):
     strategy = ci["jobs"][job]["strategy"]["matrix"]
-    assert {item["os"]: item["numpy"] for item in strategy["include"]} == {
+    assert {item["os"]: item["numpy"] for item in strategy["include"] if "python" not in item} == {
         "ubuntu-24.04": "2.4.6", "windows-2025": "2.2.6"}
     # The kernel companions and gpuwm-native are pinned at the engine's own version, so the numeric jobs install them too.
     assert ('python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]" '
@@ -732,23 +671,61 @@ def _listed(path: pathlib.Path) -> list[str]:
     return rows
 
 
-def test_every_stage1_file_that_compiles_a_cxx_host_library_is_a_native_row():
-    """A Stage 1 file that builds a C++ library with the PATH's compiler for ctypes is a native row.
+def test_every_stage1_file_that_compiles_a_cxx_host_library_stays_off_windows():
+    """A Stage 1 file that builds a C++ library with the PATH's compiler for ctypes is a [linux only] row.
 
     THE BREAKAGE: tests/test_urban_slucm_regime_wrf461.py compiled the SLUCM host twin with ``$CXX`` (default
     ``c++``) and loaded it through ctypes. The windows-2025 runner's MinGW ``c++`` builds a library that needs
     runtime DLLs Python does not search, so all ten regime cases errored in public ci at the 2.9.0 r7 snapshot.
-    The Linux partition emulation could not see it, because on Linux the same compiler links and loads. The
-    three sibling suites that build the same twin were already in tools/battery/stage1_native_files.txt.
     """
 
     import re
 
     battery = ROOT / "tools" / "battery"
-    native = set(_listed(battery / "stage1_native_files.txt"))
+    native = {name for name, why in run_stage1.native_files(ROOT).items() if why.startswith(run_stage1.LINUX_ONLY)}
     compiles = re.compile(r"""os\.environ\.get\(\s*["']CXX["']""")
     missing = [name for name in _listed(battery / "stage1_files.txt")
                if (ROOT / name).is_file() and name not in native
                and compiles.search((ROOT / name).read_text(encoding="utf-8"))]
-    assert not missing, ("these Stage 1 files build a C++ library with $CXX but are not in "
+    assert not missing, ("these Stage 1 files build a C++ library with $CXX but are not marked [linux only] in "
                          "tools/battery/stage1_native_files.txt, so the Windows cpu job runs them: " + ", ".join(missing))
+
+
+@pytest.mark.parametrize("dependency, names", [
+    ("gpuwm_preprocess_cpu", (
+        "soil_smcdry_floor", "soil_texture_once", "wif_above_top", "ssib_soil_mesh_receipt",
+        "px_soil_start", "frozen_soil", "ruc_surface_moisture", "island_soil_column")),
+    ("C++", (
+        "ruc_ground_vapour_and_heat", "milbrandt_melting_balance", "g3_closed_column", "ruc_ground_cover",
+        "mynnsfc_part_ice_open_water", "bmj_wrf461_parity", "ice_size", "weno_scalar_wrf471_parity",
+        "ruc_heat_books", "udm_refl_numberless_rain", "gf_closed_column", "kfcup_column_oracle")),
+    ("sys.executable", ("renderer_discovery",)),
+])
+def test_native_dependencies_do_not_depend_on_an_earlier_shard(dependency, names):
+    """Each shard needs its own programs, including the soil and WIF bridges.
+
+    Both jobs build the bridges. A missing host compiler skips just the tests
+    that need it, so all these files must still run on each platform.
+    """
+    rows = run_stage1.native_files(ROOT)
+    files = {f"tests/test_{name}.py" for name in names}
+    assert not {name for name in files if dependency not in rows.get(name, "")}
+    for platform in ("linux", "windows"):
+        assert files <= set(run_stage1.selected_files(ROOT, platform=platform))
+
+
+def test_windows_leaves_out_only_the_files_marked_linux_only():
+    """THE BREAKAGE: up to 3.1.4 the Windows leg left out 260 files and failed 3,741 tests of one shard, all for our own Rust
+    libraries, which it did not build; it builds them now."""
+    linux = set(run_stage1.selected_files(ROOT, platform="linux"))
+    left_out = linux - set(run_stage1.selected_files(ROOT, platform="windows"))
+    rows = run_stage1.native_files(ROOT)
+    assert left_out == {name for name, why in rows.items() if why.startswith(run_stage1.LINUX_ONLY)} and 0 < len(left_out) < 10
+    assert all("C++" in rows[name] or "$CXX" in rows[name] for name in left_out)
+
+
+def test_a_windows_run_finds_no_compiler_of_posix_libraries():
+    import conftest
+    asked = conftest._without_the_host_compilers(lambda command, path=None: f"/bin/{command}")
+    assert [asked(name) for name in ("g++", "c++", "cc", "G++.EXE")] == [None] * 4
+    assert asked("cargo") == "/bin/cargo" and asked("git", path="x") == "/bin/git"

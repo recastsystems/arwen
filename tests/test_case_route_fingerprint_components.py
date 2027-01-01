@@ -195,3 +195,37 @@ def test_an_output_only_switch_resumes_as_on_the_prepared_routes(synthetic_case)
     physics = copy.deepcopy(stored)
     physics["experiment_identity"]["domains"][0]["run"]["mp_physics"] += 1
     assert not _identity_matches_under_current_rules(header, _model("0" * 64, physics))
+
+
+def test_the_same_grid_file_in_another_folder_is_the_same_run(synthetic_case, tmp_path):
+    """A run with storm nests writes its grid file (namelist.wps) into its output folder; carried on in another folder it
+    was refused as another run, though the file held the same bytes."""
+    import shutil
+
+    from gpuwm.io.restart import _catalog_differences, _identity_matches_under_current_rules
+
+    case = synthetic_case
+    start = case.exp.start_time
+    case.install((start, start + timedelta(minutes=90)))
+    first = build_input_catalog(case.data)
+    written, stored = experiment_fingerprint_and_components(case.exp, first)
+    header = {"experiment_fingerprint": written, "experiment_fingerprint_components": stored}
+
+    def seen_from(folder, change=""):
+        live = copy.deepcopy(stored)
+        grid, = [entry for entry in live["input_catalog"]["files"] if entry["role"] == "wps_namelist"]
+        folder.mkdir()
+        there = Path(shutil.copy(grid["path"], folder))
+        if change:
+            there.write_text(there.read_text(encoding="utf-8") + change, encoding="utf-8")
+        import hashlib
+        grid.update(path=str(there), sha256=hashlib.sha256(there.read_bytes()).hexdigest(), size=there.stat().st_size)
+        live["input_catalog"]["input_catalog_sha256"] = "0" * 64
+        return live
+
+    elsewhere = seen_from(tmp_path / "another")
+    assert _catalog_differences(stored["input_catalog"], elsewhere["input_catalog"]) == []
+    assert _identity_matches_under_current_rules(header, _model("0" * 64, elsewhere))
+    changed = seen_from(tmp_path / "changed", "! another grid\n")
+    assert len(_catalog_differences(stored["input_catalog"], changed["input_catalog"])) == 2
+    assert not _identity_matches_under_current_rules(header, _model("0" * 64, changed))

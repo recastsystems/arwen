@@ -518,6 +518,8 @@ class NestCoupler:
         # it, but the parent's state is a new one on its own base: the next
         # feedback gives it this nest's base again.
         self._wrf_base_fed_back = None
+        if self.inflow_perturbation is not None:
+            self.inflow_perturbation.relocate()
         self.placement_generation += 1
         self.relocation_count += 1
         self._join_sea()
@@ -2187,6 +2189,23 @@ class NestCoupler:
         self._wrf_base_fed_back = base_key
         parent.state._feedback_base_children[str(node.cfg.grid_id)] = deepcopy(base_key)
 
+    def _feedback_ground(self, node):
+        """The parent's mass rows and columns a feedback writes, the smoother's among them: (j0, j1, i0, i1), inclusive."""
+        from gpuwm.core.nest_interp import feedback_parent_bounds, smoother_parent_window
+
+        run = node.cfg.run
+        reg_m = self.registrations["m"]
+        ci_lo, ci_hi, cj_lo, cj_hi = feedback_parent_bounds(
+            reg_m, spec_zone=run.spec_zone)
+        if self.smooth_option != 0:
+            i0, j0, niw, njw = smoother_parent_window(reg_m)
+            if niw > 0 and njw > 0:
+                ci_lo = min(ci_lo, i0)
+                ci_hi = max(ci_hi, i0 + niw - 1)
+                cj_lo = min(cj_lo, j0)
+                cj_hi = max(cj_hi, j0 + njw - 1)
+        return cj_lo, cj_hi, ci_lo, ci_hi
+
     def feedback_finalize(self, node, *, start: bool = False) -> None:
         if node is not self.child_node:
             raise ValueError("feedback node does not match this coupler")
@@ -2194,19 +2213,25 @@ class NestCoupler:
             return
         if self._prepared_feedback is None:
             raise RuntimeError("feedback finalize has no committed transaction")
+        from gpuwm.core import severe_diagnostics
         from gpuwm.wrf_exact import ENABLED as wrf_exact
+        parent = node.parent
+        severe = severe_diagnostics.active(parent.cfg.run)
         if wrf_exact and not start:
             # WRF re-diagnoses nothing after a per-step feedback
             # (update_after_feedback_em is a halo exchange): the parent's
             # history P and its next step's first RK stage read the p/al
             # its own solve left.  Strict mode keeps them.
+            if severe and getattr(parent.state, "_streamed_domain", None) is None:
+                severe_diagnostics.after_feedback(parent.state)
+            elif severe:
+                from gpuwm.core.nest_operands import NestWindowSource, fold_sea_level_pressure, streamed_chunk_shape
+                source = self._prepared_feedback.pop("parent_source", None) or NestWindowSource(parent.state)
+                fold_sea_level_pressure(source, chunk_shape=streamed_chunk_shape(parent.state))
             self._prepared_feedback = None
             return
         from gpuwm.core.diagnostics import update_diagnostics
-        from gpuwm.core.nest_interp import (feedback_parent_bounds,
-                                            smoother_parent_window)
 
-        parent = node.parent
         # WINDOWED to the columns the transaction touched.  WRF re-runs
         # start_domain on the parent after med_nest_feedback
         # (share/mediation_integrate.F:787-838), and this call used to
@@ -2222,21 +2247,11 @@ class NestCoupler:
         # made the inputs correct everywhere on a streamed parent, so
         # this reads the domain rather than the attach-time snapshot;
         # the three outputs go back to the store.
-        run = node.cfg.run
-        reg_m = self.registrations["m"]
-        ci_lo, ci_hi, cj_lo, cj_hi = feedback_parent_bounds(
-            reg_m, spec_zone=run.spec_zone)
-        if self.smooth_option != 0:
-            i0, j0, niw, njw = smoother_parent_window(reg_m)
-            if niw > 0 and njw > 0:
-                ci_lo = min(ci_lo, i0)
-                ci_hi = max(ci_hi, i0 + niw - 1)
-                cj_lo = min(cj_lo, j0)
-                cj_hi = max(cj_hi, j0 + njw - 1)
+        cj_lo, cj_hi, ci_lo, ci_hi = self._feedback_ground(node)
         window = (cj_lo, ci_lo, cj_hi - cj_lo + 1, ci_hi - ci_lo + 1)
         if getattr(parent.state, "_streamed_domain", None) is not None:
             from gpuwm.core.nest_operands import (
-                NestWindowSource, diagnose_canonical_parent, open_rows, streamed_chunk_shape)
+                NestWindowSource, diagnose_canonical_parent, fold_sea_level_pressure, open_rows, streamed_chunk_shape)
             source = self._prepared_feedback.pop("parent_source", None)
             if source is None:
                 source = NestWindowSource(parent.state)
@@ -2245,7 +2260,9 @@ class NestCoupler:
             diagnose_canonical_parent(
                 source, (slice(cj_lo, cj_hi+1), slice(ci_lo, ci_hi+1)),
                 hypsometric_opt=parent.cfg.run.hypsometric_opt,
-                chunk_shape=streamed_chunk_shape(parent.state))
+                chunk_shape=streamed_chunk_shape(parent.state), severe=severe and not wrf_exact)
+            if severe and wrf_exact:
+                fold_sea_level_pressure(source, chunk_shape=streamed_chunk_shape(parent.state))
             self.feedback_sync_bytes += (source.host_to_device_bytes
                                          + source.device_to_host_bytes)
             if rows is not None:
@@ -2261,6 +2278,8 @@ class NestCoupler:
         # inclusive (j0, j1, i0, i1). These are mass-grid outputs.
         _sync_out(parent.state, _DIAGNOSTIC_OUTPUTS,
                   window=(cj_lo, cj_hi, ci_lo, ci_hi))
+        if severe:
+            severe_diagnostics.after_feedback(parent.state)
         self._prepared_feedback = None
 
 

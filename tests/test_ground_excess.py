@@ -148,6 +148,35 @@ def test_the_wind_of_a_start_from_pressure_levels(monkeypatch, how, moved):
     np.testing.assert_array_equal(now[0][-2:], line[0][-2:])
 
 
+def test_wind_inversion_needs_colder_skin_on_each_side_of_a_face(monkeypatch):
+    """Every column has a warm level aloft. Only the two outside rows have surface cooling."""
+    import test_real_init as whole
+
+    monkeypatch.setattr(numerics, "mode", lambda: "fast")
+    snapshot = whole.HorizontalSnapshot
+
+    def with_skin(**kw):
+        t2 = kw["fields"]["T2"]
+        kw["fields"]["SKINTEMP"] = t2 + np.array([-1, 1, 0, -1], dtype=t2.dtype)[:, None]
+        return snapshot(**kw)
+
+    observed = []
+    original = real.wind_above_ten_metres
+
+    def wind(column, ten_metre, first_wind, first_pressure, surface, target, inversion, xp):
+        observed.append(inversion.copy())
+        return original(column, ten_metre, first_wind, first_pressure, surface, target, inversion, xp=xp)
+
+    monkeypatch.setattr(whole, "HorizontalSnapshot", with_skin)
+    monkeypatch.setattr(real, "wind_above_ten_metres", wind)
+    state = whole._analyzed_hrrr_real_init(8, shape=(4, 5))[0].state
+    u, v = observed
+    np.testing.assert_array_equal(u[:, 2], [1, 0, 0, 1])
+    np.testing.assert_array_equal(v[:, 2], [1, 0.5, 0, 0.5, 1])
+    assert state.u[0, 0, 2] > state.u[0, 1, 2]
+    assert state.v[0, 0, 2] < state.v[0, 2, 2]
+
+
 def test_blocks_of_rows_build_the_same_wind(monkeypatch):
     """Every fourth row has no inversion, so the growth of the wind differs from row to row, over the seams as well."""
     from gpuwm.ingest.cpu_backend import resolve_cpu_bridge

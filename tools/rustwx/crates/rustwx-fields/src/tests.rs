@@ -152,3 +152,18 @@ fn every_announced_name_has_a_row() {
     }
     assert!(missing.is_empty(), "no row for {}", missing.join(", "));
 }
+#[test]
+fn levels_may_lie_around_the_middle_of_the_first_map() {
+    let t = Table::with(None).unwrap();
+    let row = t.product("nest_sea_level_pressure").unwrap();
+    assert!(row.loose() && row.unit == "mb");
+    let quiet: Vec<f32> = (0..1001).map(|k| 1003.0 + k as f32 * 0.003).collect();
+    let r = row.fitted(&t, &quiet).unwrap();
+    // 1004.5 is the middle; the steps are a millibar there and the scale reaches 30 mb down.
+    assert!(r.levels.contains(&1005.0) && r.levels.contains(&1004.0) && r.levels[0] == 975.0 && r.range == Some((975.0, 1011.0)), "{:?}", r.levels);
+    let f = fit::Fit::of(&r, "", (1.0, 0.0));
+    // The vortex that comes an hour later lies on the same scale.
+    let mut later = quiet.clone();
+    later[7] = 972.0;
+    assert!(f.serves(&later) && f.onto(row, &t).unwrap().levels == r.levels && f.onto(row, &t).unwrap().range == r.range);
+}

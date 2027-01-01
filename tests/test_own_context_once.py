@@ -119,7 +119,7 @@ def test_the_windows_of_a_nest_keep_the_room_they_kept(monkeypatch):
     options = SimpleNamespace(max_redundancy=False)
 
     def choose(machine):
-        monkeypatch.setattr(autoplan, "edge_band", lambda cfg: 5)
+        monkeypatch.setattr(autoplan, "edge_band", lambda cfg, halo=None: 5)
         return device_window.choose(cfg, options, machine, fp, 16)
 
     for free, fits in ((7999, False), (8000, True)):

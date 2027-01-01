@@ -24,6 +24,19 @@ def test_storm_unit_keeps_reference_and_replaces_only_the_sweep_sites(generation
     assert ref == kernels.module_source("shinhong_480")
 
 
+@pytest.mark.parametrize("generation", ("wrf_481", "wrf_480"))
+def test_the_column_in_a_few_passes_stands_behind_the_ordinary_unit(generation, monkeypatch):
+    from gpuwm.core import kernels
+    ref, text = kernels.module_source("shinhong_480"), fast.one_pass_source(generation)
+    assert text.startswith(ref) and text.count(f"void {fast.ONE_PASS}(SH8_PARAMS)") == 1
+    assert text[len(ref):].count(f"#define SHINHONG_481 {int(generation == 'wrf_481')}\n") == 1
+    assert "__CUDA_ARCH__" not in text[len(ref):]
+    monkeypatch.delenv("GPUWM_SHINHONG_ONE_PASS", raising=False)
+    assert fast.one_pass_wanted() and not fast.one_pass_wanted(uoce=object())     # its text has no ocean currents
+    monkeypatch.setenv("GPUWM_SHINHONG_ONE_PASS", "0")
+    assert not fast.one_pass_wanted()
+
+
 def test_storm_gate(monkeypatch):
     from gpuwm.core import ad_seams, launch_observer, preflight, regional_speed as rs
     slab = object()
@@ -37,7 +50,9 @@ def test_storm_gate(monkeypatch):
     monkeypatch.setattr(rs, "wrf_exact_requested", lambda: False)
     monkeypatch.delenv("GPUWM_STORM_SHINHONG", raising=False)
     assert fast.eligible(49, 1, None, slab)
-    for bad in ((50, 1, None, slab), (49, 1, None, None), (49, 1, (), slab)):
+    for good in ((50, 1, None, slab), (49, 1, None, None), (20, 1, None, None), (128, 1, None, None)):
+        assert fast.eligible(*good)
+    for bad in ((19, 1, None, slab), (129, 1, None, slab), (49, 1, (), slab)):
         assert not fast.eligible(*bad)
     for n in range(8):
         assert fast.eligible(49, n, None, slab) == (n == 1)

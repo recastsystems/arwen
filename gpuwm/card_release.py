@@ -165,13 +165,13 @@ def _tell_queue() -> bool:
     pending = request.with_name(f"{request.name}.{os.getpid()}.new")
     pending.write_text(json.dumps({
         "seq": seq, "phase": "cpu", "keep_mib": 0, "pid": os.getpid(),
-        "label": "gpuwm: the forecast ended; maps and receipts on the CPU"}))
+        "label": "gpuwm: the forecast ended; maps and receipts on the CPU"}), encoding="utf-8")
     os.replace(pending, request)
     answer = request.with_name(request.name + ".ack")
     began = time.monotonic()
     while time.monotonic() - began < ACK_SECONDS:
         try:
-            if json.loads(answer.read_text()).get("seq") == seq:
+            if json.loads(answer.read_text(encoding="utf-8")).get("seq") == seq:
                 return True
         except (OSError, ValueError, AttributeError):
             pass

@@ -2,7 +2,7 @@
   "schema": "diffusion-cache-source-extension-v1",
   "generator_sha256": "8594244eab88d6957c02170642838eb96630a235e419ee933bfab356801a291a",
   "numerics": "strict",
-  "device": "b'NVIDIA GeForce RTX 5090'",
+  "device": "b'NVIDIA GeForce RTX 5070 Ti'",
   "nvrtc_version": [
     13,
     4
@@ -36,8 +36,8 @@
     "bytes": 10626
   },
   "after": {
-    "bytes": 19074,
-    "sha256": "811ccc38988eb35b8ea881895b53c614df15f9597952e4e757ec3d4cf14678a5"
+    "bytes": 19302,
+    "sha256": "7485cf05cd5a6ca623d0f0798172d81f6f175c0f3e33902e042d95dc50c961c4"
   },
   "fields": {
     "horizontal-driver": {

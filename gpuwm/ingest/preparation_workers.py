@@ -76,9 +76,9 @@ def cgroup_cpu_count(root=Path("/sys/fs/cgroup"), membership=None):
     limits = []
     for group, v2 in groups:
         try:
-            parts = ((group / "cpu.max").read_text().split() if v2 else
-                     [(group / "cpu.cfs_quota_us").read_text(),
-                      (group / "cpu.cfs_period_us").read_text()])
+            parts = ((group / "cpu.max").read_text(encoding="utf-8").split() if v2 else
+                     [(group / "cpu.cfs_quota_us").read_text(encoding="utf-8"),
+                      (group / "cpu.cfs_period_us").read_text(encoding="utf-8")])
             count = _quota(*parts) if len(parts) == 2 else None
             if count is not None:
                 limits.append(count)
@@ -156,8 +156,8 @@ def host_available_bytes(root=Path("/sys/fs/cgroup"), membership=None,
                 groups.extend((path, False) for path in _ancestors(root / controller, relative))
     for group, v2 in groups:
         try:
-            limit = int((group / ("memory.max" if v2 else "memory.limit_in_bytes")).read_text())
-            current = int((group / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text())
+            limit = int((group / ("memory.max" if v2 else "memory.limit_in_bytes")).read_text(encoding="utf-8"))
+            current = int((group / ("memory.current" if v2 else "memory.usage_in_bytes")).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if limit < 0 or limit >= 1 << 62:
@@ -166,7 +166,7 @@ def host_available_bytes(root=Path("/sys/fs/cgroup"), membership=None,
         try:
             key = "inactive_file" if v2 else "total_inactive_file"
             inactive = next(int(line.split()[1])
-                            for line in (group / "memory.stat").read_text().splitlines()
+                            for line in (group / "memory.stat").read_text(encoding="utf-8").splitlines()
                             if line.split()[0] == key)
         except (OSError, ValueError, IndexError, StopIteration):
             pass
@@ -532,6 +532,18 @@ class CompanionTurns:
             shutil.rmtree(self.bank, ignore_errors=True)
 
 
+def _take(handle):
+    """The file lock of a turn, or OSError when another process has it: ``flock``, and on Windows a lock of the first byte."""
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @contextmanager
 def companion_turn(composes_companion, *, poll_seconds=0.2):
     """Hold one of the ensemble's turns while one valid time is composed; nothing to wait for outside an ensemble.
@@ -541,13 +553,12 @@ def companion_turn(composes_companion, *, poll_seconds=0.2):
     if not composes_companion or not setting:
         yield None
         return
-    import fcntl
     count, _, folder = setting.partition(":")
     while True:
         for index in range(max(1, int(count))):
             handle = open(Path(folder) / f"companion-turn-{index}.lock", "a", encoding="utf-8")
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _take(handle)
             except OSError:
                 handle.close()
                 continue

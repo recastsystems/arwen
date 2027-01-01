@@ -10,6 +10,8 @@
 #
 # TEST_DATA is the release gate's test-input folder. Returns non-zero, naming the leg, when a table cannot be staged.
 _gpu_leg_data=${1:?"provision_gpu_leg.sh needs the test-data folder"}
+# Emit the verified archive identity into the host's own log before any card work.
+python -m tools.battery.gate_legs native-stamp || return 1
 _gpu_leg_stage() {
   echo "provision: gpuwm fetch-tables $*"
   python -m gpuwm.cli fetch-tables "$@" || { echo "provision: REFUSED: gpuwm fetch-tables $*"; return 1; }

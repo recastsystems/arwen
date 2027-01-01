@@ -138,7 +138,7 @@ def compare(history: Path, analysis: Path, out: Path, *, radius: int = 3,
         table.write_text(json.dumps([dict(names=[key], standard_names=[], product=key.lower(),
             title=title, recipe=None, default_units='1', display_units='1', unit_factors={'1':1.},
             contour_level=None, observation_product=None) for key,title in (
-                ('FORECASTICE','Forecast ice concentration'), ('OBSERVEDICE','NOAA/NIC IMS ice extent'))], indent=2)+'\n')
+                ('FORECASTICE','Forecast ice concentration'), ('OBSERVEDICE','NOAA/NIC IMS ice extent'))], indent=2)+'\n', encoding="utf-8")
         renderer = find_renderer()
         if renderer is None:
             raise RuntimeError("rw_wrfbatch is required for ice verification maps")
@@ -149,7 +149,7 @@ def compare(history: Path, analysis: Path, out: Path, *, radius: int = 3,
                 raise RuntimeError(f'Rust CF renderer failed for {key}: {rc}')
     receipt['wall_seconds'] = time.monotonic()-started
     receipt['final_used_gpu_pool_bytes'] = cp.get_default_memory_pool().used_bytes()
-    (out/'verification.json').write_text(json.dumps(receipt, indent=2, allow_nan=False)+'\n')
+    (out/'verification.json').write_text(json.dumps(receipt, indent=2, allow_nan=False)+'\n', encoding="utf-8")
     return receipt
 
 

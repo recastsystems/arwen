@@ -39,6 +39,15 @@ def matching_paths(pattern: str | os.PathLike[str]) -> list[str]:
                             os.path.join(glob.escape(str(base)), rest)))
 
 
+def time_in_name(text: str) -> str:
+    """A WRF time (``2026-12-31_18:00:00``) as it stands in a file's name here.
+
+    Windows takes no colon in a file's name, so the files that keep WRF's
+    own spelling (the auxhist streams, the ideal cases) could not be made.
+    """
+    return text.replace(":", "_") if os.name == "nt" else text
+
+
 def plain_path(path: str | os.PathLike[str]) -> Path:
     """The path without the extended-length prefix a Rust program's canonical path carries on Windows.
 
@@ -241,6 +250,27 @@ def publish_new(source: str | os.PathLike[str],
         unsupported = error
     if not _rename_no_replace(source, destination):
         raise unsupported
+
+
+def second_name(source: str | os.PathLike[str], target: str | os.PathLike[str]) -> None:
+    """Give a file that is only read a second name: a symbolic link, else a hard link, else a copy.
+
+    Breakage it prevents: an ordinary Windows account may make no symbolic
+    link ("a required privilege is not held by the client"), so a run carried
+    on there stopped its column files at the first frame that looks back.
+    """
+    import shutil
+
+    source = Path(source).resolve()
+    for place in (os.symlink, os.link):
+        try:
+            place(source, target)
+            return
+        except FileExistsError:
+            raise
+        except OSError:
+            continue
+    shutil.copyfile(source, target)
 
 
 def has_hard_links(directory: str | os.PathLike[str]) -> bool:

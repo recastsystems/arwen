@@ -8,10 +8,10 @@ import time
 AUTHORITY = Path(__file__).with_name("authorities")
 
 def canopy_fields():
-    return json.loads((AUTHORITY / "sfire-input-fields.v1.json").read_text())["fields"]
+    return json.loads((AUTHORITY / "sfire-input-fields.v1.json").read_text(encoding="utf-8"))["fields"]
 
 def region_for_bounds(bounds, region_id=None):
-    rows = json.loads((AUTHORITY / "sfire-regions.v1.json").read_text())["regions"]
+    rows = json.loads((AUTHORITY / "sfire-regions.v1.json").read_text(encoding="utf-8"))["regions"]
     west, south, east, north = bounds
     for row in rows:
         if region_id is not None and row["id"] != region_id:

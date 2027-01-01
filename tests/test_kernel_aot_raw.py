@@ -44,8 +44,8 @@ def request():
                 filename="original.cu", name_expressions=["f<float>", "f<double>"])
 
 
-def selected(tmp_path, monkeypatch):
-    entry = aot.recipe(request())
+def selected(tmp_path, monkeypatch, recorded=None):
+    entry = aot.recipe(recorded or request())
     image = b"\x7fELFexact-image"
     entry.update(arch="sm_120", cubin_base64=base64.b64encode(image).decode(),
                  cubin_sha256=hashlib.sha256(image).hexdigest(),
@@ -165,6 +165,22 @@ def test_raw_pack_exact_match_and_safe_misses(compiler, tmp_path, monkeypatch):
     monkeypatch.setattr(numerics, "_mode", "strict")
     compiler._get_arch_for_options_for_nvrtc = lambda arch: ("-arch=compute_" + arch, "ptx")
     assert raw(**args) == (b"fallback", None)
+
+
+@pytest.mark.parametrize("kind", ["cubin", "ltoir"])
+def test_an_old_recording_compiles_under_the_name_used_by_the_reader(
+        compiler, tmp_path, monkeypatch, kind):
+    # Earlier catalogs stored CuPy's install-specific basename. The reader
+    # names the program after its source even on the original installation.
+    recorded = request() | {"filename": "a" * 40 + f".{kind}.cu"}
+    pack, image = selected(tmp_path, monkeypatch, recorded)
+    aot._raw_bridge(sys.modules["cupy"], pack)
+    args = {key: value for key, value in recorded.items() if key != "route"}
+    args["filename"] = "b" * 40 + f".{kind}.cu"
+    assert compiler._compile_using_nvrtc_no_warning(**args)[0] == image
+    assert not compiler.calls
+    assert pack.rows[0]["compile_request"]["filename"] == f"gpuwm-{aot.source_hash(args['source'])}.cu"
+    assert aot.recipe(recorded) == aot.recipe(aot.raw_entry(args))
 
 
 def test_static_capture_precedes_raw_pack_lookup_and_recording(compiler, tmp_path, monkeypatch):
@@ -348,3 +364,50 @@ def test_a_stopped_process_keeps_the_requests_it_recorded(tmp_path, monkeypatch)
         stream.write('{"source": "cut o')
     assert journal.suffix == ".jsonl" and compiler_of(journal) == {"test": 1}
     assert read(journal, {"test": 1}) == [entry]
+
+
+@pytest.mark.parametrize("route", ["cached", "direct", "capture"])
+def test_recorded_reflectivity_is_the_source_the_pack_reader_asks_for(
+        route, compiler, tmp_path, monkeypatch):
+    """A CuPy 14.2 record of the search as written produces an unreachable image."""
+    import atexit
+    from pathlib import Path
+
+    from gpuwm import fp32
+
+    source = (Path(aot.__file__).parent / "core/kernels/refl.cu").read_text(encoding="utf-8")
+    text = fp32.source_for(source)
+    assert text != source
+    requested = []
+
+    # The final NVRTC hook sees a different signature. Give the cached
+    # hook the argument order of CuPy 14.2, including extra_source.
+    def cached(source, options, arch, extra_source=None):
+        requested.append(source)
+    compiler._compile_with_cache_cuda = cached
+    compiler.compile_using_nvrtc = lambda **kwargs: requested.append(kwargs["source"])
+    pack, _ = selected(tmp_path, monkeypatch)
+    monkeypatch.setattr(aot, "cache_compiler_banner", lambda *_: None)
+    monkeypatch.setattr(aot, "mark", lambda *_a, **_kw: None)
+    monkeypatch.setattr(aot, "_cache_directory", lambda *_: str(tmp_path))
+    aot._bridge(sys.modules["cupy"], pack)
+
+    if route == "capture":
+        with aot.capture_requests() as entries:
+            compiler._compile_with_cache_cuda(source, (), "120")
+    else:
+        entries = {}
+        monkeypatch.setattr(aot, "_RECORDED", entries)
+        monkeypatch.setenv("GPUWM_AOT_RECORD", str(tmp_path / "compiled.json"))
+        monkeypatch.setattr(aot, "compiler_identity", lambda: {"test": 1})
+        monkeypatch.setattr(atexit, "register", lambda *_: None)
+        aot._install_recorder()
+        if route == "cached":
+            compiler._compile_with_cache_cuda(source, (), "120")
+        else:
+            compiler.compile_using_nvrtc(source, (), "120")
+
+    assert requested == [text]
+    entry, = entries.values()
+    prefix = "nvrtc.direct." if route == "direct" else "cupy.cache."
+    assert aot.recipe(entry)["module_key"] == prefix + aot.source_hash(text)

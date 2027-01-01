@@ -64,6 +64,13 @@ def release_finished_member(array_module=None, owners=None):
     gc.collect()
 
 
+def release_attempt(array_module=None, owners=None):
+    """Free what a member's failed attempt left on the card, before the same member begins again in the same scope."""
+    from gpuwm.ensemble.member_stream import give_back_unused
+    release_finished_member(array_module, owners)
+    give_back_unused(array_module)
+
+
 @contextmanager
 def finished_member_release(array_module=None, owners=None):
     """Release on the way out of one ordinary member's forecast."""
@@ -986,7 +993,12 @@ class PreparedEnsembleSession:
                     "cold admission for an unused original per-card bootstrap")
             member_inputs, overlay = ordinary_inputs(member_inputs, batch, member=member)
             options[progress_key] = (None if capture is None else progress_adapter.callback_for_member(member))
-            result = runner(member_inputs, output_directory=output_directory, **options)
+            if capture is None:
+                result = runner(member_inputs, output_directory=output_directory, **options)
+            else:
+                from gpuwm.ensemble.step_back import run_member
+                result = run_member(runner, member_inputs, output_directory=output_directory, options=options,
+                                    progress_key=progress_key, release=lambda: release_attempt(cp))
             if overlay is not None and overlay.get("changed"):
                 result = asdict(result) if is_dataclass(result) else dict(result)
                 result["ensemble_execution_overlay"] = overlay
@@ -1118,6 +1130,17 @@ class PreparedEnsembleSession:
                 or not callable(getattr(self.collector, "go_on_with", None)) else
                 LostMembers(self.request.members, whole_run=whole_run, release=release_card))
 
+        after_pack = {}
+
+        def members_begin_again(members, error):
+            import sys
+            from gpuwm.ensemble.step_back import packs_members_back
+            said = (f"{member_label(members)} ran in a pack, which lost stability ({error}); each of them begins again by "
+                    "itself, and takes shorter steps where its own state is lost")
+            print(f"ensemble: {said}", file=sys.stderr, flush=True)
+            packs_members_back(self.collector, members, observer=progress_adapter.callback_for_member(members[0]), reason=said)
+            after_pack.update(dict.fromkeys(members, said))
+
         def execute(batch):
             # Packing owns local slots. All source, RNG and output interfaces
             # retain the original global member identifiers.
@@ -1126,8 +1149,16 @@ class PreparedEnsembleSession:
                 if batch.execution_mode == "ordinary_concurrent_members":
                     reservation = component_plans.get((batch.wave, batch.device_id))
                     if reservation is not None:
-                        with scope(batch.device_id), finished_member_release(cp):
-                            return execute_component_wave(batch, reservation)
+                        from gpuwm.stability_retry import pack_goes_on_alone
+                        try:
+                            with scope(batch.device_id), finished_member_release(cp):
+                                return execute_component_wave(batch, reservation)
+                        except Exception as error:
+                            if not pack_goes_on_alone(error, self.collector):
+                                raise
+                            said = str(error)
+                        members_begin_again(batch.member_indices, said)
+                        release_card()
                     from gpuwm.ensemble.member_stream import member_cuda_scope
                     return execute_concurrent_members(batch, execute_admitted,
                         member_scope=lambda **kwargs: member_cuda_scope(array_module=cp, **kwargs),
@@ -1302,11 +1333,14 @@ class PreparedEnsembleSession:
                         # Every original member retains its own model until
                         # its queue completes, including concurrent waves.
                         from gpuwm.ensemble.timeline import member_timeline
+                        from gpuwm.ensemble.step_back import run_member
+                        stepping = dict(output_directory=member_out, options=options, progress_key=progress_key,
+                            release=lambda: release_attempt(cp, retained_models), after_pack=after_pack.get(member))
                         with finished_member_release(cp, retained_models), member_output_scope(capture), member_timeline(
                                 member_out, member=member, card=batch.device_id):
                             if self.source_execution is None:
                                 with member_settings_scope(member_inputs, inherited_settings=hydro_settings[member]):
-                                    result = runner(member_inputs, output_directory=member_out, **options)
+                                    result = run_member(runner, member_inputs, **stepping)
                             else:
                                 def forecast(actual_inputs):
                                     nonlocal overlay
@@ -1323,7 +1357,7 @@ class PreparedEnsembleSession:
                                         manifest["posted_source_execution"] = self.source_execution.receipt()
                                         _atomic_json(out / "ensemble-run.json", manifest)
                                     with member_settings_scope(actual_inputs, inherited_settings=hydro_settings[member]):
-                                        return runner(actual_inputs, output_directory=member_out, **options)
+                                        return run_member(runner, actual_inputs, **stepping)
                                 result = self.source_execution.run_member(member, forecast=forecast,
                                     observer=options.get(progress_key))
                     if self.request.keep_member_files:
@@ -1345,6 +1379,14 @@ class PreparedEnsembleSession:
             for row in self.request.provenance:
                 directory = out / "members" / f"member-{row['member']:04d}"
                 _atomic_json(directory / "member-provenance.json", row)
+
+        # Members share the card's one kernel stack: it is there before the first of them starts.
+        if cp is not None:
+            from gpuwm.core.kernel_stack import for_all
+            held.enter_context(for_all([card.device_id for card in cards],
+                [domain.run for prepared in member_inputs_by_id.values()
+                 for domain in getattr(prepared.experiment, "domains", ())],
+                array_module=cp))
 
         def surface_inventory():
             from gpuwm.ensemble.surface_recipe import surface_realization_inventory
@@ -1371,6 +1413,7 @@ class PreparedEnsembleSession:
                     import gc
                     gc.collect()
                 manifest["automatic_admission"] = first_result.admission
+                after_pack.update(dict.fromkeys(self.member_order, (first_result.admission or {}).get("lost_stability")))
                 manifest["additional_card_bootstraps"] = bootstrap_receipts
             if first_result is not None and first_result.native_complete:
                 manifest["members_completed"] = list(self.member_order)

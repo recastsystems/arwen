@@ -41,6 +41,28 @@ class MemberOutputCapture:
             reach_ids=reach_ids, discharge=discharge, stream=stream,
             channel_depth_m=channel_depth_m)
 
+    def _step_back(self, name):
+        # Of the consumer itself: one that wraps another has records of its own that would not go back with it.
+        owner = getattr(self.callback, "__self__", self.callback)
+        return getattr(owner, name) if callable(getattr(type(owner), name, None)) else None
+
+    @property
+    def steps_back(self) -> bool:
+        """Whether this member can go back to a checkpoint and on with shorter steps (gpuwm.stability_retry).
+
+        A consumer that is made anew for each attempt (the branches' ThinCapture) has nothing to take back."""
+        owner = getattr(self.callback, "__self__", self.callback)
+        return self._step_back("member_mark") is not None or bool(getattr(owner, "one_attempt_only", False))
+
+    def mark(self, seconds):
+        return self._step_back("member_mark")(self.member_id, seconds)
+
+    def take_back(self, held):
+        # The clocks of the attempt that ended are gone; the next one makes its calendars anew.
+        self.counter_calendars.clear()
+        self.counter_clocks.clear()
+        return self._step_back("member_take_back")(self.member_id, held)
+
     def work_bytes(self, metadata):
         owner = getattr(self.callback, "__self__", self.callback)
         estimate = getattr(owner, "capturework_bytes", None)

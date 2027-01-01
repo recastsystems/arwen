@@ -84,6 +84,7 @@ pub mod handover_numbers;
 pub mod start_reads;
 pub mod state_fields;
 pub mod real_receipts;
+mod receipt_deflate;
 pub mod analysis_exchange;
 pub mod preparation_fingerprints;
 pub mod noah_init;

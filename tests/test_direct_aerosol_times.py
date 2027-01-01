@@ -16,7 +16,7 @@ import pytest
 
 from gpuwm import gfs_direct
 from gpuwm.experiment import load_experiment
-from gpuwm.ingest import boundary_real, prepared_cache
+from gpuwm.ingest import boundary_real, preparation_workers, prepared_cache
 from gpuwm.ingest.grib import Era5Snapshot
 
 from test_boundary_real import _projection_case, _same
@@ -130,7 +130,7 @@ def door(monkeypatch, tmp_path):
 def test_aerosol_forcing_times_side_by_side_through_the_door(door, monkeypatch):
     prepare, run = door
     assert run.mp_physics == 28
-    monkeypatch.setenv("GPUWM_FORCING_TIME_WORKERS", "3")
+    monkeypatch.setenv(preparation_workers.FORCING_TIME_WORKERS_ENV, "3")
     packed = []
     threads = set()
     can_pack, initialize = boundary_real._can_pack, gfs_direct.initialize_real

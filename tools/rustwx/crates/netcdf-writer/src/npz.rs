@@ -9,9 +9,11 @@ use crate::read::capi::{fail, guarded};
 use crate::read::storage::Storage;
 use crate::read::{damaged, unsupported, ReadError, Result};
 use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -39,10 +41,51 @@ pub struct NpzMember {
     data_len: u64,
 }
 
+/// Byte dimensions of one padded array. All zeroes mean a contiguous member.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NpzRows {
+    width: u64,
+    stride: u64,
+    span: u64,
+}
+
+struct Padded<'a> {
+    // Row padding may never have been written. Only the first width bytes of each row can be read.
+    storage: &'a [MaybeUninit<u8>],
+    width: usize,
+    stride: usize,
+    len: usize,
+}
+
 struct Member<'a> {
     name: &'a [u8],
     header: &'a [u8],
     data: &'a [u8],
+    padded: Option<Padded<'a>>,
+}
+
+impl Member<'_> {
+    fn len(&self) -> usize {
+        self.padded.as_ref().map_or(self.data.len(), |p| p.len)
+    }
+
+    /// Gather at most one piece on a worker, even when a piece ends halfway through a row.
+    fn piece(&self, begin: usize, end: usize) -> Cow<'_, [u8]> {
+        let Some(p) = &self.padded else { return Cow::Borrowed(&self.data[begin..end]) };
+        let mut bytes = Vec::with_capacity(end - begin);
+        let mut at = begin;
+        while at < end {
+            let column = at % p.width;
+            let count = (end - at).min(p.width - column);
+            let offset = at / p.width * p.stride + column;
+            let live = &p.storage[offset..offset + count];
+            // SAFETY: this span is inside the initialized part of a row, checked at the archive boundary.
+            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(live.as_ptr().cast::<u8>(), count) });
+            at += count;
+        }
+        Cow::Owned(bytes)
+    }
 }
 
 struct Done {
@@ -310,10 +353,10 @@ fn deflate(parts: &[&[u8]], last: bool, level: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn worth_deflating(piece: &[u8]) -> bool {
-    let begin = piece.len().saturating_sub(TRIAL) / 2;
-    let sample = &piece[begin..(begin + TRIAL).min(piece.len())];
-    !sample.is_empty() && deflate(&[sample], true, 1).is_ok_and(|p| p.len() * 2 < sample.len())
+fn worth_deflating(member: &Member<'_>, piece: &Piece) -> bool {
+    let begin = piece.begin + (piece.end - piece.begin).saturating_sub(TRIAL) / 2;
+    let sample = member.piece(begin, (begin + TRIAL).min(piece.end));
+    !sample.is_empty() && deflate(&[&sample], true, 1).is_ok_and(|p| p.len() * 2 < sample.len())
 }
 
 struct Piece {
@@ -324,24 +367,32 @@ struct Piece {
     pack: bool,
 }
 
-/// The packed archive: pieces are packed on `workers` threads and written in order by this one; at most four a worker
-/// wait in memory.
-fn write_packed<W: Write + Seek>(out: &mut W, members: &[Member<'_>], workers: usize, limit: u64) -> Result<u64> {
+/// Workers gather padded rows and optionally pack pieces. One thread writes in order, with at most four pieces
+/// per worker in flight. A plain archive of contiguous arrays keeps the direct write path.
+fn write_pieces_in_order<W: Write + Seek>(
+    out: &mut W,
+    members: &[Member<'_>],
+    packed: bool,
+    workers: usize,
+    limit: u64,
+) -> Result<u64> {
     let base = out.stream_position().map_err(|e| io("the archive", e))?;
     let mut pieces: Vec<Piece> = Vec::new();
     for (i, m) in members.iter().enumerate() {
-        let n = m.data.len();
+        let n = m.len();
         for begin in (0..n.max(1)).step_by(DEFLATE_PIECE) {
             let end = (begin + DEFLATE_PIECE).min(n);
             pieces.push(Piece { member: i, begin, end, last: end == n, pack: false });
         }
     }
     let trials: Vec<AtomicUsize> = pieces.iter().map(|_| AtomicUsize::new(0)).collect();
-    each(pieces.len(), workers, |k| {
-        let p = &pieces[k];
-        trials[k].store(worth_deflating(&members[p.member].data[p.begin..p.end]) as usize, Ordering::Relaxed);
-        Ok(())
-    })?;
+    if packed {
+        each(pieces.len(), workers, |k| {
+            let p = &pieces[k];
+            trials[k].store(worth_deflating(&members[p.member], p) as usize, Ordering::Relaxed);
+            Ok(())
+        })?;
+    }
     let mut packs = vec![(0usize, 0usize); members.len()];
     for (p, t) in pieces.iter_mut().zip(&trials) {
         p.pack = t.load(Ordering::Relaxed) == 1;
@@ -359,10 +410,7 @@ fn write_packed<W: Write + Seek>(out: &mut W, members: &[Member<'_>], workers: u
     }
     let state = Mutex::new(State { next: 0, written: 0, ready: BTreeMap::new(), stop: false });
     let wake = Condvar::new();
-    let parts_of = |p: &Piece| -> [&[u8]; 2] {
-        let m = &members[p.member];
-        [if p.begin == 0 { m.header } else { &[] }, &m.data[p.begin..p.end]]
-    };
+    let header = |p: &Piece| -> &[u8] { if p.begin == 0 { members[p.member].header } else { &[] } };
     let work = || {
         loop {
             let k = {
@@ -380,11 +428,18 @@ fn write_packed<W: Write + Seek>(out: &mut W, members: &[Member<'_>], workers: u
                 s.next - 1
             };
             let p = &pieces[k];
-            let parts = parts_of(p);
+            let data = members[p.member].piece(p.begin, p.end);
+            let parts = [header(p), data.as_ref()];
             let result = if deflated[p.member] {
                 deflate(&parts, p.last, p.pack as u32).map(|v| (Some(v), crc_of(&parts)))
             } else {
-                Ok((None, crc_of(&parts)))
+                let sum = crc_of(&parts);
+                // Pass an already gathered piece to the writer. Contiguous arrays stay where they are.
+                let gathered = match data {
+                    Cow::Owned(bytes) => Some(bytes),
+                    Cow::Borrowed(_) => None,
+                };
+                Ok((gathered, sum))
             };
             state.lock().unwrap().ready.insert(k, result);
             wake.notify_all();
@@ -400,7 +455,7 @@ fn write_packed<W: Write + Seek>(out: &mut W, members: &[Member<'_>], workers: u
         outcome = (|| {
             let mut crc = Crc::new();
             for (k, p) in pieces.iter().enumerate() {
-                let (packed, sum) = {
+                let (prepared, sum) = {
                     let mut s = state.lock().unwrap();
                     loop {
                         if let Some(r) = s.ready.remove(&k) {
@@ -418,20 +473,15 @@ fn write_packed<W: Write + Seek>(out: &mut W, members: &[Member<'_>], workers: u
                     offset += head as u64;
                 }
                 crc.combine(&sum);
-                let parts = parts_of(p);
                 let d = done.last_mut().unwrap();
-                d.size += (parts[0].len() + parts[1].len()) as u64;
-                match &packed {
-                    Some(bytes) => {
-                        write(out, bytes)?;
-                        d.kept += bytes.len() as u64;
-                    }
-                    None => {
-                        write(out, parts[0])?;
-                        write(out, parts[1])?;
-                        d.kept += (parts[0].len() + parts[1].len()) as u64;
-                    }
+                d.size += (header(p).len() + (p.end - p.begin)) as u64;
+                if !deflated[p.member] {
+                    write(out, header(p))?;
+                    d.kept += header(p).len() as u64;
                 }
+                let bytes = prepared.as_deref().unwrap_or_else(|| &members[p.member].data[p.begin..p.end]);
+                write(out, bytes)?;
+                d.kept += bytes.len() as u64;
                 if p.last {
                     d.crc = crc.sum();
                     offset += d.kept;
@@ -448,25 +498,62 @@ fn write_packed<W: Write + Seek>(out: &mut W, members: &[Member<'_>], workers: u
     finish(out, members, &done, base, offset, limit)
 }
 
+fn archive_member<'a>(m: &'a NpzMember, layout: NpzRows) -> Result<Member<'a>> {
+    let NpzRows { width, stride, span } = layout;
+    let invalid = || ReadError::Usage("invalid archive member dimensions or padded row bounds".into());
+    if m.name_len > u16::MAX as u64
+        || m.header_len > isize::MAX as u64
+        || m.data_len > isize::MAX as u64
+        || (m.name_len != 0 && m.name.is_null())
+        || (m.header_len != 0 && m.header.is_null())
+        || (m.data_len != 0 && m.data.is_null())
+    {
+        return Err(invalid());
+    }
+    let (data, padded) = if width == 0 && stride == 0 && span == 0 {
+        (slice(m.data, m.data_len), None)
+    } else {
+        if width == 0 || stride < width || span > isize::MAX as u64 || m.data_len == 0 || !m.data_len.is_multiple_of(width) {
+            return Err(invalid());
+        }
+        let rows = m.data_len / width;
+        if (rows - 1).checked_mul(stride).and_then(|offset| offset.checked_add(width)) != Some(span)
+            || stride > isize::MAX as u64
+            || (m.data as usize).checked_add(span as usize).is_none()
+        {
+            return Err(invalid());
+        }
+        // SAFETY: the caller supplies the full allocation, including any uninitialized padding.
+        let storage = unsafe { std::slice::from_raw_parts(m.data.cast::<MaybeUninit<u8>>(), span as usize) };
+        let padded = Padded { storage, width: width as usize, stride: stride as usize, len: m.data_len as usize };
+        (&[][..], Some(padded))
+    };
+    Ok(Member { name: slice(m.name, m.name_len), header: slice(m.header, m.header_len), data, padded })
+}
+
+fn archive_members<'a>(
+    members: &'a [NpzMember],
+    layouts: Option<&[NpzRows]>,
+) -> Result<Vec<Member<'a>>> {
+    members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| archive_member(m, layouts.map_or_else(NpzRows::default, |all| all[i])))
+        .collect()
+}
+
 fn write_archive<W: Write + Seek>(
     out: &mut W,
-    members: &[NpzMember],
+    members: &[Member<'_>],
     packed: bool,
     workers: usize,
     limit: u64,
 ) -> Result<u64> {
-    let members: Vec<Member<'_>> = members
-        .iter()
-        .map(|m| Member {
-            name: slice(m.name, m.name_len),
-            header: slice(m.header, m.header_len),
-            data: slice(m.data, m.data_len),
-        })
-        .collect();
-    if members.len() > u16::MAX as usize {
-        return Err(ReadError::Usage(format!("an archive of {} members; the format holds 65,535", members.len())));
+    if packed || members.iter().any(|m| m.padded.is_some()) {
+        write_pieces_in_order(out, members, packed, workers, limit)
+    } else {
+        write_plain(out, members, workers, limit)
     }
-    if packed { write_packed(out, &members, workers, limit) } else { write_plain(out, &members, workers, limit) }
 }
 
 struct Entry {
@@ -864,11 +951,47 @@ pub unsafe extern "C" fn gpuwm_npz_write(
     zip64_from: u64,
     size: *mut u64,
 ) -> i32 {
+    unsafe {
+        gpuwm_npz_write_rows(path, path_len, file, target, members, n, std::ptr::null(), packed, workers, zip64_from, size)
+    }
+}
+
+/// Write as in [`gpuwm_npz_write`], with optional row dimensions for each member. The member's data length
+/// counts only the live bytes. Its span includes padding between rows and ends with the last live byte.
+///
+/// # Safety
+/// The same as [`gpuwm_npz_write`]. `layouts` is null or holds `n` records. Each padded member must have
+/// `span` bytes in a single allocation, immutable for this call, with the live part of each row initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_npz_write_rows(
+    path: *const u8,
+    path_len: usize,
+    file: i64,
+    target: u32,
+    members: *const NpzMember,
+    n: usize,
+    layouts: *const NpzRows,
+    packed: u32,
+    workers: usize,
+    zip64_from: u64,
+    size: *mut u64,
+) -> i32 {
     guarded(|| {
+        if n > u16::MAX as usize {
+            return fail(&ReadError::Usage(format!("an archive of {n} members; the format holds 65,535")));
+        }
+        if (n != 0 && members.is_null()) || size.is_null() {
+            return fail(&ReadError::Usage("missing archive members or output size".into()));
+        }
         let members = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(members, n) } };
+        let layouts = if layouts.is_null() { None } else { Some(unsafe { std::slice::from_raw_parts(layouts, n) }) };
+        let members = match archive_members(members, layouts) {
+            Ok(m) => m,
+            Err(e) => return fail(&e),
+        };
         let limit = if zip64_from == 0 { ZIP64_LIMIT } else { zip64_from };
         let result = onto(slice(path, path_len as u64), file, target, |out| {
-            write_archive(out, members, packed != 0, cores(workers), limit)
+            write_archive(out, &members, packed != 0, cores(workers), limit)
         });
         match result {
             Ok(total) => {
@@ -1336,12 +1459,60 @@ mod tests {
     }
 
     #[test]
+    fn padded_rows_match_contiguous_arrays_across_piece_boundaries() {
+        let (width, stride, rows) = (225 * 4, 256 * 4, 2500);
+        let mut storage = vec![0xabu8; stride * rows];
+        let mut flat = Vec::new();
+        for (row, bytes) in storage.chunks_exact_mut(stride).enumerate() {
+            bytes[..width].fill(row as u8);
+            flat.extend_from_slice(&bytes[..width]);
+        }
+        let arrays = [("field.npy", flat), ("other.npy", vec![3u8; 16]), ("empty.npy", Vec::new())];
+        let original = members(&arrays);
+        let mut views = original.clone();
+        views[0].data = storage.as_ptr();
+        let mut layouts = [NpzRows::default(); 3];
+        layouts[0] = NpzRows { width: width as u64, stride: stride as u64, span: ((rows - 1) * stride + width) as u64 };
+        let direct = archive_members(&original, None).unwrap();
+        let padded = archive_members(&views, Some(&layouts)).unwrap();
+        for packed in [false, true] {
+            let mut want = std::io::Cursor::new(Vec::new());
+            let mut got = std::io::Cursor::new(Vec::new());
+            write_archive(&mut want, &direct, packed, 2, 1 << 20).unwrap();
+            write_archive(&mut got, &padded, packed, 2, 1 << 20).unwrap();
+            assert!(got.into_inner() == want.into_inner());
+        }
+    }
+
+    #[test]
+    fn padded_row_dimensions_are_checked_before_reading() {
+        let arrays = [("field.npy", vec![0u8; 64])];
+        let mut field = members(&arrays)[0];
+        field.data_len = 24;
+        let valid = NpzRows { width: 8, stride: 16, span: 40 };
+        assert!(archive_member(&field, valid).is_ok());
+        for layout in [
+            NpzRows { width: 0, ..valid },
+            NpzRows { width: 7, ..valid },
+            NpzRows { stride: 7, ..valid },
+            NpzRows { stride: u64::MAX, ..valid },
+            NpzRows { span: 39, ..valid },
+            NpzRows { span: u64::MAX, ..valid },
+        ] {
+            assert!(archive_member(&field, layout).is_err());
+        }
+        field.data = std::ptr::null();
+        assert!(archive_member(&field, valid).is_err());
+    }
+
+    #[test]
     fn both_archives_read_back_and_damage_is_refused() {
         let noise: Vec<u8> = (0..3_000_001u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         let arrays = [("zero.npy", vec![0u8; 5_000_000]), ("noise.npy", noise), ("empty.npy", Vec::new())];
         for packed in [false, true] {
             let mut file = std::io::Cursor::new(Vec::new());
-            let total = write_archive(&mut file, &members(&arrays), packed, 4, ZIP64_LIMIT).unwrap();
+            let fields = members(&arrays);
+            let total = write_archive(&mut file, &archive_members(&fields, None).unwrap(), packed, 4, ZIP64_LIMIT).unwrap();
             let bytes = file.into_inner();
             assert_eq!(total as usize, bytes.len());
             assert!(!packed || bytes.len() < 3_100_000);

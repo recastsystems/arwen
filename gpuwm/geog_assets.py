@@ -1170,7 +1170,9 @@ def dataset_corpus(root: Path, dataset: str) -> tuple[int, int]:
     files = 0
     total = 0
     for path in (root / dataset).rglob("*"):
-        if path.is_file():
+        # A deduplicator can leave a second link beside the actual tile.
+        # Never count the temporary name, even if the real tile is gone.
+        if not path.name.endswith(".dedupe-tmp") and path.is_file():
             files += 1
             total += path.stat().st_size
     return files, total
@@ -1829,8 +1831,56 @@ def _extraction_staging(root: Path) -> Path:
     return root / f"{ARCHIVE_SUBDIR}-{fetch_guard._staging_token()}"
 
 
+def _missing_children(root: Path, archive: GeogArchive) -> tuple[str, ...]:
+    """Folders a full archive can add to a valid, pinned range install."""
+    if not archive.index_subdirs:
+        return ()
+    entry = _load_manifest(root)["archives"].get(archive.filename)
+    if (not isinstance(entry, dict) or not entry.get("byte_ranges") or not entry.get("pinned")
+            or entry.get("archive_sha256") != archive.archive_sha256):
+        return ()
+    name = archive.dataset
+    receipt = installed_receipt(root, name)
+    held = receipt and receipt.get("children")
+    if not isinstance(held, list) or not held or any(child not in archive.index_subdirs for child in held):
+        return ()
+    missing = tuple(child for child in archive.index_subdirs if child not in held)
+    final = root / name
+    if (final.is_symlink() or any((final / child).is_symlink() for child in held)
+            or any(os.path.lexists(final / child) for child in missing)):
+        raise GeogFetchError(f"fetch-geog {name}: {final} contains a link or a folder outside the "
+                             "recorded partial install; left it in place, use --root for a fresh install")
+    if (not validate_dataset_dir(root, name, children=tuple(held))[0]
+            or _published_tiles_lacking(root, name, held)):
+        return ()  # a damaged install still needs the normal repair
+    return missing
+
+
+def _publish_extracted(staged: Path, final: Path, additions: tuple[str, ...], progress, label: str) -> None:
+    if not additions:
+        if final.exists():
+            _quarantine(final, progress, label)
+        os.replace(staged, final)
+        return
+    # The root lock covers the entire install. The existing WRF textures
+    # stay usable even while the other folders are being published.
+    moved = []
+    try:
+        for child in additions:
+            if os.path.lexists(final / child):
+                raise GeogFetchError(f"fetch-geog {label}: {final / child} already exists, left in place")
+            (staged / child).rename(final / child)
+            moved.append(child)
+    except BaseException:
+        for child in reversed(moved):
+            (final / child).rename(staged / child)
+        raise
+    # Only duplicate folders made by this extraction remain in staging.
+    shutil.rmtree(staged)
+
+
 def extract_datasets(archive: Path, root: Path, datasets: tuple[str, ...],
-                     *, progress, label: str) -> dict[str, dict]:
+                     *, progress, label: str, additions=()) -> dict[str, dict]:
     """Native codec and safe Rust tar reader, then validated atomic rename."""
     tmp = _extraction_staging(root)
     with span("prep.geog.unpack", attrs={"bytes": archive.stat().st_size,
@@ -1844,9 +1894,7 @@ def extract_datasets(archive: Path, root: Path, datasets: tuple[str, ...],
                     raise GeogFetchError(f"{label}: {detail}; incomplete tiles must not be published")
             for dataset in datasets:
                 final = root / dataset
-                if final.exists():
-                    _quarantine(final, progress, label)
-                os.replace(tmp / dataset, final)
+                _publish_extracted(tmp / dataset, final, additions, progress, label)
                 progress(f"fetch-geog {label}: staged {final} ({counts[dataset]['bytes']:,} B)")
             return counts
         finally:
@@ -1855,7 +1903,7 @@ def extract_datasets(archive: Path, root: Path, datasets: tuple[str, ...],
 
 
 def _extract_datasets_serial(archive: Path, root: Path, datasets: tuple[str, ...],
-                     *, progress, label: str) -> dict[str, dict]:
+                     *, progress, label: str, additions=()) -> dict[str, dict]:
     """Extract ``datasets`` from ``archive`` into ``root``.
 
     Members stream into a temporary directory beside the target; each
@@ -1938,9 +1986,7 @@ def _extract_datasets_serial(archive: Path, root: Path, datasets: tuple[str, ...
                 f"{label}: extracted dataset failed validation: {detail} "
                 f"(staged under {tmp}, left for inspection)")
         final = root / dataset
-        if final.exists():
-            _quarantine(final, progress, label)
-        os.replace(staged, final)
+        _publish_extracted(staged, final, additions, progress, label)
         progress(f"fetch-geog {label}: staged {final} "
                  f"({counts[dataset]['files']} files, "
                  f"{counts[dataset]['bytes']:,} B) in "
@@ -2389,7 +2435,7 @@ def repair_gmted_east_of_180(root: Path, *, progress=print) -> int:
         os.replace(part, path)
         written += int(change.sum())
     mark.write_text(json.dumps({"patch": GMTED_E180_PATCH.name, "pixels": int(xs.size), "written": written,
-                                "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}) + "\n")
+                                "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}) + "\n", encoding="utf-8")
     progress(f"fetch-geog {GMTED_DATASET}: east of 180 degrees, {written} land pixels stored as 0 m now carry "
              "their Copernicus GLO-30 height (Taveuni, Lau, Tonga, the Aleutians, Chukotka; "
              "GPUWM_GEOG_SEAM_REPAIR=off reads the tiles as stored)")
@@ -2534,6 +2580,7 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                     label: str, actual_source: str = source):
         url = archive_url(filename, actual_source)
         dest = archive_dir / filename
+        additions = _missing_children(root, archive_for(targets[0])) if len(targets) == 1 and not bundle else ()
         if dest.exists() and dest.stat().st_size == expected_bytes \
                 and sha256_file(dest) == expected_sha256:
             progress(f"fetch-geog {label}: {filename} already downloaded "
@@ -2588,8 +2635,8 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                 allow_drift=allow_drift, progress=progress, label=label)
         extract = (extract_datasets if urlopen_fn is _default_urlopen
                    else _extract_datasets_serial)
-        counts = extract(dest, root, targets,
-                                  progress=progress, label=label)
+        extra = {"additions": additions} if additions and pinned else {}
+        counts = extract(dest, root, targets, progress=progress, label=label, **extra)
         # Published NOW, before the verified archive is removed: the
         # receipt is the only record of where these tiles came from, and
         # holding it in memory until every archive finished meant a kill

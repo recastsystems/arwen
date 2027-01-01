@@ -132,7 +132,7 @@ def test_a_nest_born_in_a_run_takes_every_transported_species(mp):
 
     exp = _experiment()
     exp = replace(exp, domains=tuple(
-        replace(dc, run=replace(dc.run, mp_physics=mp)) for dc in exp.domains))
+        replace(dc, run=replace(dc.run, mp_physics=mp, hydrometeor_handover_numbers=False)) for dc in exp.domains))
     parent, _ = _live_parent(exp)
     species = [name for name in nest_field_kinds(exp.domains[1].run)
                if name not in ("u", "v", "w", "t", "ph", "mu")]
@@ -145,6 +145,27 @@ def test_a_nest_born_in_a_run_takes_every_transported_species(mp):
             np.testing.assert_allclose(
                 getattr(child, field), 1.0e-4 * (index + 1), rtol=1e-5,
                 err_msg=field)
+
+
+@pytest.mark.parametrize("mp", [8, 10, 28, 900])
+def test_a_nest_born_in_a_run_holds_no_rain_without_drops(mp, monkeypatch):
+    """Rain at the edge of a shower came down with its mass and without its drops, and the birth frame drew it at
+    25 to 50 dBZ in clear air. The copies the first step reads hold the same numbers."""
+    from gpuwm import correct_mode
+
+    monkeypatch.setattr(correct_mode, "STRICT", False)
+    exp = _experiment()
+    exp = replace(exp, domains=tuple(replace(dc, run=replace(
+        dc.run, mp_physics=mp, hydrometeor_handover_numbers=True)) for dc in exp.domains))
+    parent, _ = _live_parent(exp)
+    parent.state.qr[:3] = 1.0e-7
+    parent.state.nr[:3, :, ::2] = 50.0
+    child = spawn_child_from_parent(exp.domains[1], parent, array_module=np)["child_result"].state
+    rain = child.qr[:3]
+    assert float(rain.min()) > 0.0
+    diameter = (rain / child.nr[:3] / (np.pi * 1000.0)) ** (1.0 / 3.0)
+    assert float(diameter.max()) < 1.0e-3
+    np.testing.assert_array_equal(child.nr, child.nr0)
 
 
 @pytest.mark.parametrize("mp, name", [(900, "volg"), (9, "nh")])

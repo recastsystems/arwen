@@ -172,6 +172,8 @@ _PHYSICS_ALLOCATION_INVENTORY = {
     # shape; the attach entry points stage the turbine list once.
     'gpuwm/core/wind_farm.py': {'__init__': 9, 'attach_wind_farm': 1,
                                 'attach_voronoi_wind_farm': 1},
+    # The guards on the ground count in four 32-bit words per domain, 16 bytes, made once.
+    'gpuwm/core/surface_guards.py': {'__init__': 1},
     # HRRR output windows use declared persistent scratch only.
     'gpuwm/core/climate_diagnostics.py': {},
     'gpuwm/core/output_diagnostics.py': {},

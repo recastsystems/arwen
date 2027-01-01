@@ -492,7 +492,7 @@ def test_a_kept_frame_file_goes_a_week_later_with_the_next_long_stage(
     assert not handed[0].exists()
 
 
-def test_a_failed_stage_diagnostic_keeps_its_refusal_beside_a_long_line(capsys):
+def test_a_failed_stage_diagnostic_keeps_its_refusal_beside_a_long_line(capsys, tmp_path):
     """One line of frame paths used to fill the whole diagnostic.
 
     The desktop and hosted readers show the ``stage_failed`` diagnostic;
@@ -506,9 +506,12 @@ def test_a_failed_stage_diagnostic_keeps_its_refusal_beside_a_long_line(capsys):
     ) + " --explain for the reason)"
     script = f"import sys; print({refusal!r}, file=sys.stderr); " \
              f"print({pointer!r}, file=sys.stderr); sys.exit(2)"
+    # Only the diagnostic should exceed the Windows command line limit.
+    renderer = tmp_path / "renderer.py"
+    renderer.write_text(script, encoding="utf-8")
     observer = _Observer()
     with pytest.raises(go_cli.GoStageFailed) as caught:
-        go_cli._run_stage("render", [sys.executable, "-c", script],
+        go_cli._run_stage("render", [sys.executable, str(renderer)],
                           explain=False, observer=observer,
                           heartbeat_seconds=60.0)
     capsys.readouterr()

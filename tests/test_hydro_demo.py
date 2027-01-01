@@ -60,6 +60,38 @@ def test_a_stopped_step_stops_the_demo_with_its_code(tmp_path, monkeypatch, caps
     assert "gpuwm domain stopped with code 7" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("code", [0, 7])
+def test_prepare_builds_the_current_river_demo_without_running_it(tmp_path, monkeypatch, code):
+    import os
+    from gpuwm import cli
+    calls, real = [], cli.main
+
+    def step(argv):
+        assert os.environ["GPUWM_NUMERICS"] == "strict"
+        calls.append(argv)
+        if argv[0] == "domain":
+            return real([*argv, "--vram-gib", "12"])
+        return code
+
+    monkeypatch.setattr(cli, "main", step)
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    kwargs = dict(outdir=tmp_path, data_dir=tmp_path / "old-cache", strict_numerics=True)
+    if code:
+        with pytest.raises(RuntimeError, match="hydro.*7"):
+            hydro_demo.prepare("lower-colorado-tx", **kwargs)
+        run, = tmp_path.iterdir()
+        config = run / "forecast.toml"
+        assert json.loads((run / "demo.json").read_text(encoding="utf-8"))["status"] == "preparation failed"
+    else:
+        config, run, receipt = hydro_demo.prepare("lower-colorado-tx", **kwargs)
+        assert receipt == json.loads((run / "demo.json").read_text(encoding="utf-8"))
+        assert receipt["status"] == "prepared" and receipt["settings"] == str(config)
+        assert receipt["strict_numerics"]
+    assert len(calls) == 2 and calls[1] == ["hydro", "ahead", str(config)]
+    assert tomllib.loads(config.read_text(encoding="utf-8"))["fetch"]["source"] == "hrrr"
+    assert os.environ["GPUWM_NUMERICS"] == "fast"
+
+
 def test_a_settings_file_with_ordered_stages_reads_back(tmp_path):
     from gpuwm import numerics
     from gpuwm.hydro.config import configure, resolve_configuration

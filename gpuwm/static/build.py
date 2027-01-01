@@ -466,10 +466,13 @@ class GeogSelection:
         # build decides per grid whether the source describes it.
         from .external_source import parent_takes_deep_soil, static_source_for
         source = static_source_for(highres)
+        landcover = _highres_landcover_on_slot(highres, namelist, index, str(value), asked)
+        if landcover is None and (asked != domain_id or asked in getattr(highres, "except_domains", ())):
+            # The block leaves this nest on the WPS statics, and the land-cover token came to it from the domain around
+            # it: it takes the other datasets of the list.  It was refused for a word its user never wrote for it.
+            value = _without_landcover_tokens(str(value))
         selection = replace(
-            cls.from_tokens(data.geog_root, str(value),
-                            highres_landcover=_highres_landcover_on_slot(
-                                highres, namelist, index, str(value), asked)),
+            cls.from_tokens(data.geog_root, str(value), highres_landcover=landcover),
             terrain_smoothing=smoothing, static_source=source,
             parent_deep_soil=(index > 0 or asked != domain_id) and parent_takes_deep_soil(
                 source, data.wps_namelist, namelist, index, inside=asked != domain_id))
@@ -550,6 +553,13 @@ def _wps_slot_spacing_m(namelist, index: int) -> float:
             "the [static.highres] block's max_dx_m reaches it is unknown"
         ) from None
     return spacing
+
+
+def _without_landcover_tokens(value: str) -> str:
+    """``geog_data_res`` without the tokens that name a ``[static.highres]`` land cover; ``default`` where none is left."""
+    from .highres_fetch import landcover_source_ids_by_wps_token
+    named = landcover_source_ids_by_wps_token()
+    return "+".join(token for token in value.split("+") if token.strip().lower() not in named) or "default"
 
 
 def _highres_landcover_on_slot(config, namelist, index: int,
@@ -1134,6 +1144,28 @@ def dominant_category(frac):
 # The builder
 # ---------------------------------------------------------------------------
 
+def _sampling_corners(grid, halo=HALO, *, twin=None, rim=False):
+    """The extended cell corners used to bound the source window.
+
+    WPS uses its single-precision latitude and the public longitude.
+    Inventory checks may ask for only the perimeter of this mesh.
+    """
+    if twin is None:
+        twin = _wps32_for(grid)
+        if grid.dx < 1000.0:
+            twin.adopt_public_pole(grid)
+    xs = np.arange(0.5 - halo, grid.e_we + halo)
+    ys = np.arange(0.5 - halo, grid.e_sn + halo)
+    if rim:
+        x = np.concatenate((xs, xs, np.repeat(xs[[0, -1]], ys.size - 2)))
+        y = np.concatenate((np.repeat(ys[[0, -1]], xs.size), ys[1:-1], ys[1:-1]))
+    else:
+        x, y = np.meshgrid(xs, ys)
+    lat, _ = twin.ij_to_latlon(x, y)
+    _, lon = grid.ij_to_latlon(x, y)
+    return lat, lon
+
+
 class _DomainSampler:
     """Shared machinery: extended grid, source windows, pixel binning."""
 
@@ -1194,10 +1226,7 @@ class _DomainSampler:
             self._lon_boundary_band = np.zeros(lon64.shape, dtype=bool)
             self._lat_integer_band = np.zeros(lat64.shape, dtype=bool)
         # cell-corner mesh of the extended grid, for window bounds
-        Xc, Yc = np.meshgrid(np.arange(0.5 - halo, self.nx + halo + 1.0),
-                             np.arange(0.5 - halo, self.ny + halo + 1.0))
-        self.lat_c, _ = self._wps_grid.ij_to_latlon(Xc, Yc)
-        _, self.lon_c = grid.ij_to_latlon(Xc, Yc)
+        self.lat_c, self.lon_c = _sampling_corners(grid, halo, twin=self._wps_grid)
         self.crop = (slice(halo, halo + self.ny),
                      slice(halo, halo + self.nx))
         self._cells_cache: dict[tuple, np.ndarray] = {}

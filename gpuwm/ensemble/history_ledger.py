@@ -82,6 +82,13 @@ class EnsembleHistoryLedger:
             self._write()
             return dict(record)
 
+    def forget(self, paths):
+        """A member goes back to an earlier checkpoint and writes these files again (gpuwm.ensemble.step_back)."""
+        with self._lock:
+            for path in paths:
+                self.records.pop(path, None)
+            self._write()
+
     def validate_retirements(self):
         """Keep original identities when a verified consumer has removed raw."""
         with self._lock:
@@ -149,7 +156,7 @@ class EnsembleHistoryLedger:
                     product_manifest_sha256=manifest_sha256,
                     product_manifest=manifest.relative_to(self.root).as_posix(), products=products)
                 temporary = path.with_suffix('.json.pending')
-                with temporary.open('w') as stream:
+                with temporary.open('w', encoding="utf-8") as stream:
                     json.dump(receipt, stream, indent=2, sort_keys=True)
                     stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
                 temporary.replace(path)

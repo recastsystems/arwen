@@ -95,6 +95,63 @@ def test_successive_full_width_words(monkeypatch, nzs, scenario, width, snow):
         keywords['ilnb'][run] = result['ilnb'][run]
 
 
+@pytest.mark.parametrize('snow', ['wrf_45', 'wrf_461'])
+def test_patchy_snow_starts_from_the_same_parts_in_both_forms(monkeypatch, snow):
+    """GPUWM_RUC_SNOW_PARTS in a fast run: the array form gives each part of a cell the vapour the fused form gives it."""
+    from gpuwm.core import regional_speed, ruc_tier
+    values, keywords = _resize(*_capture(monkeypatch, 'mixed', 9, snow), 5917)
+    monkeypatch.setattr(regional_speed, '_mode_now', lambda: 'fast')
+    monkeypatch.setattr(regional_speed, 'wrf_exact_requested', lambda: False)
+    monkeypatch.setenv(regional_speed.FAST_DEFAULTS_ENV, '1')
+    values['soilt'][...] = 280.0                                     # patches of snow in a thaw
+    values['ts1d'][...] = 280.0
+    values['snwe'][...] = cp.where(values['snwe'] > 0, np.float32(0.006), values['snwe'])
+    values['snhei'][...] = cp.where(values['snwe'] > 0, np.float32(0.03), values['snhei'])
+    keywords['delt'] = 5.0 / 3.0
+    run = cp.ones(5917, dtype=cp.bool_)
+    flags = cp.empty(RUC_SFCTMP_FLAGS_SIZE, dtype=cp.uint64)
+    skin = {}
+    for parts in ('0', '1'):
+        monkeypatch.setenv(ruc_tier.SNOW_PARTS_ENV, parts)
+        skin['array', parts] = cp.asnumpy(ruc_sfctmp_full_width_reference(dict(values), run=run, **keywords)['soilt'])
+        skin['fused', parts] = cp.asnumpy(ruc_sfctmp_full_width_fused(dict(values), run=run, flags=flags, **keywords)['soilt'])
+        ruc_sfctmp_raise_from_flags(flags)
+    for form in ('array', 'fused'):
+        moved = np.abs(skin[form, '1'] - skin[form, '0'])
+        assert (moved.max() > 0.3) == (snow == 'wrf_45'), (form, moved.max())
+    apart = [np.abs(skin['array', parts] - skin['fused', parts]).max() for parts in ('0', '1')]
+    assert apart[1] < 2e-3 + 2.0 * apart[0], apart
+
+
+@pytest.mark.parametrize('snow', ['wrf_45', 'wrf_461'])
+def test_patchy_snow_melts_its_share_in_both_forms(monkeypatch, snow):
+    """GPUWM_RUC_SNOW_MELT_SHARE in a fast run: the array form takes off the pack what the fused form does, and reports that melt."""
+    from gpuwm.core import regional_speed, ruc_tier
+    values, keywords = _resize(*_capture(monkeypatch, 'mixed', 9, snow), 5917)
+    monkeypatch.setattr(regional_speed, '_mode_now', lambda: 'fast')
+    monkeypatch.setattr(regional_speed, 'wrf_exact_requested', lambda: False)
+    monkeypatch.setenv(regional_speed.FAST_DEFAULTS_ENV, '1')
+    values['soilt'][...] = 280.0
+    values['ts1d'][...] = 280.0
+    values['snwe'][...] = cp.where(values['snwe'] > 0, np.float32(0.006), values['snwe'])
+    values['snhei'][...] = cp.where(values['snwe'] > 0, np.float32(0.03), values['snhei'])
+    keywords['delt'] = 15.0
+    run = cp.ones(5917, dtype=cp.bool_)
+    flags = cp.empty(RUC_SFCTMP_FLAGS_SIZE, dtype=cp.uint64)
+    out = {}
+    for share in ('0', '1'):
+        monkeypatch.setenv(ruc_tier.SNOW_MELT_SHARE_ENV, share)
+        for form, result in (('array', ruc_sfctmp_full_width_reference(dict(values), run=run, **keywords)),
+                             ('fused', ruc_sfctmp_full_width_fused(dict(values), run=run, flags=flags, **keywords))):
+            out[form, share] = {name: cp.asnumpy(result[name]).astype(float) for name in ('snwe', 'smelt', 'snoh', 'soilt')}
+        ruc_sfctmp_raise_from_flags(flags)
+    for form in ('array', 'fused'):
+        assert (out[form, '1']['snwe'] - out[form, '0']['snwe']).max() > 1e-7, form          # m of water a step that stays
+    for name, room in (('snwe', 1e-8), ('smelt', 1e-9), ('snoh', 0.5), ('soilt', 2e-3)):
+        apart = [np.abs(out['array', share][name] - out['fused', share][name]).max() for share in ('0', '1')]
+        assert apart[1] < room + 2.0 * apart[0], (name, apart)
+
+
 def test_negative_control_and_refusal(monkeypatch):
     values, keywords = _resize(*_capture(monkeypatch, 'warm', 9), 37)
     run = cp.ones(37, dtype=cp.bool_)

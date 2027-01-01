@@ -2,9 +2,19 @@
 
 CPU-only: no process is started and no card is opened.
 """
+from types import SimpleNamespace
+
 import pytest
 
 from gpuwm import remote_input_transfer as transfer, remote_worker as rw
+
+
+@pytest.fixture
+def linux_worker(monkeypatch):
+    """The node advertises Linux even when its client runs on another system."""
+    if rw.sys.platform != "linux":
+        monkeypatch.setattr(rw, "sys", SimpleNamespace(
+            platform="linux", executable=rw.sys.executable, prefix=rw.sys.prefix, version=rw.sys.version))
 
 
 def test_every_door_refuses_an_unsupported_platform_with_one_sentence(monkeypatch, capsysbinary):
@@ -34,7 +44,7 @@ def test_every_door_refuses_an_unsupported_platform_with_one_sentence(monkeypatc
     assert "linux" in worker
 
 
-def test_linux_passes_both_doors_unchanged(monkeypatch):
+def test_linux_passes_both_doors_unchanged(linux_worker):
     assert rw.sys.platform == "linux"
     assert rw._ownership_provider()["signal"] == "Linux pidfd"
 
@@ -44,7 +54,7 @@ def test_the_ownership_provider_is_a_table_row_not_a_branch():
     assert set(rw.OWNERSHIP_PROVIDERS["linux"]) == {"identity", "membership", "descendants", "signal"}
 
 
-def test_the_node_states_its_capabilities_on_every_reply_a_client_keeps(tmp_path, monkeypatch):
+def test_the_node_states_its_capabilities_on_every_reply_a_client_keeps(tmp_path, monkeypatch, linux_worker):
     from gpuwm import remote_plan as rp
     declared = rw.capabilities()
     assert declared["artifact_index_v1"] is True and declared["artifact_sequence_v1"] is True
@@ -55,7 +65,7 @@ def test_the_node_states_its_capabilities_on_every_reply_a_client_keeps(tmp_path
     assert reply["capabilities"] == declared
 
 
-def test_a_status_reply_carries_the_artifact_capabilities_too(tmp_path):
+def test_a_status_reply_carries_the_artifact_capabilities_too(tmp_path, linux_worker):
     store = tmp_path / ".arwen-jobs"
     store.mkdir(mode=0o700)
     directory = store / "20260907T180000-0123456789abcdef"
@@ -197,7 +207,7 @@ def test_a_node_too_old_for_the_keepalive_or_the_named_attempt_is_named_with_the
     assert seen.count("probe") == 1
 
 
-def test_a_current_node_declares_the_protocol_facts_the_client_depends_on():
+def test_a_current_node_declares_the_protocol_facts_the_client_depends_on(linux_worker):
     """The verdict above is keyed on capabilities the node states on every reply it keeps."""
     from gpuwm import remote_cli as rc
     declared = rw.capabilities()

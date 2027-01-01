@@ -77,10 +77,13 @@ def column(form, *, snow, steps, air, vapour, sun, sky, exchange, soil, green=40
 @pytest.mark.gpu
 @requires_gpu
 @pytest.mark.parametrize("form", FORMS)
-def test_melt_of_patchy_snow_reaches_the_ground(fast, form):
+def test_melt_of_patchy_snow_reaches_the_ground(fast, monkeypatch, form):
     """5 mm of snow that covers a sixth of the cell on a sunny 5 C day.  WRF's words take what melts from the whole
-    cell and give the soil a sixth of it."""
+    cell and give the soil a sixth of it.  The books at the form's own pace, then with the pack losing its share
+    (ruc_tier.snow_melt_share)."""
     fast(True)
+    shared = column(form, snow=5.0, steps=300, **MELT)
+    monkeypatch.setenv(ruc_tier.SNOW_MELT_SHARE_ENV, "0")
     closed = column(form, snow=5.0, steps=300, **MELT)
     fast(False)
     wrf = column(form, snow=5.0, steps=300, **MELT)
@@ -91,6 +94,10 @@ def test_melt_of_patchy_snow_reaches_the_ground(fast, form):
     assert closed["soil"] + closed["surface"] + closed["air"] > 0.9 * lost, closed
     assert wrf["left over"] < -0.6 * -wrf["snow"], wrf
     assert closed["snow"] == pytest.approx(wrf["snow"], rel=0.1)       # the pace of the melt is the form's
+    assert 0.0 < -shared["snow"] < 0.4 * lost, (shared, closed)
+    # The soil's water is binary32: the same column with no snow on it is off by 0.009 mm in these 300 steps.
+    bare = column(form, snow=0.0, steps=300, **MELT)
+    assert abs(shared["left over"]) < abs(bare["left over"]) + 0.01 * -shared["snow"], (shared, bare)
 
 
 COLD = dict(vapour=0.0005, sun=400.0, sky=230.0, exchange=0.02, soil=(266.0, 272.0), air=267.0)

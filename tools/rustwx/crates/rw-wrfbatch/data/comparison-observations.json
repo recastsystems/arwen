@@ -5,12 +5,19 @@
     "source_label": "NOAA MRMS, noaa-mrms-pds",
     "bucket": "noaa-mrms-pds",
     "region": "CONUS",
+    "mosaics": [
+      {"region": "HAWAII", "south": 15, "north": 26.5, "west": -165, "east": -150},
+      {"region": "CARIB", "south": 10, "north": 24, "west": -76, "east": -58},
+      {"region": "GUAM", "south": 8, "north": 20, "west": 139, "east": 151},
+      {"region": "ALASKA", "south": 48, "north": 76, "west": -180, "east": -125}
+    ],
     "file_prefix": "MRMS_",
     "parameter_table": "https://www.nssl.noaa.gov/projects/mrms/operational/tables.php",
     "products": [
       {
         "product": "refc",
         "message": "QC composite reflectivity",
+        "estimated_age_seconds": 250,
         "candidates": [
           "MergedReflectivityQCComposite_00.50"
         ],

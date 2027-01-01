@@ -79,19 +79,18 @@ statics corridor, the forecast) reads that copy.
 | `radt` | 5 | nest radiation interval, minutes |
 | `max_firings` / `rearm_cooldown_s` | 4 / 1800 | storms per slot, and the gap between them |
 | `vram_gib` | card free memory | budget for `slots = "auto"` |
+| `les_below_m` / `les_closure` | 250 / `"smagorinsky"` | the spacing (m) at and below which a nest runs without a boundary layer scheme (0: never), and its closure, `"tke"` for the other one ([below](#250-m-and-finer)) |
 | `points` | none | `{lat, lon, at}` (ISO time) or `{lat, lon, at_s}` ; a point outside the domain stops the start, one near its edge is moved in and the start line says how far |
 
 ## What the nests run, and the parent
 
-The nests run the parent's physics with three stated differences: no cumulus
+The nests run the parent's physics with stated differences: no cumulus
 scheme (`cu_physics = 0`, convection resolved at 1 km), a
 5-minute radiation interval, and WPS 30-arc-second terrain rather than the 30 m
 overlay (a slot's corridor spans the whole parent, and the overlay over the
 contiguous US is a ~3,000-tile, ~80 GB mosaic; a configuration that declares its
-own `[static.highres]` keeps it). The boundary layer scheme (`bl_pbl_physics`)
-and the closure (`km_opt`) are the configuration's at every `dx_km`, also at
-250 m and finer, where `gpuwm domain` and `gpuwm downscale --point` write a
-large-eddy closure instead ([below](#250-m-and-finer)). The parent's terrain drag and lake model they
+own `[static.highres]` keeps it), and at 250 m and finer a large-eddy closure in
+place of the boundary layer scheme ([below](#250-m-and-finer)). The parent's terrain drag and lake model they
 keep: each birth and move builds the sub-grid orography statistics of the new
 ground and brings its lakes their columns. The parent keeps its own configuration except its
 history interval, which drops to the follow cadence (the tracker's reflectivity
@@ -99,35 +98,19 @@ fallback is stashed at the parent's history cadence).
 
 ## 250 m and finer
 
-The start line names, for each nest at 250 m or finer, the boundary layer scheme
-and the closure it runs with:
+A nest at 250 m or finer resolves the large eddies of the boundary layer. It takes
+the setup `gpuwm domain` writes for such a grid: no boundary layer scheme, a
+three-dimensional closure, and small perturbations of the inflow that start the
+turbulence (see [LES](public/LES.md)). The start line says so:
 
 ```
-go: storm nests: d02 at 250 m runs with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) and km_opt = 4
+go: storm nests: d02 at 250 m runs the large-eddy setup gpuwm domain writes at that spacing: 3-D Smagorinsky (km_opt 3) and no boundary layer scheme. [storm_nests] les_below_m = 0 keeps the configuration's scheme there
 ```
 
-`gpuwm go` has no `--les-below-m`. For the large-eddy form (no boundary layer
-scheme, a three-dimensional closure; see [LES](public/LES.md)):
-
-1. `gpuwm go hrrr.toml --storm-nests 2 --dry-run` writes the configuration with
-   the nests in it to `<outdir>/storm-nests/hrrr.toml`.
-2. In that file, write the keys the start line lists under the `[[domain]]` of
-   each nest:
-
-   ```toml
-   km_opt = 3
-   diff_opt = 2
-   bl_pbl_physics = 0
-   c_s = 0.25
-   mix_isotropic = 1
-   mix_upper_bound = 0.1
-   isfflx = 1
-   gwd_opt = 0
-   ```
-
-   `gwd_opt` and `topo_wind` are listed where the configuration has them on: both
-   act inside the boundary layer scheme.
-3. `gpuwm go <outdir>/storm-nests/hrrr.toml` runs that file as it stands.
+`[storm_nests] les_below_m = 0` keeps the configuration's boundary layer scheme at
+every spacing, and `les_closure = "tke"` takes the prognostic closure. A configuration
+without a boundary layer scheme keeps the closure it names. In tiles the inflow is not
+perturbed. A run that is carried on keeps what its nests began with.
 
 ## Cost
 

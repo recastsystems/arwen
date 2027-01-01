@@ -435,8 +435,8 @@ def _kernels(device: int):
 
 
 @lru_cache(maxsize=16)
-def _mapped_momentum(device, reciprocal):
-    """Specialize the three bounded h5/v3 momentum kernels without changing their numerical tiers.
+def _mapped_momentum(device, reciprocal, order=3):
+    """Specialize the bounded momentum kernels without changing their numerical tiers.
 
     The ordinary fast path takes reciprocal stencil coefficients on u only.
     The v and w kernels keep their correctly rounded divisions. Keeping
@@ -449,7 +449,7 @@ def _mapped_momentum(device, reciprocal):
         begin = source.index("void flux_div_" + component + "(")
         end = source.index("{", begin)
         header = source[begin:end]
-        values = {"open_x": 1, "open_y": 1, "spec": 1, "has_msf": 1, "vorder": 3}
+        values = {"open_x": 1, "open_y": 1, "spec": 1, "has_msf": 1, "vorder": order}
         for key in values:
             header, count = re.subn(r"int " + key + r"\b", "int runtime_" + key, header)
             if count != 1:
@@ -458,8 +458,9 @@ def _mapped_momentum(device, reciprocal):
         source = source[:begin] + header + "{\n" + constants + source[end + 1:]
     if reciprocal:
         source = "#define GPUWM_ADVECTION_RECIPROCAL 1\n" + source
+    name = "mapped_momentum_u" if reciprocal else "mapped_momentum_vw"
     return kernels._load_module_preserving_subnormals(
-        "mapped_momentum_u" if reciprocal else "mapped_momentum_vw", source, dycore_fast.FAST_UNIT_OPTIONS)
+        name if order == 3 else f"{name}_v{order}", source, dycore_fast.FAST_UNIT_OPTIONS)
 
 
 def launch_moist(state, cfg, theta, ru, rv, ww, vsca, vmom, weno):
@@ -470,31 +471,33 @@ def launch_moist(state, cfg, theta, ru, rv, ww, vsca, vmom, weno):
     """
     from gpuwm.core import advection, dycore_fast
     nz, ny, nx = state.p.shape
-    if (weno or not state.has_msf or vsca != 3 or vmom != 3 or cfg.dt < 0
+    orders = arwen_plus.mapped_moist_orders(cfg, vsca, vmom)
+    if (weno or not state.has_msf or not orders or cfg.dt < 0
             or min(nx, ny) < FIFTH_ORDER_STENCIL_AXIS or advection.integrating_backward()
             or (nz + 1) * (ny + 1) * (nx + 1) >= 2**30 or not dycore_fast.advection_enabled()):
         from gpuwm.core.regional_speed import note_slow_path
         note_slow_path(PART, "moist theta with " + (
             "WENO advection" if weno else
-            f"v_sca_adv_order = {vsca} and v_mom_adv_order = {vmom} (it takes 3)" if (vsca, vmom) != (3, 3) else
+            f"v_sca_adv_order = {vsca} and v_mom_adv_order = {vmom} (it takes 3, and 5 without WENO)" if not orders else
             "a domain without map factors, below seven cells or above 2**30, a negative step or GPUWM_DYCORE_FAST_ADVECTION=0"))
         return False
     advection.launch_flux_div_scalar(theta, ru, rv, ww, state.rth_t, state, cfg.dx, cfg.dy,
-                                     open_x=True, open_y=True, msf=state.msft, has_msf=True, spec=True)
-    dims = tuple(np.int32(v) for v in (nz, ny, nx, 1, 1, 1, 1, 3))
+                                     open_x=True, open_y=True, msf=state.msft, has_msf=True, spec=True, vorder=vsca)
+    dims = tuple(np.int32(v) for v in (nz, ny, nx, 1, 1, 1, 1))
     device = int(cp.cuda.Device().id)
-    for axis, wind, tend, rd, msf in (
-            ("u", state.u, state.ru_t, state.rdnw, state.msfu),
-            ("v", state.v, state.rv_t, state.rdnw, state.msfv),
-            ("w", state.w, state.rw_t, state.rdn, state.msft)):
+    # WRF advect_w follows the scalar ladder even when u and v use a different order.
+    for axis, wind, tend, rd, msf, order in (
+            ("u", state.u, state.ru_t, state.rdnw, state.msfu, vmom),
+            ("v", state.v, state.rv_t, state.rdnw, state.msfv, vmom),
+            ("w", state.w, state.rw_t, state.rdn, state.msft, vsca)):
         z, y, x = wind.shape
         # Keep several neighbouring rows of the v and w stencils in
         # one CTA. A 64-wide block also fits a 255-column tile closely.
         block = (32, 8, 1) if axis == "u" else (64, 4, 1)
         grid = ((x + block[0] - 1) // block[0], (y + block[1] - 1) // block[1], z)
-        kernel = _mapped_momentum(device, axis == "u").get_function("flux_div_" + axis)
+        kernel = _mapped_momentum(device, axis == "u", order).get_function("flux_div_" + axis)
         kernel(grid, block, (wind, ru, rv, ww, tend, rd, state.fnm, state.fnp, msf,
-                             DTYPE(1.0 / cfg.dx), DTYPE(1.0 / cfg.dy), *dims))
+                             DTYPE(1.0 / cfg.dx), DTYPE(1.0 / cfg.dy), *dims, np.int32(order)))
     return True
 
 

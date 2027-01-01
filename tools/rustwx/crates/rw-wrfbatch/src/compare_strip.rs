@@ -123,7 +123,11 @@ pub(super) fn render(
             "source_label": args.source_label}),
     });
 
-    let aspect = rw_wrfbatch::panel::planned_aspect(lat, lon, projection, ny, nx)?;
+    let aspect = match args.bounds {
+        Some(bounds) => rustwx_products::direct::panel_frame_aspect(lat, lon, projection, bounds, true)
+            .map_err(|error| format!("plan the strip for --bounds: {error}"))?,
+        None => rw_wrfbatch::panel::planned_aspect(lat, lon, projection, ny, nx)?,
+    };
     // The captions first: the canvas holds as many rows as the longest one needs.
     let mut captions = Vec::with_capacity(maps.len());
     let mut notes = Vec::with_capacity(maps.len());
@@ -160,6 +164,7 @@ pub(super) fn render(
         let name = if map.role == "run" { "run".to_string() } else { format!("reference{index}") };
         let member = with_panel_request(
             PanelFrame {
+                bounds: args.bounds,
                 geometry,
                 width: strip.sheet.member.canvas_w,
                 height: strip.sheet.member.canvas_h,
@@ -177,7 +182,8 @@ pub(super) fn render(
             &style.contour_levels,
             marks.as_ref(),
             draw,
-            |request, unobserved| rw_wrfbatch::panel::sheet_member(request, unobserved, strip.sheet.member),
+            |request, unobserved| rw_wrfbatch::panel::sheet_member_in_frame(
+                request, unobserved, strip.sheet.member, args.bounds),
         )?;
         members.push(member);
         let mut record = map.record;
@@ -247,7 +253,7 @@ pub(super) fn render(
     }
     let maps_px: f64 = strip.sheet.cells.iter().map(|cell| f64::from(cell.w) * f64::from(cell.h)).sum();
     let canvas = (drawn.image.width(), drawn.image.height());
-    let receipt = serde_json::json!({
+    let mut receipt = serde_json::json!({
         "schema": "gpuwm.compare-strip.v1", "product": spec.name, "slug": spec.slug, "title": spec.title,
         "display_units": style.display_units, "valid": times.valid.to_rfc3339(), "domain": domain_token,
         "run_frame": frame.file, "run_grid": {"ny": ny, "nx": nx}, "maps": records,
@@ -257,6 +263,9 @@ pub(super) fn render(
         "bar_side": strip.sheet.bar_side, "map_fill": maps_px / (f64::from(canvas.0) * f64::from(canvas.1)),
         "strip": path,
     });
+    if let Some(bounds) = args.bounds {
+        receipt["bounds"] = serde_json::json!(bounds);
+    }
     std::fs::write(
         path.with_extension("json"),
         serde_json::to_vec_pretty(&receipt).map_err(|error| error.to_string())?,

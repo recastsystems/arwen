@@ -89,3 +89,30 @@ def test_device_perimeter_matches_full_readback_for_all_bit_classes(monkeypatch)
         new.add_state(None)
     for side in old._frames[0]:
         assert old._frames[0][side]['qv'].tobytes() == new._frames[0][side]['qv'].tobytes()
+
+
+@requires_gpu
+def test_pinned_replay_counts_bits_across_blocks_and_preserves_the_stream():
+    import cupy as cp
+    from gpuwm.ingest import real
+
+    words = np.zeros((7, 41, 67), np.uint32)
+    for i, bits in enumerate((0x80000000, 0x00000001, 0x3f800000, 0x80000001,
+                              0x7f800000, 0xff800000, 0x7fc00037)):
+        words[i, 1::3, ::4] = bits
+    with cp.cuda.Stream(non_blocking=True):
+        for k in range(1, 8):
+            field = words[:k, :, ::-1].view(np.float32)
+            copied = real._receipt_host_float32(cp.asarray(words[:k]).view(cp.float32)[:, :, ::-1])
+            expected = np.ascontiguousarray(field)
+            assert copied.tobytes() == expected.tobytes()
+            assert copied.receipt_valid == (k <= 3)
+            assert copied.receipt_reductions["nonzero_count"] == int(np.count_nonzero(expected))
+            assert copied.receipt_reductions["zero_extrema_on_host"]
+            assert copied.receipt_reductions["extrema_on_host"] == (k >= 2)
+            np.testing.assert_array_equal(copied.receipt_column_support, np.any(expected != 0, axis=0))
+            got = real._receipt_array_fingerprint(copied)
+            ref = real.array_correspondence_fingerprint(expected)
+            for name in ("minimum", "maximum"):
+                np.testing.assert_equal(got.pop(name), ref.pop(name))
+            assert got == ref

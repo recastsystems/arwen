@@ -59,7 +59,7 @@ class WaveOutput:
         (self.folder/"frames.json").write_text(json.dumps({"schema":"gpuwm.waves.coupled-output/v1",
             "frames":self.frames,"stations":self.coupler.station_metadata,"output_wall_seconds":self.wall_seconds,
             "prepared_identity":getattr(self.coupler,"prepared_identity",None),
-            "preparation":getattr(self.coupler,"preparation_receipt",None)},indent=2)+"\n")
+            "preparation":getattr(self.coupler,"preparation_receipt",None)},indent=2)+"\n", encoding="utf-8")
 
     def points(self, path):
         if not self.point_spectra:return None
@@ -125,7 +125,7 @@ def publish(physics, *, outdir, domain="d01", render=True,source_label="coupled 
              "products":["hs","tp","tm01","tm02","dspr","ws_hs","sw1_hs","sw2_hs","sw3_hs"],
              "frames":[{"path":row["path"],"valid":row["valid_time"]} for row in frames]}
     request_path=root/"products-request.json"
-    request_path.write_text(json.dumps(request,indent=2)+"\n")
+    request_path.write_text(json.dumps(request,indent=2)+"\n", encoding="utf-8")
     result={"status":"collected","frames":len(collector.frames),"render_frames":len(frames),
             "render_interval_seconds":cadence,"points":points,
             "prepared_identity":getattr(ocean,"prepared_identity",None),
@@ -134,17 +134,17 @@ def publish(physics, *, outdir, domain="d01", render=True,source_label="coupled 
     if collector.frames:
         from .waves.data import invoke
         work=invoke(request_path,operation="products")
-        result["products"]=json.loads((work/"receipt.json").read_text())
+        result["products"]=json.loads((work/"receipt.json").read_text(encoding="utf-8"))
         if render:
             from .door import render_ocean
             render_ocean(work/"render-request.json")
             rendered_path=root/'render-receipt.json'
-            rendered=json.loads(rendered_path.read_text())
+            rendered=json.loads(rendered_path.read_text(encoding="utf-8"))
             maps=[row['path'] for row in rendered['products']]
             if len(maps)!=len(frames)*len(request['products']) or any(
                     not Path(p).is_file() or not Path(p).resolve().is_relative_to(root.resolve()) for p in maps):
                 raise RuntimeError('wave renderer did not fill this run\'s complete product tree')
             result.update(renderer_receipt=str(rendered_path),maps=maps)
         result["status"]="rendered" if render else "registered"
-    (root/"receipt.json").write_text(json.dumps(result,indent=2)+"\n")
+    (root/"receipt.json").write_text(json.dumps(result,indent=2)+"\n", encoding="utf-8")
     return result

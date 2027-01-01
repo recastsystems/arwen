@@ -15,6 +15,7 @@ Every ``if``, ``while``, ``for`` and ``?:`` of a unit is wrapped in a function t
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -267,11 +268,22 @@ def nssl_tag(text):
 
 
 def own_store(root):
-    """Stop unless this process keeps its kernels beside ``root``: a counted one is stored under the untouched one's name."""
-    beside = os.path.dirname(os.path.realpath(root))
-    for name in ("CUPY_CACHE_DIR", "XDG_CACHE_HOME", "CUDA_CACHE_PATH"):
-        if not os.environ.get(name) or os.path.dirname(os.path.realpath(os.environ[name])) != beside:
+    """Stop unless every store used by this count is beside its site lists."""
+    beside = Path(root).resolve().parent
+    stores = ["CUPY_CACHE_DIR", "XDG_CACHE_HOME", "CUDA_CACHE_PATH"]
+    if os.environ.get("GPUWM_KERNEL_CACHE"):  # overrides the retained-image store under XDG_CACHE_HOME
+        stores.append("GPUWM_KERNEL_CACHE")
+    for name in stores:
+        if not os.environ.get(name) or Path(os.environ[name]).expanduser().resolve().parent != beside:
             raise SystemExit(f"counted kernels need a store of their own: set {name} to a new folder in {beside}")
+
+
+def counted_cache(compile_cached):
+    """Distinguish the request before CuPy keys it. The counter goes in only after that lookup."""
+    @functools.wraps(compile_cached)
+    def compile_counted(source, options=(), *args, **kwargs):
+        return compile_cached(source, (*options, "-DGPUWM_BRANCH_COUNTER_FINGERPRINT=1"), *args, **kwargs)
+    return compile_counted
 
 
 def install(root):
@@ -282,6 +294,7 @@ def install(root):
     from cupy.cuda import compiler, function
     os.makedirs(root, exist_ok=True)
     os.environ["GPUWM_AOT"] = "off"             # a ready-made image of the release's packs has no counter
+    compiler._compile_with_cache_cuda = counted_cache(compiler._compile_with_cache_cuda)
     raw = compiler._compile_using_nvrtc_no_warning
     real = function.Module
     sha = lambda image: hashlib.sha256(image.encode() if isinstance(image, str) else bytes(image)).hexdigest()
@@ -595,6 +608,16 @@ WHY = [
      "compiled only when GPUWM_RUC_HEAT_BOOKS=1 asks for it: test_ruc_heat_books.py runs it on the processor"),
     (r"ruc_fused_sfctmp", r"ruc_hydraulic_spp", r"^never called$",
      "compiled only for an ensemble member with a soil pattern: test_ruc_spp_gpu.py holds it against the array step"),
+    (r"fast_sbm_condense[.]cuh$", r"fsbm_condense_slowly", r"^F[.]hail#[1-5]: never false$",
+     "the flags of the scheme always have hail on (fast_sbm_contract.corrected_flags)"),
+    (r"scalar_pack[.]cu$", r"scalar_pack_(apply|scale)", r"^0 && active#[12]: never true$",
+     "a constant of the third-order build; the fifth-order build takes the other side"),
+    (r"scalar_pack[.]cu$", r"scalar_pack_(apply|scale)", r"^long_steps && active#[12]: never true$",
+     "asked at run time by the WENO fluxes alone, and those are launched with 0: they sum no whole cells"),
+    (r"fast_sbm_transport[.]cu$", r"level", r"^3 == 5 && .*#1: never true$",
+     "a constant of the third-order build; the fifth-order build takes the other side"),
+    (r"fast_sbm_transport[.]cu$", r"next", r"^qq(0|a) <= .*#1: never true$",
+     "a condition of the function of the same name in fast_sbm_condense.cuh; the one here has none"),
 ]
 
 
@@ -650,6 +673,7 @@ def main(argv):
             out = Path(folder, "outcomes.json")
             env = {**os.environ, "GPUWM_BRANCHES_ROOT": folder + "/sites", "GPUWM_BRANCHES_OUT": str(out),
                    "CUPY_CACHE_DIR": folder + "/cupy", "XDG_CACHE_HOME": folder + "/cache", "CUDA_CACHE_PATH": folder + "/driver",
+                   "GPUWM_KERNEL_CACHE": folder + "/kernels",
                    "GPUWM_KERNEL_IMAGES_FETCH": "0", "PYTHONPATH": f"{TESTS}{os.pathsep}{TESTS.parent}"}
             for file in files:
                 print(file, flush=True)

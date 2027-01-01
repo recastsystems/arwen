@@ -102,7 +102,7 @@ def normalize_arguments(tokens, base):
 
 def vitals_record(path, valid_time):
     """The one tc-vitals/1 record valid at the initial time (exact; no interpolation of intensity targets)."""
-    doc = json.loads(Path(path).read_text())
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
     if doc.get("schema") != "tc-vitals/1":
         raise ValueError(f"{path}: vortex vitals must be a tc-vitals/1 document (rw_tc_vitals)")
     want = valid_time.removesuffix("Z").replace(" ", "T")

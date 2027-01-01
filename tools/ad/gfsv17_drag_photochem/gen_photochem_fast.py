@@ -422,7 +422,7 @@ def main() -> int:
     code, sha = generate_source()
     out_path = ROOT / OUT_REL
     if args.write:
-        out_path.write_text(code, encoding="utf-8")
+        out_path.write_text(code, encoding="utf-8", newline="\n")
         print(f"WROTE {out_path} (forward sha256={sha})")
     if args.check:
         if not out_path.is_file():

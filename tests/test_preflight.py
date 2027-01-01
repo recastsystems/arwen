@@ -29,7 +29,7 @@ from gpuwm.core import preflight as pf
 from gpuwm.case_data import load_experiment_case
 from gpuwm.experiment import build_experiment, experiment_from_run_config
 from gpuwm.io import restart
-from conftest import requires_grib1_bridge, requires_case_inputs
+from conftest import requires_case_inputs, requires_cupy, requires_grib1_bridge
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -764,10 +764,12 @@ def test_les_wind_loans_do_not_alias_the_staggered_destinations(monkeypatch, km_
         assert not np.shares_memory(a, b)
 
 
+@requires_cupy
 def test_les_moisture_stress_reuses_the_priced_nssl_rows(monkeypatch):
     _check_les_moisture_slots(monkeypatch, km_opt=2)
 
 
+@requires_cupy
 def test_smagorinsky_moisture_stress_reuses_the_priced_nssl_rows(monkeypatch):
     _check_les_moisture_slots(monkeypatch, km_opt=3)
 
@@ -1911,16 +1913,28 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
                       # tempo_profile gfs_v17's absent-species zero planes (gpuwm/core/tempo.py:apply):
                       # registry shapes from the gfs_v17 arm, lifetime row in preflight, restart
                       # REBUILT_SCRATCH_PREFIXES entry.
-                      "mp_tempo_absent_"}
+                      "mp_tempo_absent_",
+                      # The spectral bins' transport in groups: registry shapes from fast_sbm_groups.scratch_slots, lifetime
+                      # row "sbm_group_*", restart REBUILT_SCRATCH_PREFIXES entry.
+                      "sbm_group_"}
     allowed_variable_sites = {
         # Fast SBM growth in rounds: the names of fast_sbm_condense.slots(), which the memory plan prices from the same function.
         ("gpuwm/core/fast_sbm_condense.py", "grow"),
+        # The groups' buffers by module constant (fast_sbm_groups.BUFFERS, one of the prefix above), and the loan that hands
+        # either scheme's own slot names to the state or to the physics block.
+        ("gpuwm/core/fast_sbm_transport.py", "finish"),
+        ("gpuwm/core/fast_sbm_room.py", "__call__"),
+        ("gpuwm/core/fast_sbm_room.py", "rest"),
         # Radiation over part of a tile's window passes the scheme's own slot name through (radiation_columns._Cut).
         ("gpuwm/core/radiation_columns.py", "scratch"),
         # ArWen+ (experimental): the held mixing and filter rows of dycore._smag2d_specs, their slots as named there.
         ("gpuwm/core/arwen_plus_mixing.py", "compute_smag_hd_fast"),
         ("gpuwm/core/arwen_plus_mixing.py", "apply_diff6_rows_batched"),
         ("gpuwm/core/arwen_plus_mixing.py", "_ordered_hd"),  # the ordinary smag_r* and diff6_x/y rows of the same specs
+        # The spectral bins behind the stages: fast_sbm_groups.MIXED_WITH ("sbm_group_*", priced by scratch_slots), and the
+        # state handed to the ordinary launches with a group's rows in place of its smag_r* slots.
+        ("gpuwm/core/arwen_plus_mixing.py", "_keep_ordered_bins"),
+        ("gpuwm/core/arwen_plus_mixing.py", "scratch"),
         # test_ordered_mixing_priced_slots checks the addresses, names and
         # shapes returned by the real allocator for the entire carrier set.
         ("gpuwm/core/mixing_ordered.py", "launch_uv"),
@@ -2217,11 +2231,9 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         # cloud_shadow3d.scratch_shapes' names, the registry's own source.
         ("gpuwm/core/cloud_shadow3d.py", "after_radiation", "cs3d_"),
     }
-    # The one sanctioned hand-off of the bound allocator: fast_sbm_runtime
-    # .apply passes state.scratch to fast_sbm_cuda.launch, whose own literal
-    # scratch(...) calls this scanner sees and classifies (asserted after
-    # the scan), so no call escapes the gate.
-    allowed_alias_sites = {("gpuwm/core/fast_sbm_runtime.py", "apply")}
+    # Nothing hands the bound allocator on: fast_sbm_runtime.apply gives fast_sbm_cuda.launch a loan
+    # (fast_sbm_room.Loan, classified above), and launch's own literal scratch(...) calls are classified here too.
+    allowed_alias_sites = set()
     # Data named scratch is still inventoried, but is not a bound allocator
     # method. These exact uses are tied to concrete tuple, prepared mapping,
     # and Path owners; a new data use or a callable alias still fails closed.
@@ -6141,8 +6153,13 @@ def test_check_alloc_measures_on_the_recorded_sources_tables(
         for name, tables in (("tables", species), ("vapour", ()))}
     assert lbc["tables"] > lbc["vapour"]
     assert payload["domains"]["d01"]["by_category"]["lbc"] == lbc["tables"]
-    assert (payload["observed_peak_envelope_bytes"]
-            == payload["peak_envelope_bytes"])
+    # The peak is the larger of the two phases: on a card with little memory outside the pool the input's can be it.
+    if payload["binding_phase"] == "forecast":
+        assert (payload["observed_peak_envelope_bytes"]
+                == payload["peak_envelope_bytes"])
+    else:
+        assert (payload["observed_peak_envelope_bytes"]
+                < payload["peak_envelope_bytes"])
 
 
 def test_headroom_error_carries_structured_fields():
@@ -7501,7 +7518,7 @@ def test_the_recorded_local_frames_match_the_driver():
     from gpuwm.core.kernels import load_module
 
     kdir = ROOT / "gpuwm" / "core" / "kernels"
-    from tools.vram_reserve_probe import _SYMBOL as symbol
+    from tools.vram_reserve_probe import _SYMBOL as symbol, fast_sbm_frames, history_deflate_frame
     probe = subprocess.run(
         [sys.executable, "-c",
          "import cupy as cp\n"
@@ -7513,10 +7530,12 @@ def test_the_recorded_local_frames_match_the_driver():
     assert int(probe.stdout.strip().splitlines()[-1]) == (
         pf.MEASURED_LOCAL_MEMORY_PROFILE.default_stack_limit_bytes)
 
-    observed = {}
+    observed = fast_sbm_frames()
     uncompilable = set()
     from gpuwm.core.kernels import _DEFAULT_SOURCE_MODULES
     for path in sorted(kdir.glob("*.cu")):
+        if path.stem in observed:
+            continue
         if path.stem in {f"{m}_default" for m in _DEFAULT_SOURCE_MODULES}:
             # A default process's text of <module>, compiled and priced
             # under <module>'s own name (kernels._unit_text).
@@ -7524,6 +7543,13 @@ def test_the_recorded_local_frames_match_the_driver():
         if path.stem in pf.PRODUCTION_LOADED_KERNEL_UNITS:
             # Compiled only through its own loader; measured below
             # through that loader (preflight.load_production_kernel_unit).
+            continue
+        if path.stem == "history_deflate":
+            # The history writer compiles its own block size between steps.
+            # Its generic image also compiles on some cards. Only the actual
+            # writer must fit without increasing the default stack limit.
+            assert history_deflate_frame(cp) <= pf.MEASURED_LOCAL_MEMORY_PROFILE.default_stack_limit_bytes
+            uncompilable.add(path.stem)
             continue
         if path.stem in ("noah_mosaic", "thompson_fork"):
             # Both mosaic launchers have dedicated --fmad=false composed

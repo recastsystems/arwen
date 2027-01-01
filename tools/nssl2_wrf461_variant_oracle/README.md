@@ -173,3 +173,23 @@ host synchronization or CPU physics is introduced. Four mixed-phase branch
 fixtures each preserve all 10,614 words, including the known-graupel-number
 source for inherited hail CD. The full real-row replay, forecast, Rust map,
 lifecycle and timing receipts are recorded in the lane report.
+
+## Stock source comparison
+
+The default build pins the stock WRF 4.6.1 module. Pass 4.7.1 as the third
+argument to build a separate numerical reference for the two-moment retune.
+Both builds require the original public-domain statement and the module
+bytes listed in `stock-sources.txt`. Use a fresh directory for each version.
+
+```sh
+bash build.sh "$WRF_471" build-471 4.7.1
+python run_oracle.py build-471/nssl2_variant_column columns-471 --modes cccn-low --nsteps 1
+python compare.py columns-471 gpu-columns report-471.json --modes cccn-low --arm strict --require-wrf 4.7.1
+```
+
+Keep the executable and its adjacent `.stock` file together. The runner
+verifies the executable digest before recording the build in each output.
+The version check rejects unmarked and differently pinned columns. Custom
+corrections require separate output and an unversioned comparison.
+The reference selection changes no forecast settings. A snow number
+initialization alone does not implement the full 4.7.1 scheme.

@@ -929,8 +929,12 @@ FROZEN_MODULE_DIGESTS = {
         # Added: flow_dependent_list, the flow rule for all scalars in one launch, one thread a field and point; the older kernels'
         # text did not move. Reading: storm day 31 March 2023 at 3 km, 10 steps, every array of the state the same words with mp 8
         # (84 arrays) and mp 18 (100), 12 steps with mp 30 (379).
-        'dd9e5d654320cdee0b35eeb3bd68aabc357b09a098fd88e10eb80c56ba9df60c',
-        '54734e53ac763bcb9e8ada48d9276e0ab469667df3558b59cdf9ae15cbdcd6ed'),
+        # Added: child_outflow, launched only by a downscaled child with fast numerics, whose outer face carries the child's own
+        # particles where the wind leaves; the older kernels' text did not move. Reading: a 1 km child, 21 May 2024 18 to 21 UTC,
+        # the peak of hourly rain in rows 1 to 4 over that in rows 6 to 10: 1.02, 1.39, 1.03 -> 1.02, 1.07, 0.96
+        # (tests/test_child_edge_relaxation_gpu.py::test_child_exports_rain_across_a_dry_parent_boundary).
+        'c189e8505b3b9c636eb4b8e884b04c9095d748a97444a3f251942245632cd9fd',
+        '77cb7cce568315fb7e012a305770e6fa25a77b2b833e2dfa8e0ff248f7cc874f'),
     # CONUS strict MF_VX_INV repair: imported inverse replaces a rebuilt reciprocal.
     # Full native history at steps1/2/3: 0/265734210 words each, no missing rows;
     # receipts conus-suite-exact/mp-rad-lsm/receipts/sol-continuation.
@@ -2067,7 +2071,11 @@ FROZEN_MODULE_DIGESTS = {
         # File digest previously 763de9ac.
         # Again, inside the same arm: only a column with separately reported hail takes these steps (tests/test_ruc_hail_melt.py).
         # File digest previously 044a103e.
-        'cc37f8f52c5cb6a0bc6fa7b4bba433a9d6c92c93455f8c5fb785c515bfd1c395',
+        # GPUWM_RUC_SNOW_PARTS: the two parts of a cell with patchy snow start from the vapour each holds
+        # (tests/test_ruc_snow_parts.py).  With it off the compile string is unmoved.  File digest previously cc37f8f5.
+        # GPUWM_RUC_SNOW_MELT_SHARE: patchy snow loses what the heat of its covered part melts (tests/test_ruc_snow_melt_share.py).
+        # With it off the compile string is unmoved.  File digest previously 618999d9.
+        'fe9ce9dfa82b3379e7baae1c6a0e5803856dbefa49edafa9feb76c05139a8165',
         '9318bf85bc57a5c2c5cf324b5bd7cc8b5b0520951f3585eb4853b4e213781690'),
     'saxpy': (
         # 2.8.2: four values per thread with aligned vector loads/stores.

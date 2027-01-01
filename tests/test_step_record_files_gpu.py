@@ -16,7 +16,7 @@ SERVICES = {
     "gpuwm/core/gpu_mem_watch.py", "gpuwm/core/launch_observer.py", "gpuwm/core/preflight.py", "tilestream/autoplan.py",
 }
 #: What compiles a kernel and keeps it.
-COMPILING = ("gpuwm/kernel_", "gpuwm/nvrtc_", "gpuwm/certify/kernel_", "tests/")
+COMPILING = ("gpuwm/kernel_", "gpuwm/nvrtc_", "gpuwm/fp32_source_cache.py", "gpuwm/certify/kernel_", "tests/")
 
 
 @pytest.mark.parametrize("suite", ["midnight2", "midnight3"])

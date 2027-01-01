@@ -49,7 +49,7 @@ def test_a_log_is_lengthened_not_begun_again(tmp_path, monkeypatch, without_libr
     log.write("Zürich\n")
     log.flush()
     log.close()
-    assert path.read_bytes() == "first\nZürich\n".encode() and log.closed
+    assert path.read_bytes().replace(b"\r\n", b"\n") == "first\nZürich\n".encode() and log.closed
 
 
 PRINTS = """

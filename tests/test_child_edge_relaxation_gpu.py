@@ -352,7 +352,10 @@ def _zone_run(cfg, boundaries, tile=None):
                   for v in out.values() if v.dtype.kind == "f")
         assert bad == 0, f"the resident run has {bad} non-finite cells"
         return out
-    return dict(stepper.store)
+    store = dict(stepper.store)
+    # Tiles lay the echo's array out for a radar output that is not due here; a whole run has none.
+    assert not np.any(join._as_numpy(store.pop("scratch/refl_10cm", np.zeros(1)))), "the echo was written though none was due"
+    return store
 
 
 @requires_gpu
@@ -390,8 +393,9 @@ def test_a_zone_cell_within_the_halo_is_what_the_rule_refuses(monkeypatch):
     200 cells in 160-cell tiles: the first tile's halo reads columns 160
     to 177, the innermost 18 columns of the east zone, from a window that
     stops at 196 and so does not own that edge.  The rule refuses the
-    tiling; with the refusal taken out, those columns run unrelaxed, feed
-    the tile's own cells, and the run differs from the resident one."""
+    tiling, and a run that asks for it gets a tile that holds; with both
+    taken out, those columns run unrelaxed, feed the tile's own cells, and
+    the run differs from the resident one."""
     from gpuwm.core import streaming
     from tilestream import spec as tspec
     from tilestream import test_join as join
@@ -399,13 +403,18 @@ def test_a_zone_cell_within_the_halo_is_what_the_rule_refuses(monkeypatch):
     assert tspec.edge_band_unowned(200, 160, _HALO, _ZONE)
     cfg, boundaries = _zone_domain(200)
     with pytest.raises(streaming.StreamingRefused, match="east"):
-        _zone_run(cfg, boundaries, 160)
+        streaming.tile_boundary_tables(boundaries, tspec.plan_tiles(200, 200, 160, 160, _HALO, periodic=False))
+    asked = streaming.StreamingOptions(mode="on", tile_nx=160, tile_ny=160, nbuffers=2, halo=_HALO, store="host")
+    runs = streaming.pins_that_fit(cfg, asked, _HALO)
+    assert 160 not in (runs.tile_nx, runs.tile_ny)
+    assert not any(tspec.edge_band_unowned(200, tile, _HALO, _ZONE) for tile in (runs.tile_nx, runs.tile_ny))
 
     def unguarded(bnd, spec):
         return tuple(side for side, owned in
                      streaming.owned_edges(spec).items() if not owned)
 
     monkeypatch.setattr(streaming, "tile_seam_sides", unguarded)
+    monkeypatch.setattr(streaming, "pins_that_fit", lambda cfg, options, halo: options)
     resident = _zone_run(cfg, boundaries)
     tiled = _zone_run(cfg, boundaries, 160)
     got = join.compare(resident, tiled)
@@ -413,3 +422,135 @@ def test_a_zone_cell_within_the_halo_is_what_the_rule_refuses(monkeypatch):
     assert not got["bitexact"], (
         "a tile running east-zone cells unrelaxed inside its halo matched "
         "the resident run, so this comparison cannot see the defect")
+
+
+@requires_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("packed", [False, True])
+def test_child_does_not_replace_fallen_rain_inside_the_ring(packed):
+    """After fallout a wet archive must not rain out again in still air.
+
+    Both rows of the water budget matter here. The specified tendency
+    still follows the parent and an inflow still brings rain and drops.
+    """
+    import cupy as cp
+
+    from gpuwm import numerics
+    from gpuwm.config import RunConfig
+    from gpuwm.core import scalar_pack
+    from gpuwm.core.grid import make_base_state, make_vertical_coord
+    from gpuwm.core.state import init_at_rest
+    from gpuwm.ingest import lateral_bc as lbc
+    from gpuwm.offline_child import serve_child_edge
+
+    if packed and numerics.is_strict():
+        pytest.skip("strict transport uses the ordinary scalar kernel")
+    cfg = RunConfig(nx=30, ny=24, nz=6, dx=1000., dy=1000., ztop=12000.,
+                    dt=5., run_seconds=900., moist=True, mp_physics=8,
+                    specified=True, grid_id=2, spec_zone=1, relax_zone=6,
+                    spec_bdy_width=7, relax_timescale_s=50., lbc_hydrometeor_envelope_km=0.)
+    coord = make_vertical_coord(cfg.nz)
+    base = make_base_state(coord, lambda z: np.full_like(z, 300.), cfg.p_surf, cfg.ztop)
+    state = init_at_rest(cfg, coord, base)
+    # The child has just lost its rain load. The archived storm still
+    # covers the whole edge and persists for a further 15 minutes.
+    state.mup0[...] = state.mup
+    first = dict(lbc.domain_boundary_snapshot(state))
+    for name in ("qr", "nr", "qv"):
+        getattr(state, name).fill(0)
+        getattr(state, name + "0").fill(0)
+        first[name] = np.full(state.p.shape, 90., np.float32)
+    last = dict(first, qr=first["qr"] * 2, nr=first["nr"] * 2)
+    raw = lbc.build_lateral_boundaries([first, last], [0., 900.],
+                                        spec_bdy_width=7, spec_zone=1, relax_zone=6)
+    tables, _ = serve_child_edge(raw, cfg, 900.)
+    lbc.attach_lateral_boundaries(state, tables)
+    names = ("qr", "nr", "qv")
+    if packed:
+        frames, _, _ = scalar_pack._lateral(state, cfg, names, True)
+        # frame_point traverses each ring south, north, west, east.
+        def at(name, k, d):
+            width, height = cfg.nx - 2*d, cfg.ny - 2*d - 2
+            start = 2*d*(cfg.nx + cfg.ny - 2*d)
+            return frames[name][k, [start + width//2, start + width + width//2,
+                                    start + 2*width + height//2, start + 2*width + height + height//2]]
+    else:
+        full = {}
+        for name in names:
+            full[name] = cp.zeros_like(state.qv)
+            lbc.apply_state_scalar_lateral_boundary(state, cfg, name, full[name],
+                                                   source_field=getattr(state, name + "0"))
+
+        def at(name, k, d):
+            return full[name][k, [d, -1-d, cfg.ny//2, cfg.ny//2], [cfg.nx//2, cfg.nx//2, d, -1-d]]
+
+    for name in ("qr", "nr"):
+        np.testing.assert_allclose(at(name, 0, 0).get(), 0.1, rtol=1e-6)
+        for d in (1, 3, 5):
+            expected = [1]*4 if numerics.is_strict() else [0]*4
+            np.testing.assert_array_equal((at(name, 0, d) > 0).get(), expected)
+            assert bool((at(name, 0, d) >= 0).all())
+    assert bool((at("qv", 0, 1) > 0).all())
+
+    if not packed and not numerics.is_strict():
+        # The specified values still drive a real advective flux. A west
+        # wind carries both mass and number into the first free cell.
+        from gpuwm.core.moist import advance_scalars_stage
+        for name in ("qr", "nr"):
+            getattr(state, name)[:, :, 0] = 1.e-3
+            getattr(state, name + "0")[:, :, 0] = 1.e-3
+        advance_scalars_stage(state, cfg, cp.full_like(state.u, 9.e5), cp.zeros_like(state.v),
+                              cp.zeros_like(state.w), dt_eff=1., final=False, apply_relax=True)
+        for name in ("qr", "nr"):
+            field = getattr(state, name)
+            assert float(field[0, cfg.ny // 2, 1]) > 0.
+            assert float(field[0, cfg.ny // 2, -2]) == 0.
+
+
+@requires_gpu
+@pytest.mark.gpu
+def test_child_exports_rain_across_a_dry_parent_boundary():
+    """A constant plume leaving the grid must not collect in the first free column."""
+    import cupy as cp
+
+    from gpuwm import numerics
+    from gpuwm.config import RunConfig
+    from gpuwm.core.grid import make_base_state, make_vertical_coord
+    from gpuwm.core.moist import advance_scalars_stage
+    from gpuwm.core.state import init_at_rest
+    from gpuwm.ingest import lateral_bc as lbc
+    from gpuwm.offline_child import serve_child_edge
+
+    if numerics.is_strict():
+        pytest.skip("strict transport keeps the imposed stencil")
+    cfg = RunConfig(nx=30, ny=24, nz=6, dx=1000., dy=1000., ztop=12000.,
+                    dt=5., run_seconds=900., moist=True, mp_physics=8,
+                    specified=True, grid_id=2, spec_zone=1, relax_zone=6,
+                    spec_bdy_width=7, relax_timescale_s=50., lbc_hydrometeor_envelope_km=0.)
+    coord = make_vertical_coord(cfg.nz)
+    base = make_base_state(coord, lambda z: np.full_like(z, 300.), cfg.p_surf, cfg.ztop)
+    state = init_at_rest(cfg, coord, base)
+    state.mup0[...] = state.mup
+    for name in ("qr", "nr"):
+        q = getattr(state, name)
+        q.fill(1.e-3)
+        q[:, :, -1] = 0.
+        getattr(state, name + "0")[...] = q
+    frame = dict(lbc.domain_boundary_snapshot(state))
+    mass = state.c1h[:, None, None] * state.total_mu() + state.c2h[:, None, None]
+    for name in ("qr", "nr"):
+        frame[name] = (mass * getattr(state, name)).get()
+    raw = lbc.build_lateral_boundaries([frame, frame], [0., 900.],
+                                        spec_bdy_width=7, spec_zone=1, relax_zone=6)
+    tables, _ = serve_child_edge(raw, cfg, 900.)
+    lbc.attach_lateral_boundaries(state, tables)
+    # Inflow on the left, outflow on the right. The wind at the far
+    # outside face is irrelevant to the face crossing the specified row.
+    ru = cp.full_like(state.u, 9.e5)
+    ru[:, :, -1] = -9.e5
+    advance_scalars_stage(state, cfg, ru, cp.zeros_like(state.v), cp.zeros_like(state.w),
+                          dt_eff=5., final=True, apply_relax=True)
+    for name in ("qr", "nr"):
+        q = getattr(state, name)
+        np.testing.assert_allclose(q[0, cfg.ny // 2, 1:-1].get(), 1.e-3, rtol=2.e-6)
+        assert float(q[0, cfg.ny // 2, -1]) == 0.

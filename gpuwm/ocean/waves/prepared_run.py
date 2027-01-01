@@ -50,10 +50,10 @@ class NativeIO:
 def run(config_path):
     import cupy as cp
     path=Path(config_path).resolve()
-    config=read_config_tables(path) if path.suffix.lower()==".toml" else json.loads(path.read_text())
+    config=read_config_tables(path) if path.suffix.lower()==".toml" else json.loads(path.read_text(encoding="utf-8"))
     cfg=config.get("waves",config)
     prepared=(path.parent/cfg["prepared"]).resolve()
-    manifest_path=prepared/"manifest.json";manifest=json.loads(manifest_path.read_text())
+    manifest_path=prepared/"manifest.json";manifest=json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema")!="gpuwm.waves.prepared/v1" or manifest.get("status")!="complete":
         raise ValueError("complete gpuwm.waves.prepared/v1 input required")
     requested=(path.parent/cfg["output"]).resolve();output=requested
@@ -68,7 +68,7 @@ def run(config_path):
     receipt_file=output/"receipt.json";started=time.perf_counter();cpu_start=time.process_time()
     def save():
         temporary=receipt_file.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(receipt,indent=2)+"\n")
+        temporary.write_text(json.dumps(receipt,indent=2)+"\n", encoding="utf-8")
         temporary.replace(receipt_file)
     def interrupted(signum,frame):
         raise InterruptedError(f"wave run interrupted by signal {signum}")
@@ -90,7 +90,7 @@ def run(config_path):
         options={key:cfg[key] for key in ("spectral","source_pack","gse_spreading_seconds") if key in cfg}
         options.update(backend=info["kind"],map_factor=device["map_factor"].reshape(shape),time_seconds=manifest["initial_valid_time"])
         model=ActionSolver(grid,bathy,options)
-        table=json.loads((PACKAGE/"partition_shapes.v1.json").read_text())
+        table=json.loads((PACKAGE/"partition_shapes.v1.json").read_text(encoding="utf-8"))
         model.initialize_partitions(device["initial_partitions"],valid_time=manifest["initial_valid_time"],shape_table=table)
         # Incident spectra order follows the backend, independently of file order.
         boundary_index=device["boundary_cells"]
@@ -136,7 +136,7 @@ def run(config_path):
         receipt["shape_table_sha256"]=model.partition_shapes_sha256
         from gpuwm.prep_output import run_tool
         receipt["git_commit"]=run_tool(["git","rev-parse","HEAD"],cwd=PACKAGE,text=True,timeout=10).stdout.strip()
-        receipt["science"]=json.loads((PACKAGE/"source_packs.json").read_text())["choices"]
+        receipt["science"]=json.loads((PACKAGE/"source_packs.json").read_text(encoding="utf-8"))["choices"]
         lat=host["lat"];lon=host["lon"];wet_host=cp.asnumpy(wet)
         names=[]
         for station in stations:
@@ -189,7 +189,7 @@ def run(config_path):
                         "u10_east":cp.asnumpy(model.u[cells]).tolist(),"v10_north":cp.asnumpy(model.v[cells]).tolist(),
                         "moments":cp.asnumpy(model.moments[cells]).tolist(),
                         "bulk":{name:bulk[j,[p["cell"] for p in budget_points]].tolist() for j,name in enumerate(PRODUCTS)}}
-                    (output/"budget"/f"{frame:04}.json").write_text(json.dumps(item)+"\n")
+                    (output/"budget"/f"{frame:04}.json").write_text(json.dumps(item)+"\n", encoding="utf-8")
                 write_wall+=time.perf_counter()-stage
                 entry={"path":leaf,"epoch":when,"valid":datetime.fromtimestamp(when,timezone.utc).isoformat(),
                     "max_hs_m":float(cp.max(model.outputs.hs)),"summary":summary}

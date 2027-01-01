@@ -122,8 +122,10 @@ def test_wrf480_history_carries_the_new_edmf_fields_and_default_does_not():
     assert all(with480[name] == (8, 8) for name in new)
 
 
-def test_wrf461_scratch_and_diagnostics_do_not_import_480():
-    sys.modules.pop("gpuwm.core.mynn480_gpu", None)
+def test_wrf461_scratch_and_diagnostics_do_not_import_480(monkeypatch):
+    import gpuwm.core
+    monkeypatch.delitem(sys.modules, "gpuwm.core.mynn480_gpu", raising=False)
+    monkeypatch.delattr(gpuwm.core, "mynn480_gpu", raising=False)
     from gpuwm.core.mynn_pbl_scratch import mynn_pbl_scratch_shapes
     mynn_pbl_scratch_shapes(64, 49, bl_mynn_version="wrf_461")
     assert "gpuwm.core.mynn480_gpu" not in sys.modules

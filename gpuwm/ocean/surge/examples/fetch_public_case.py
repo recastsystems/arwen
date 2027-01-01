@@ -33,11 +33,11 @@ def main():
                  (f'{station}-predictions.json', base + '&product=predictions&interval=h')]
     with ThreadPoolExecutor(max_workers=6) as pool:
         receipts = list(pool.map(download, jobs))
-    Path('download-receipt.json').write_text(json.dumps(receipts, indent=2) + '\n')
+    Path('download-receipt.json').write_text(json.dumps(receipts, indent=2) + '\n', encoding="utf-8")
     # Station locations are metadata, not transformed model fields.
     gauges = []
     for station in STATIONS:
-        row = json.loads(Path(f'{station}-metadata.json').read_text())['stations'][0]
+        row = json.loads(Path(f'{station}-metadata.json').read_text(encoding="utf-8"))['stations'][0]
         gauges.append(dict(station=station, latitude=float(row['lat']), longitude=float(row['lng']),
                            observations=f'{station}-observations.json',
                            predictions=f'{station}-predictions.json'))
@@ -50,7 +50,7 @@ def main():
                              source='ERA5 / Copernicus Climate Change Service, ECMWF; Google ARCO archive',
                              license='CC-BY-4.0; explicitly selected research input'),
                 duration_seconds=259200, output_interval_seconds=21600, gauges=gauges)
-    Path('case.json').write_text(json.dumps(case, indent=2) + '\n')
+    Path('case.json').write_text(json.dumps(case, indent=2) + '\n', encoding="utf-8")
 
 
 if __name__ == '__main__':

@@ -87,8 +87,8 @@ def test_registry_and_runtime_admit_default_floating_pbl_cadence(cumulus):
 
 def test_measured_sm89_frame_is_priced_by_default():
     from gpuwm.core import preflight
-    # GPU parity receipt: SM89, NVRTC 13.4.92, actual local_size_bytes=112.
-    assert preflight.KERNEL_MAX_LOCAL_SIZE_BYTES["satmedmf"] >= 112
+    # Both recorded builds have zero local bytes in the current program.
+    assert preflight.KERNEL_MAX_LOCAL_SIZE_BYTES["satmedmf"] == 0
 
 
 def test_measured_sm89_frame_keeps_its_platform_provenance():
@@ -96,7 +96,7 @@ def test_measured_sm89_frame_keeps_its_platform_provenance():
     row = recording_for({"device_compute_capability": "89",
                          "nvrtc_build": "13.4.92"})
     assert row is not None
-    assert row.frames.get("satmedmf") == 112
+    assert row.frames.get("satmedmf") == 0
     assert not row.complete
 
 def test_positive_bldt_is_admitted_and_holds_named_rates():

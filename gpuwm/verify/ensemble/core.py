@@ -106,7 +106,7 @@ def at_station_height(t2, td2, dz):
 
 
 def _write_tsv(path: Path, rows):
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         for r in rows:
             f.write("\t".join(str(x) for x in r) + "\n")
 
@@ -206,10 +206,10 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         _write_tsv(pin, rows)
         native.run("locate", lattice.lat_path, lattice.lon_path, lattice.ny, lattice.nx, pin, pout, max_km, edge,
                    kind_rule, lattice.land_path if lattice.land is not None else "-", 1.5 * lattice.dx_km)
-        for line in pout.read_text().splitlines():
+        for line in pout.read_text(encoding="utf-8").splitlines():
             sid, j, i, d, status = line.split("\t")
             loc[sid] = (int(j), int(i), float(d) if d != "NaN" else None, status)
-    with open(out / "stations.csv", "w", newline="") as f:
+    with open(out / "stations.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["station", "network", "lat", "lon", "kind", "j", "i", "distance_km", "status", "elevation_m"])
         for sid, s in sorted(stations.items()):
@@ -294,7 +294,7 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
                     _write_tsv(cin, rows)
                     native.run("columns", cin, cout)
                     got = {}
-                    for line in cout.read_text().splitlines():
+                    for line in cout.read_text(encoding="utf-8").splitlines():
                         key, val = line.split("\t")
                         var, target, sid = key.split("|")
                         got[(var, int(target), sid)] = float(val)
@@ -308,16 +308,18 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
                         uu, vv = got.get(("u", target, sid)), got.get(("v", target, sid))
                         if uu is not None and vv is not None:
                             upper_vals[(f"ws{target}", n, sid, m.id)] = float(np.hypot(uu, vv))
-        for var, cube in cubes.items():
+        fields = sorted(cubes)
+        for var in list(cubes):
+            cube = cubes.pop(var)       # the last holder of the mapping: Windows removes no file that is mapped
             raw = fields_dir / f"{m.id.replace(':', '_')}-{var}.f32"
             np.asarray(cube).tofile(raw)
             del cube
             raw.with_suffix(".npy").unlink()
             field_files[(var, m.id)] = raw
         member_rows.append({"id": m.id, "engine": m.engine, "label": m.label, "kind": m.kind,
-                            "path": m.row.get("path"), "hours_on_window": len(have), "fields": sorted(cubes),
+                            "path": m.row.get("path"), "hours_on_window": len(have), "fields": fields,
                             "regridded": idx is not None, "seconds": round(time.time() - t0, 1)})
-        log(f"member {m.id}: {len(have)} of {nl} hours, fields {','.join(sorted(cubes))}"
+        log(f"member {m.id}: {len(have)} of {nl} hours, fields {','.join(fields)}"
             f"{' (regridded)' if idx is not None else ''}, {time.time() - t0:.1f} s")
 
     # ------------------------------------------------------------------ baselines
@@ -564,7 +566,7 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
     t0 = time.time()
     native.run("score", spec_path, raw_scores)
     score_seconds = time.time() - t0
-    scores = json.loads(raw_scores.read_text())
+    scores = json.loads(raw_scores.read_text(encoding="utf-8"))
     points_skipped = []
     for var, ids in scores.get("points_lacking", {}).items():
         without = [g for g, _, members_of in groups if set(ids) & set(members_of)]
@@ -607,7 +609,7 @@ def run(members_doc: dict, baselines_doc: dict, obs_doc: dict, out: Path, keep_f
         },
         "seconds": {"total": round(time.time() - started, 1), "rust_score": round(score_seconds, 2)},
     }
-    (out / "scores.json").write_text(json.dumps(doc, indent=1, default=str))
+    (out / "scores.json").write_text(json.dumps(doc, indent=1, default=str), encoding="utf-8")
     from . import tables
     tables.write(doc, out)
     if not keep_fields:

@@ -95,7 +95,7 @@ current domain does not fit, and this says which one would be fast.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 GIB = 1 << 30
@@ -159,6 +159,7 @@ class StepRate:
     reference_card: str
     basis: str
     measured: bool = True
+    covers_launch_bound: bool = False
 
     def seconds_per_step(self, columns: int, nz: int) -> tuple[float, float]:
         """The bracket, in seconds, for ``columns`` columns at ``nz``."""
@@ -378,6 +379,58 @@ _PCIE_BASIS = (
 def step_rate(rung: str, road: str = "resident") -> StepRate | None:
     """The rate row for ``rung`` on ``road``, or ``None`` if there is none."""
     return STEP_RATES.get((str(rung), str(road)))
+
+
+def _resident_rate(cfg, rung: str, columns: int) -> StepRate | None:
+    """Use measured MYNN/RUC rates only inside the timed 3 km ranges.
+
+    The memory planner groups MYNN with Noah-MP even when the land model
+    is RUC. Applying that rung's 1.86x time premium to RUC overstated
+    even the fast end by more than threefold. Keep the memory decision
+    and generic rates intact. The measurements include radiation and
+    omit the first three steps of each prepared HRRR forecast.
+    """
+    fallback = step_rate(rung)
+    if rung != "full+mynn+noahmp" or not 18_000 <= columns <= 199_680:
+        return fallback
+    if not all(getattr(cfg, name, None) == value for name, value in (
+            ("dx", 3000), ("dy", 3000), ("nz", REFERENCE_NZ), ("dt", 15),
+            ("cu_physics", 0), ("bl_pbl_physics", 5), ("sf_sfclay_physics", 5),
+            ("sf_surface_physics", 3))):
+        return fallback
+    from gpuwm.config import effective_radt_minutes, radiation_scheme_ids
+
+    try:
+        if radiation_scheme_ids(cfg) != (4, 4):
+            return fallback
+        suite = (cfg.mp_physics, cfg.ra_rrtmg_variant, effective_radt_minutes(cfg))
+        adaptive = cfg.use_adaptive_time_step
+    except (AttributeError, TypeError, ValueError):
+        # Estimates can be requested before the configuration is complete.
+        return fallback
+
+    if suite == (28, "rrtmg_legacy", 15) and isinstance(adaptive, bool):
+        low, high = 0.123004 / 199_680, 0.018616 / 18_000
+        card = "RTX 4090"
+        source = ("MP28 with 15-minute legacy RRTMG on an RTX 4090 averaged "
+                  "123.004 ms over 77 fixed steps at 480x416 and 18.616 ms "
+                  "over two runs of 58 adaptive steps at 150x120")
+    elif suite == (18, "rte-rrtmgp", 3) and adaptive is False and columns <= 128_000:
+        # The larger endpoint is the first fixed-clock NSSL hour below.
+        low, high = 25.3 / (240 * 128_000), 0.016028 / 18_000
+        card = "RTX 4090 and RTX 5070 Ti"
+        source = ("NSSL with 3-minute RTE+RRTMGP averaged 16.028 ms over "
+                  "117 fixed steps at 150x120 on an RTX 4090 and took 25.3 s "
+                  "for 240 steps at 128,000 columns on an RTX 5070 Ti")
+    else:
+        return fallback
+    return StepRate(
+        rung, "resident", low / CARD_SPREAD, high * CARD_SPREAD, card,
+        f"MEASURED 3 km MYNN/RUC resident forecasts with a 15 s initial step. "
+        f"{source}. The RTX 4090 means omit the first three steps and are "
+        "rounded to the nearest microsecond. The bracket spans both per-column "
+        f"rates with a {CARD_SPREAD}x card spread on each side",
+        covers_launch_bound=True)
 
 
 def slowest_recorded_rate(road: str = "resident") -> StepRate:
@@ -610,10 +663,11 @@ def resident_step_seconds(cfg) -> tuple[float, float] | None:
     """Seconds per step of ``cfg`` on the resident road, as a bracket."""
     from tilestream import autoplan
 
-    rate = step_rate(autoplan.rung_of(cfg), "resident")
+    columns = int(cfg.nx) * int(cfg.ny)
+    rate = _resident_rate(cfg, autoplan.rung_of(cfg), columns)
     if rate is None:
         return None
-    return rate.seconds_per_step(int(cfg.nx) * int(cfg.ny), int(cfg.nz))
+    return rate.seconds_per_step(columns, int(cfg.nz))
 
 
 def format_span(low: float, high: float) -> str:
@@ -711,6 +765,8 @@ class PaceEstimate:
     redundancy: float | None = None
     tile_seconds_per_step_low: float = 0.0
     tile_seconds_per_step_high: float = 0.0
+    #: A small-grid timing already accounts for launch costs in this bracket.
+    covers_launch_bound: bool = False
 
     @property
     def realtime_ratio_low(self) -> float:
@@ -752,7 +808,7 @@ class PaceEstimate:
                     f"{self.resident_column_limit:,} columns runs about "
                     f"{_number(self.resident_seconds_per_step_low)}-"
                     f"{_number(self.resident_seconds_per_step_high)} s/step")
-        if self.columns and self.columns < LAUNCH_BOUND_COLUMNS:
+        if self.columns and self.columns < LAUNCH_BOUND_COLUMNS and not self.covers_launch_bound:
             tail += (f".  Under {LAUNCH_BOUND_COLUMNS:,} columns the card is "
                      "not loaded and the per-column rate degrades outside "
                      "this bracket, so treat it as an upper bound only")
@@ -898,7 +954,9 @@ def estimate_pace(exp, *, streamed=UNPRICED, machine=None,
     cfg = root.run
     road = "resident" if streamed is None else "streamed"
     rung = autoplan.rung_of(cfg)
-    rate = step_rate(rung, road)
+    columns = int(cfg.nx) * int(cfg.ny)
+    rate = (_resident_rate(cfg, rung, columns) if streamed is None
+            else step_rate(rung, road))
     substituted = ""
     if rate is None:
         if not conservative:
@@ -914,8 +972,6 @@ def estimate_pace(exp, *, streamed=UNPRICED, machine=None,
     run_seconds = float(getattr(exp, "run_seconds", 0.0) or 0.0)
     machine = machine if machine is not None else _configured_machine(exp)
     nz = int(cfg.nz)
-    columns = int(cfg.nx) * int(cfg.ny)
-
     step_low, step_high = rate.seconds_per_step(columns, nz)
     parts = [f"{rung} rung on the {road} road: {rate.basis}"]
     if substituted:
@@ -989,18 +1045,33 @@ def estimate_pace(exp, *, streamed=UNPRICED, machine=None,
         # Every NEST runs resident: the streamed envelope is priced for
         # the root alone (preflight.streamed_forecast_envelope), so a
         # tree's wall clock is the root's road plus resident nests.
-        nest_rate = step_rate(autoplan.rung_of(domain.run), "resident")
+        nest_columns = int(domain.run.nx) * int(domain.run.ny)
+        nest_rate = _resident_rate(domain.run, autoplan.rung_of(domain.run), nest_columns)
         if nest_rate is None:
             continue
-        nest_low, nest_high = nest_rate.seconds_per_step(
-            int(domain.run.nx) * int(domain.run.ny), int(domain.run.nz))
+        nest_low, nest_high = nest_rate.seconds_per_step(nest_columns, int(domain.run.nz))
         nest_steps = _domain_steps(domain, run_seconds)
         wall_low += nest_low * nest_steps
         wall_high += nest_high * nest_steps
 
+    # ------------------------------------------- a run that was timed whole
+    # THE BREAKAGE: the rates above are per step and of older versions.  The suite `gpuwm domain` writes was quoted 4
+    # to 16 times the time it takes: 560 x 448 x 49 at 3 km ran an hour in 35.8 s.  Where the hour itself was timed the
+    # answer is that hour, with the gap between cards on both sides of it.
+    hour = None if streamed is not None else measured_forecast_hour(exp)
+    if hour is not None:
+        seconds, card = hour
+        wall = seconds * run_seconds / 3600.0
+        wall_low, wall_high = wall / CARD_SPREAD, wall * CARD_SPREAD
+        step_low, step_high = (value / steps if steps else value for value in (wall_low, wall_high))
+        rate, substituted = replace(rate, reference_card=card, measured=True), ""
+        parts = [f"MEASURED: one forecast hour of this suite and size takes {seconds:.0f} s on an {card} under Linux with "
+                 f"version 3.1.4, radiation and history frames counted, the start of the run not; the bracket is that time "
+                 f"divided and multiplied by {CARD_SPREAD}, the gap between the cards timed on identical work, and the "
+                 "seconds per step are the wall time over the steps of the configured time step"]
+
     # --------------------------------------------------- the column bound
     limit = resident_column_limit(cfg, machine)
-    resident_rate = step_rate(rung, "resident") or rate
     if limit is None:
         resident_low = resident_high = 0.0
         parts.append(
@@ -1009,6 +1080,7 @@ def estimate_pace(exp, *, streamed=UNPRICED, machine=None,
             "one with [tiles] vram_budget_bytes, or ask `gpuwm check`, "
             "which measures the card")
     else:
+        resident_rate = _resident_rate(cfg, rung, limit) or rate
         resident_low, resident_high = resident_rate.seconds_per_step(
             limit, nz)
         parts.append(
@@ -1046,7 +1118,8 @@ def estimate_pace(exp, *, streamed=UNPRICED, machine=None,
         run_seconds=run_seconds,
         tiles=tiles, redundancy=redundancy,
         tile_seconds_per_step_low=tile_low,
-        tile_seconds_per_step_high=tile_high)
+        tile_seconds_per_step_high=tile_high,
+        covers_launch_bound=rate.covers_launch_bound)
 
 
 def _store_is_device(exp) -> bool:
@@ -1077,12 +1150,42 @@ def _configured_machine(exp):
         pinned_fraction=1.0, host_source="explicit")
 
 
-#: Wall seconds of one forecast hour of a domain held whole: the card, and the domains timed on it as (columns,
-#: seconds), smallest first. The key is what sets the work of a column: microphysics, cumulus, spacing in metres and
-#: mass levels, beside MYNN, RUC and legacy RRTMG. Timed on one storm day from the first step to the last, radiation,
-#: history frames and a checkpoint counted; the start of the run (reading, first compile) is not in it. Empty: nothing
-#: was timed on this version, and then no time is said.
-MEASURED_FORECAST_HOUR: dict = {}
+@dataclass(frozen=True)
+class MeasuredHour:
+    """Wall seconds of one forecast hour of one suite held whole on one card.
+
+    ``timed`` holds the domains as (columns, seconds), smallest first.  The other fields are what sets the work of a
+    column and the number of steps: a run is only told this time where it has all of them.  Timed on one day from the
+    first step to the last, radiation and history frames counted; the start of the run (reading, first compile) is not
+    in it.
+    """
+
+    mp_physics: int
+    cu_physics: int
+    dx: float
+    nz: int
+    bl_pbl_physics: int
+    sf_surface_physics: int
+    ra_rrtmg_variant: str
+    use_adaptive_time_step: bool
+    card: str
+    timed: tuple[tuple[int, float], ...]
+
+    def holds(self, run) -> bool:
+        return all(getattr(run, name, None) == getattr(self, name) for name in (
+            "mp_physics", "cu_physics", "dx", "nz", "bl_pbl_physics", "sf_surface_physics", "ra_rrtmg_variant",
+            "use_adaptive_time_step"))
+
+
+#: One forecast hour at 3 km, read on an RTX 5070 Ti under Linux with version 3.1.4: the suite ``gpuwm domain`` writes, 458
+#: steps in three hours on the adaptive clock; and NSSL with MYNN, RUC and RTE+RRTMGP every three minutes, 240 fixed steps
+#: an hour.  Empty: nothing was timed, and then no time is said.
+MEASURED_FORECAST_HOUR: tuple[MeasuredHour, ...] = (
+    MeasuredHour(28, 0, 3000.0, 49, 5, 3, "rrtmg_legacy", True, "RTX 5070 Ti",
+                 ((128_000, 16.8), (250_880, 35.8), (410_984, 61.9))),
+    MeasuredHour(18, 0, 3000.0, 49, 5, 3, "rte-rrtmgp", False, "RTX 5070 Ti",
+                 ((128_000, 25.3), (250_880, 48.8), (327_680, 63.7), (369_920, 73.6))),
+)
 
 
 def measured_forecast_hour(exp) -> tuple[float, str] | None:
@@ -1093,15 +1196,13 @@ def measured_forecast_hour(exp) -> tuple[float, str] | None:
     if len(exp.domains) != 1:
         return None
     run = exp.domains[0].run
-    row = MEASURED_FORECAST_HOUR.get((int(run.mp_physics), int(run.cu_physics), float(run.dx), int(run.nz)))
-    if (row is None or (run.bl_pbl_physics, run.sf_surface_physics) != (5, 3)
-            or getattr(run, "ra_rrtmg_variant", "") != "rrtmg_legacy" or not run.use_adaptive_time_step):
-        return None
-    card, timed = row
     columns = int(run.nx) * int(run.ny)
-    for (low, first), (high, last) in zip(timed, timed[1:]):
-        if low <= columns <= high:
-            return first + (last - first) * (columns - low) / (high - low), card
+    for row in MEASURED_FORECAST_HOUR:
+        if not row.holds(run):
+            continue
+        for (low, first), (high, last) in zip(row.timed, row.timed[1:]):
+            if low <= columns <= high:
+                return first + (last - first) * (columns - low) / (high - low), row.card
     return None
 
 
@@ -1125,7 +1226,7 @@ def pace_advisory(exp, *, streamed=UNPRICED, machine=None) -> str | None:
 
 
 __all__ = [
-    "CARD_SPREAD", "LAUNCH_BOUND_COLUMNS", "MYNN_PREMIUM",
+    "CARD_SPREAD", "LAUNCH_BOUND_COLUMNS", "MEASURED_FORECAST_HOUR", "MYNN_PREMIUM", "MeasuredHour",
     "PCIE_PINNED_BYTES_PER_SECOND_HIGH", "PCIE_PINNED_BYTES_PER_SECOND_LOW",
     "PaceEstimate", "REFERENCE_NZ", "STEP_RATES", "STREAMED_REFERENCE_REDUNDANCY",
     "STREAMED_REFERENCE_TILES",

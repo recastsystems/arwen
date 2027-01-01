@@ -873,6 +873,7 @@ fn us_fill_unit_conversion(
     } else if matches!(
         selector.field,
         CanonicalField::WindSpeed | CanonicalField::WindGust | CanonicalField::StormGust | CanonicalField::StormGustMax
+            | CanonicalField::LowestLevelWind
     ) || (recipe.style == RenderStyle::WeatherWindComponent
         && matches!(selector.field, CanonicalField::UWind | CanonicalField::VWind))
     {

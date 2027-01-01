@@ -538,7 +538,7 @@ def _compose_and_export(args, context, inputs, supplements, valid_times, work_di
         if streamed:
             receipt["compose_scope"] = {"valid_times": valid_times, "decode_memory": composed.get("decode_memory")}
         receipt_path = out.with_name(out.name + ".receipt.json")
-        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         written.append({"receipt": str(receipt_path), "output": receipt["output"], "valid_time": valid_time,
                         "nfglevels": receipt["nfglevels"], "nfgsoillevels": receipt["nfgsoillevels"]})
     return written
@@ -550,7 +550,7 @@ def check_target_coverage(frame_dir, valid_time, area, member=None):
     south, west, north, east = map(float, area.split(","))
     if not all(map(math.isfinite, (south, west, north, east))) or south >= north or not 0 < east-west < 360:
         raise ValueError("target area requires finite SOUTH,WEST,NORTH,EAST")
-    frames = json.loads((Path(frame_dir) / "frames.json").read_text())["frames"]
+    frames = json.loads((Path(frame_dir) / "frames.json").read_text(encoding="utf-8"))["frames"]
     selected = [f for f in frames if f["valid_time"] == valid_time and f.get("member") == member]
     if len(selected) != 1:
         raise ValueError("target coverage needs exactly one selected frame")

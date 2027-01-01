@@ -36,7 +36,7 @@ def cfg(monkeypatch):
 
 def classes(row):
     return {name: getattr(row, name) for name in
-            ("written", "radii", "radiation", "held", "fixed", "idle", "zero")}
+            ("written", "radii", "ringed", "reflectivity", "radiation", "held", "fixed", "idle", "zero")}
 
 
 @pytest.mark.parametrize("row", suites.SUITES, ids=lambda row: row.name)
@@ -147,9 +147,14 @@ class Domain:
             self.tile.physics.call_counts["radiation"] = self.calls
             if self.take is not None:
                 self.take.select_transfers("gather", self.tile, src, dst, None)
+            edge = self.take.edge_only if self.take is not None else frozenset()
             for n in dst:
-                dst[n][...] = src[n][window]
-            up += len(dst)
+                if n in edge:
+                    ring = 0 if lo == 0 else 3
+                    dst[n][ring] = src[n][window][ring]
+                else:
+                    dst[n][...] = src[n][window]
+            up += len(set(dst) - edge)
             if self.take is not None:
                 for n in self.take.zeros or ():
                     if self.take.inputs:
@@ -178,6 +183,10 @@ class Domain:
         for i, n in enumerate(sorted(row.written)):
             b[n][...] = np.sin(t * (i + 1)) + warm
         t[...] = np.cos(t) + 1e-3 * warm + 1e-3 * sum(b[n] for n in sorted(row.written))
+        # Made anew but for the ring, whose words the step reads.
+        for i, n in enumerate(sorted(row.ringed | row.reflectivity)):
+            b[n][slice(1, 4) if lo == 0 else slice(0, 3)] = np.tanh(t[slice(1, 4) if lo == 0 else slice(0, 3)] + i)
+            t[...] += 1e-3 * b[n]
         b["fields/tsk"][...] = 0.9 * b["fields/tsk"] + 0.1 * t
         # The specified ring (cells 0 and 7 of the domain) keeps its particle sizes.
         inner = slice(1, 4) if lo == 0 else slice(0, 3)
@@ -185,8 +194,9 @@ class Domain:
             b[n][inner] = 1.0 + i + np.abs(t[inner])
 
 
-@pytest.fixture
-def pair(cfg, monkeypatch):
+@pytest.fixture(params=["0", "1"], ids=["whole", "edge"])
+def pair(cfg, monkeypatch, request):
+    monkeypatch.setenv("GPUWM_WINDOW_EDGE_FIELDS", request.param)
     # The zero fill of a real buffer is a card's memset; the numpy domain does it itself.
     def prune(self, direction, tile, src, dst, stream):
         skip = self.inputs if direction == "gather" else self.outputs
@@ -218,6 +228,22 @@ def test_a_reader_finds_the_store_of_the_run_that_sends_everything(pair, name):
     up, down = min(m[0] for m in short.moved), min(m[1] for m in short.moved)
     assert up < 0.35 * whole.moved[0][0]
     assert name == "every step" or down < 0.1 * whole.moved[0][1]
+
+
+@pytest.mark.parametrize("frame", [False, True])
+def test_a_step_that_makes_no_reflectivity_leaves_the_last_frame_s_alone(pair, frame, monkeypatch):
+    monkeypatch.setenv("GPUWM_WINDOW_EDGE_FIELDS", "1")
+    _, short = pair
+    short.cfg = short.cfg.__class__(**{f.name: getattr(short.cfg, f.name) for f in fields(RunConfig)
+                                       if f.init and f.name != "nwp_diagnostics"}, nwp_diagnostics=0)
+    assert suites.suite_for(short.cfg) is suites.HRRR_V4
+    take, name = short.take, pi.REFL_KEY
+    take.whole_step_made, take.zeros = True, frozenset()
+    short.n = 5
+    with take.sweep(short.run, short.cfg, None, short.scalars(), refl_due=frame, publish_ephemeral=True):
+        assert (name in take.inputs) == (name in take.outputs) == (not frame)
+        assert (name in take.edge_only) == frame
+        assert "acoustic/ww_pp" in take.edge_only - take.inputs - take.outputs
 
 
 def test_a_resume_sends_everything_once(pair):
@@ -298,3 +324,26 @@ def test_the_defaults_are_read_from_the_class():
     assert set(required) <= suites.FREE
     unknown = suites.FREE - {f.name for f in fields(RunConfig)}
     assert not unknown, unknown
+
+def test_without_the_edge_switch_the_two_full_volumes_still_travel(pair, monkeypatch):
+    monkeypatch.delenv("GPUWM_WINDOW_EDGE_FIELDS", raising=False)
+    _, short = pair
+    take = short.take
+    take.whole_step_made, take.zeros = True, frozenset()
+    short.n = 5
+    with take.sweep(short.run, short.cfg, None, short.scalars(), publish_ephemeral=False):
+        assert not take.edge_only
+        assert not ({"acoustic/ww_pp", pi.REFL_KEY} & (take.inputs | take.outputs))
+
+
+@pytest.mark.parametrize("owner", ["_outer_domain_step", "_card", "ranked"])
+def test_a_separate_ring_owner_keeps_the_full_gather(pair, owner, monkeypatch):
+    monkeypatch.setenv("GPUWM_WINDOW_EDGE_FIELDS", "1")
+    _, short = pair
+    setattr(short.run, owner, True)
+    take = short.take
+    take.whole_step_made, take.zeros = True, frozenset()
+    short.n = 5
+    with take.sweep(short.run, short.cfg, None, short.scalars(), publish_ephemeral=False):
+        assert not take.edge_only
+        assert not ({"acoustic/ww_pp", pi.REFL_KEY} & (take.inputs | take.outputs))

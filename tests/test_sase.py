@@ -12,6 +12,7 @@ import pytest
 
 from gpuwm.config import (SASE_PBL_SCHEME as _SASE_SELECTOR,
                          RunConfig, validate_run_config)
+from conftest import requires_cupy
 
 
 def _min_cfg(**kw):
@@ -3275,6 +3276,7 @@ def test_scalar_hmix_matches_scalar_mix_horizontal_part():
         0.0, atol=1e-18)
 
 
+@requires_cupy
 def test_sase_e_cap_stats_closed_form_and_rejections():
     """Gate-2a cap (``sase_e_cap_stats``) against an independent
     derivation: constant shear u = S0*z on a uniform 50 m column makes
@@ -3832,6 +3834,7 @@ def test_registered_tke_deficit_is_closable_and_costs_the_flux_nothing():
 # ---------------------------------------------------------------------------
 
 
+@requires_cupy
 def test_sase_surface_e_stats_bins_ratio_and_boundary_exclusion():
     """``sase_surface_e_stats`` against an independent derivation.
 
@@ -3892,6 +3895,7 @@ def test_sase_surface_e_stats_bins_ratio_and_boundary_exclusion():
             assert entry[key] == pytest.approx(1.0, rel=1e-12)
 
 
+@requires_cupy
 def test_sase_surface_e_stats_rejects_bad_shapes_and_width():
     from gpuwm.core.sase import sase_surface_e_stats
     plane = np.ones((6, 6))
@@ -6878,6 +6882,7 @@ def _assert_stats_bitwise(got: dict, ref: dict) -> None:
             assert have == want, (key, want, have)
 
 
+@requires_cupy
 def test_s3_9e_device_graph_is_bitwise_identical_on_host():
     """The CPU spine of the receipt-equivalence probe: the device path's
     restructured expression graph (`x*x` for the numpy `** 2` fast path,
@@ -6897,6 +6902,7 @@ def test_s3_9e_device_graph_is_bitwise_identical_on_host():
             _assert_stats_bitwise(got, ref)
 
 
+@requires_cupy
 def test_s3_9e_device_graph_single_level_and_zero_ustar():
     """nz == 1 (surface-balance-only cap) and an all-zero u* plane
     (cap == 0 everywhere -> the ratio floor divisor) stay bitwise."""
@@ -6956,6 +6962,7 @@ def test_s3_9e_compare_e_cap_stats_rules():
         base, dict(dev, ratio=math.inf))["equivalent"]
 
 
+@requires_cupy
 def test_s3_9e_dual_probe_host_mode_and_fail_loud(monkeypatch):
     """The runnable dual-path probe wiring, exercised host-side: the
     returned dict carries the DEVICE numbers plus the full comparison,

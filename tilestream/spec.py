@@ -587,6 +587,15 @@ def aligned_window_x(n: int, tiles: int, halo: int) -> int:
                for a, b in zip(cuts, cuts[1:]))
 
 
+def balanced_edges(n, tiles, halo, aligned=False):
+    """``(first owned cell, the one past the last, first cell of the window)`` of every tile along a balanced axis."""
+    cuts = _aligned_cuts(n, tiles, halo) if aligned else None
+    if cuts is None:
+        return [_balanced_axis(n, tiles, halo, index)[:3] for index in range(tiles)]
+    width = aligned_window_x(n, tiles, halo)
+    return [(a, b, min(max(a - halo, 0), n - width)) for a, b in zip(cuts, cuts[1:])]
+
+
 def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
                halo: int = DEFAULT_HALO,
                periodic: bool = True, *,
@@ -631,11 +640,8 @@ def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
         raise ValueError(f"halo must be >= 0, got {halo}")
 
     cnx, cny = window_width(nx, tile_nx, halo, px), window_width(ny, tile_ny, halo, py)
-    cuts = None
     if balance_edges:
         count = -(-nx // tile_nx)
-        if align_writeback:
-            cuts = _aligned_cuts(nx, count, halo)
         cnx = (aligned_window_x if align_writeback else balanced_window)(nx, count, halo)
         cny = balanced_window(ny, -(-ny // tile_ny), halo)
     for axis, wide, span, flag in (("x", cnx, nx, px), ("y", cny, ny, py)):
@@ -651,22 +657,21 @@ def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
 
     if balance_edges and (px or py):
         raise ValueError("balancing physical edges requires two clamped axes")
+    if balance_edges:
+        columns, rows = balanced_edges(nx, n_tx, halo, align_writeback), balanced_edges(ny, n_ty, halo)
     specs: list[TileSpec] = []
     for ty in range(n_ty):
         j0 = ty * tile_ny
         j1 = min(j0 + tile_ny, ny)
         cj0 = j0 - halo if py else min(max(j0 - halo, 0), ny - cny)
         if balance_edges:
-            j0, j1, cj0, cny = _balanced_axis(ny, n_ty, halo, ty)
+            j0, j1, cj0 = rows[ty]
         for tx in range(n_tx):
             i0 = tx * tile_nx
             i1 = min(i0 + tile_nx, nx)
             ci0 = i0 - halo if px else min(max(i0 - halo, 0), nx - cnx)
-            if cuts is not None:
-                i0, i1 = cuts[tx:tx + 2]
-                ci0 = min(max(i0 - halo, 0), nx - cnx)
-            elif balance_edges:
-                i0, i1, ci0, cnx = _balanced_axis(nx, n_tx, halo, tx)
+            if balance_edges:
+                i0, i1, ci0 = columns[tx]
             specs.append(TileSpec(
                 ty=ty, tx=tx, nx=nx, ny=ny,
                 tile_nx=tile_nx, tile_ny=tile_ny,
@@ -814,7 +819,20 @@ def _forced(cfg) -> bool:
             or bool(getattr(cfg, "nested", False)))
 
 
-def edge_band(cfg) -> int:
+def outflow_rows(cfg, cells) -> int:
+    """Rows from an edge that a window at that edge has to hold for the outflow rule, along an axis of ``cells``; 0 without it.
+
+    The rule reads the wind profile ``SHAPE_DEPTH`` zone widths in, at most half-way across the domain
+    (gpuwm.ingest.lateral_outflow).  A window without that row reads another one, and the run in parts is no longer the
+    whole run.  The one place the searches for tiles and the cut over cards ask.
+    """
+    from gpuwm.ingest import lateral_outflow
+    if not lateral_outflow.planned(cfg):
+        return 0
+    return min(lateral_outflow.SHAPE_DEPTH * int(getattr(cfg, "spec_bdy_width", 5)), int(cells) // 2) + 1
+
+
+def edge_band(cfg, halo=None) -> int:
     """Cells from each forced edge that only an edge-owning tile's interior
     and halo may reach.
 
@@ -822,11 +840,18 @@ def edge_band(cfg) -> int:
     for a boundary-forced config; 0 otherwise.  See
     :func:`tilestream.spec.edge_band_unowned` for what a plan that breaks
     it would do.
+
+    With ``halo``, as every search asks: a legal window is at least this many cells and two halos wide, so the number is
+    raised where that would leave out a row the outflow rule reads (:func:`outflow_rows`).  Zones of up to 10 cells
+    never need it.
     """
     if not _forced(cfg):
         return 0
-    return max(int(getattr(cfg, "spec_zone", 1)),
+    band = max(int(getattr(cfg, "spec_zone", 1)),
                int(getattr(cfg, "relax_zone", 4)))
+    if halo is None:
+        return band
+    return max(band, outflow_rows(cfg, max(int(cfg.nx), int(cfg.ny))) - 2 * int(halo))
 
 
 def is_periodic_x(cfg) -> bool:

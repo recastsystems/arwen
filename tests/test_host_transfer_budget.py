@@ -233,10 +233,10 @@ def test_large_nssl_child_splits_the_store_beside_the_mapped_build(monkeypatch):
 
 def test_optional_batch_probe_accepts_an_exhausted_pin_budget(monkeypatch):
     """The CUDA capability check must not force a mixed store to pin more."""
-    runtime = SimpleNamespace(is_hip=False, driverGetVersion=lambda: 13000)
+    runtime = SimpleNamespace(is_hip=False, driverGetVersion=lambda: 13000, getDevice=lambda: 0)
+    monkeypatch.setattr(gather, "_runtime", lambda: runtime)
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(cuda=SimpleNamespace(runtime=runtime)))
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_PROBED", False)
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_FN", None)
+    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D", {})
     monkeypatch.setenv("GPUWM_BATCH_MEMCPY", "1")
     monkeypatch.delenv("GPUWM_BACKEND", raising=False)
     monkeypatch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace(

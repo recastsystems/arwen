@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import hashlib
 import json
 from operator import index
 from pathlib import Path
@@ -130,10 +129,13 @@ class MemberDiagnosticArchive:
         target = (member, index(grid_id), valid_time.isoformat()) in self.expected
         if elapsed_us < 0 or (elapsed_us % 3_600_000_000 and not target):
             return False
-        coords = tuple(np.ascontiguousarray(value, dtype=np.float32) for value in (latitude, longitude))
+        from gpuwm.ensemble.batch_product_output import _geometry
+        from gpuwm.ingest import host_arrays
+        from gpuwm.io import npfiles
+        coords = tuple(host_arrays.contiguous(value, np.float32) for value in (latitude, longitude))
         if coords[0].ndim != 2 or coords[0].shape != coords[1].shape:
             raise ValueError("calibration output requires exact two-dimensional member coordinates")
-        geometry = hashlib.sha256(coords[0].tobytes() + coords[1].tobytes()).hexdigest()
+        geometry = _geometry(*coords)
         key = (index(grid_id), index(episode), elapsed_us, member, geometry)
         with self._lock:
             if key in self.entries:
@@ -180,11 +182,18 @@ class MemberDiagnosticArchive:
                     variable[:] = value[None]
             pending.replace(path)
             self.entries[key] = {"path": path.relative_to(self.root).as_posix(), "bytes": path.stat().st_size,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "member_id": member,
+                "sha256": npfiles.sha256_file(path), "member_id": member,
                 "seed": self.metadata[member]["seed"], "grid_id": grid_id, "episode": episode,
                 "valid_time": valid_time.isoformat(), "geometry_sha256": geometry}
             self._manifest()
             return True
+
+    def take_back(self, member, kept):
+        """Forget what ``member`` filed after the entries ``kept``: it goes back to a checkpoint and files them again."""
+        with self._lock:
+            for key in [key for key in self.entries if key[3] == member and key not in kept]:
+                (self.root / self.entries.pop(key)["path"]).unlink(missing_ok=True)
+            self._manifest()
 
     def receipt(self):
         with self._lock:

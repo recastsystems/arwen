@@ -9,6 +9,7 @@ from test_urban_workspace_price import _city_tree, _land_use, MODIS
 from test_resident_admission import (
     _ConstructorReached, _stand_in_card, _stub_prepared_single_door,
     _tree_door)
+from conftest import requires_cupy
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -36,6 +37,7 @@ def test_single_prepared_door_admits_the_actual_workspace_before_restore(
         door.run_prepared_forecast(inputs, output_directory=output)
 
 
+@requires_cupy
 @pytest.mark.parametrize("automatic", [False, True])
 def test_tree_prepared_door_admits_the_actual_workspace_before_allocation(
         tmp_path, monkeypatch, automatic):

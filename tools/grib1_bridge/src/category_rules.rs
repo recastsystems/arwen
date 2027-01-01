@@ -375,3 +375,171 @@ pub unsafe extern "C" fn gpuwm_tiles_to_categories(
         if outside.load(Ordering::Relaxed) == 0 { OK } else { REFUSED }
     })
 }
+
+/// Count contiguous water columns from the seam on rows where the outer column is land.
+fn void_width(strip: &[i64], width: usize, west: bool, water: i64, min_rows: usize, threshold: f64) -> (usize, f64) {
+    let reach = width - 1;
+    let reference = if west { 0 } else { reach };
+    let land: Vec<_> = strip.chunks_exact(width)
+        .filter(|row| row[reference] >= 0 && row[reference] != water).collect();
+    if land.len() < min_rows { return (0, 1.0); }
+    let mut least: f64 = 1.0;
+    for d in 0..reach {
+        let col = if west { reach - d } else { d };
+        let share = land.iter().filter(|row| row[col] == water).count() as f64 / land.len() as f64;
+        if share < threshold { return (d, least); }
+        least = least.min(share);
+    }
+    (reach, least)
+}
+
+/// Fill missing soil at the date line. Each row is a single west-to-east sequence,
+/// so comparing donor distances across the seam also handles a one-sided void.
+///
+/// # Safety
+/// `west` and `east` are disjoint writable arrays of `rows * width` i64 categories.
+/// `counts` has room for three sizes and `least` for one f64.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_repair_soil_void(
+    west: *mut i64, east: *mut i64, rows: usize, width: usize, water: i64,
+    min_rows: usize, threshold: f64, counts: *mut usize, least: *mut f64, workers: usize) -> i32 {
+    guarded(|| {
+        if west.is_null() || east.is_null() || counts.is_null() || least.is_null() { return ERR_NULL; }
+        let Some(n) = rows.checked_mul(width) else { return ERR_DIMENSION; };
+        if width < 2 || min_rows == 0 || n > isize::MAX as usize / 8 { return ERR_DIMENSION; }
+        let (w, e) = (Shared(west), Shared(east));
+        let (nw, sw) = void_width(w.block(0, n), width, true, water, min_rows, threshold);
+        let (ne, se) = void_width(e.block(0, n), width, false, water, min_rows, threshold);
+        let filled = AtomicU64::new(0);
+        if nw + ne != 0 {
+            run_ranges(rows, share(n, workers), |start, end| {
+                let mut hits = 0;
+                let land = |v: &i64| *v >= 0 && *v != water;
+                for j in start..end {
+                    let left = w.block_mut(j * width, (j + 1) * width);
+                    let right = e.block_mut(j * width, (j + 1) * width);
+                    let (outside_w, void_w) = left.split_at_mut(width - nw);
+                    let (void_e, outside_e) = right.split_at_mut(ne);
+                    let west = outside_w.iter().rev().position(land).map(|d| (d, outside_w[outside_w.len() - 1 - d]));
+                    let east = outside_e.iter().position(land).map(|d| (d, outside_e[d]));
+                    for (k, cell) in void_w.iter_mut().chain(void_e).enumerate() {
+                        if *cell != water { continue; }
+                        *cell = match (west, east) {
+                            (Some((dw, a)), Some((de, b))) => if k + 1 + dw <= nw + ne - k + de { a } else { b },
+                            (Some((_, a)), None) | (None, Some((_, a))) => a,
+                            (None, None) => continue,
+                        };
+                        hits += 1;
+                    }
+                }
+                filled.fetch_add(hits, Ordering::Relaxed);
+            });
+        }
+        *counts = nw;
+        *counts.add(1) = ne;
+        *counts.add(2) = filled.into_inner() as usize;
+        *least = sw.min(se);
+        OK
+    })
+}
+
+/// Exchange a strip of an integer geography tile and the native i64 repair buffer.
+/// A north-to-south tile has a negative pitch in the south-to-north working view.
+///
+/// # Safety
+/// `strip` holds rows * columns i64s, `tile` points to the first logical row
+/// with `columns` adjacent words per row. The two ranges are disjoint. Only
+/// the destination (`tile` for write != 0) needs to be writable.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_category_strip(
+    tile: *mut u8, pitch: isize, bytes: usize, big: u32, signed: u32, strip: *mut i64,
+    rows: usize, columns: usize, write: u32) -> i32 {
+    guarded(|| {
+        if tile.is_null() || strip.is_null() { return ERR_NULL; }
+        if !matches!(bytes, 1 | 2 | 4) { return ERR_DIMENSION; }
+        let shift = 64 - bytes * 8;
+        for j in 0..rows {
+            let row = tile.offset(j as isize * pitch);
+            for i in 0..columns {
+                let word = row.add(i * bytes);
+                let value = strip.add(j * columns + i);
+                if write != 0 {
+                    let buf = if big != 0 { (*value << shift).to_be_bytes() } else { (*value).to_le_bytes() };
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), word, bytes);
+                } else {
+                    let mut buf = [0u8; 8];
+                    std::ptr::copy_nonoverlapping(word, buf.as_mut_ptr(), bytes);
+                    let high = if big != 0 { i64::from_be_bytes(buf) } else { i64::from_le_bytes(buf) << shift };
+                    *value = if signed != 0 { high >> shift } else { ((high as u64) >> shift) as i64 };
+                }
+            }
+        }
+        OK
+    })
+}
+
+/// Repair the three suspect columns on the date line. Only the two inland
+/// columns vote, so changing an earlier row cannot affect a later vote.
+///
+/// # Safety
+/// `last` and `first` hold two and three i64 categories per row. `wet`
+/// lists `classes` category IDs. `changes` has room for three records of
+/// four i64s per row and `count` holds the number written. Buffers are disjoint.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_repair_category_seam(
+    last: *mut i64, first: *mut i64, rows: usize, wet: *const i64, classes: usize,
+    water: i64, changes: *mut i64, count: *mut usize) -> i32 {
+    guarded(|| {
+        if last.is_null() || first.is_null() || wet.is_null() || changes.is_null() || count.is_null() { return ERR_NULL; }
+        if rows > isize::MAX as usize / 96 || classes > isize::MAX as usize / 8 { return ERR_DIMENSION; }
+        let last = std::slice::from_raw_parts_mut(last, rows * 2);
+        let first = std::slice::from_raw_parts_mut(first, rows * 3);
+        let wet = std::slice::from_raw_parts(wet, classes);
+        let mut changed = 0;
+        for j in 0..rows {
+            let mut hood = [0; 6];
+            let mut n = 0;
+            for y in j.saturating_sub(1)..(j + 2).min(rows) {
+                for value in [last[2 * y], first[3 * y + 2]] {
+                    if value >= 0 {
+                        hood[n] = value;
+                        n += 1;
+                    }
+                }
+            }
+            let hood = &hood[..n];
+            let mut land = 0;
+            let (mut best, mut common) = (0, 0);
+            for &value in hood {
+                if !wet.contains(&value) {
+                    land += 1;
+                    let votes = hood.iter().filter(|&&v| v == value).count();
+                    // The old sorted list chose the lowest category on a tie.
+                    if votes > best || (votes == best && value < common) {
+                        best = votes;
+                        common = value;
+                    }
+                }
+            }
+            for k in 0..3 {
+                let side = if k == 0 { last[j * 2] } else { first[j * 3 + 2] };
+                let cell = if k == 0 { &mut last[j * 2 + 1] } else { &mut first[j * 3 + k - 1] };
+                let was = *cell;
+                if was < 0 || !wet.contains(&was) { continue; }
+                let now = if land * 2 > n {
+                    if side >= 0 && !wet.contains(&side) { side } else { common }
+                } else if was != water && side >= 0 && !hood.contains(&was) {
+                    side
+                } else { continue; };
+                if now != was {
+                    *cell = now;
+                    let record = [j as i64, k as i64, was, now];
+                    std::ptr::copy_nonoverlapping(record.as_ptr(), changes.add(4 * changed), 4);
+                    changed += 1;
+                }
+            }
+        }
+        *count = changed;
+        OK
+    })
+}

@@ -32,6 +32,7 @@ import gpuwm.core.diagnostics as diagnostics
 import gpuwm.wrf_exact as wrf_exact
 from gpuwm.core.state import DomainState, adopt_wrf_theta_carrier
 from tests.test_nest_spawn_init import P_TOP, _experiment, _live_parent
+from conftest import requires_cupy
 
 START = datetime(1974, 4, 3, 12)
 
@@ -94,9 +95,32 @@ def host_cupy(monkeypatch):
         patch.setitem(sys.modules, "cupy", cupy)
         yield
         # Nothing first imported here may keep the stand-in.
-        for name in set(sys.modules) - before:
+        for name in sorted(set(sys.modules) - before, reverse=True):
             if name.split(".")[0] in ("gpuwm", "tilestream"):
-                del sys.modules[name]
+                module = sys.modules.pop(name)
+                # A from-import also looks up the child on its parent package.
+                package, _, attribute = name.rpartition(".")
+                parent = sys.modules.get(package)
+                if parent is not None and module is not None and vars(parent).get(attribute) is module:
+                    delattr(parent, attribute)
+
+
+@pytest.fixture
+def check_fresh_import(monkeypatch):
+    """The next test can import a real module through its parent package."""
+    import gpuwm.core
+
+    monkeypatch.delitem(sys.modules, "gpuwm.core.constants", raising=False)
+    monkeypatch.delattr(gpuwm.core, "constants", raising=False)
+    yield
+    assert "gpuwm.core.constants" not in sys.modules
+    assert "constants" not in vars(gpuwm.core)
+
+
+def test_host_cupy_drops_both_bindings_of_a_new_import(check_fresh_import, host_cupy):
+    from gpuwm.core import constants
+
+    assert sys.modules["gpuwm.core.constants"] is constants
 
 
 def _hill(run):
@@ -348,6 +372,7 @@ ROUTES = {
 }
 
 
+@requires_cupy
 @pytest.mark.parametrize("route", ROUTES)
 def test_the_kernels_read_the_prepared_theta_and_its_pressure(route, strict, request, tmp_path):
     run = ROUTES[route]

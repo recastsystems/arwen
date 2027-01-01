@@ -15,6 +15,7 @@ batched call, a library without this call.
 from __future__ import annotations
 
 import ctypes
+import threading
 
 import numpy as np
 
@@ -29,6 +30,7 @@ KEPT = 8
 MOVED = 24
 
 _ISSUE = None
+_ISSUE_LOCK = threading.Lock()
 
 
 class _Driver(ctypes.Structure):
@@ -38,7 +40,11 @@ class _Driver(ctypes.Structure):
 def _issue_call():
     """``(function, driver entries)``, or ``()`` where the library or the driver has no such call."""
     global _ISSUE
-    if _ISSUE is None:
+    if _ISSUE is not None:
+        return _ISSUE
+    with _ISSUE_LOCK:
+        if _ISSUE is not None:
+            return _ISSUE
         try:
             from gpuwm.core import cu99_launch
             function = cu99_launch.load().gpuwm_card_rows_issue
@@ -67,6 +73,7 @@ class Parts(tuple):
         self.batched = (bool(groups) and call is not None and len(kinds) == 1
                         and kinds <= {rt.memcpyHostToDevice, rt.memcpyDeviceToHost}
                         and all(part._device_windows is None for part in groups))
+        self.device = rt.getDevice() if self.batched else None
         self.to_card = self.batched and kinds == {rt.memcpyHostToDevice}
         #: A group of one copy has no batch of its own (``_HostBatch.build``): here it is a batch of one.
         self.batches = tuple(None if part is None else part._host_batch or gather._HostBatch(call, part.copies)
@@ -84,7 +91,7 @@ def issue(parts, src, dst, stream, wait, signal) -> bool:
     if not call or not pointer:
         return False
     device = gather._runtime().getDevice()
-    if device != gather._BATCH_MEMCPY3D_DEVICE:
+    if device != parts.device:
         return False
     stage = 0
     if parts.tail and not parts.to_card:

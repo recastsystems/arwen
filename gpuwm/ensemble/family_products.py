@@ -337,7 +337,7 @@ def _input_frames(path):
             if len(manifests) != 1:
                 raise ValueError("name one ensemble manifest explicitly when a run contains multiple domains")
             path = manifests[0]
-    receipt = json.loads(path.read_text())
+    receipt = json.loads(path.read_text(encoding="utf-8"))
     root = path.parent
     frames = {}
     if "completed" in receipt:
@@ -505,7 +505,7 @@ def run_products(run, out, *, member_map=None, dx_m=None, offline=False,
                 # Crop identity stays stable when selecting only later hours
                 # or a different subset of grids. Accept older single-crop
                 # roots only when their recorded extent matches this grid.
-                if not (legacy_index.is_file() and json.loads(legacy_index.read_text()).get("bbox") == bbox):
+                if not (legacy_index.is_file() and json.loads(legacy_index.read_text(encoding="utf-8")).get("bbox") == bbox):
                     cache_root /= hashlib.sha256(bbox.encode()).hexdigest()[:16]
                 caches[bbox] = MrmsCompositeCache(cache_root, bbox=bbox, offline=offline)
             cache = caches[bbox]
@@ -588,13 +588,13 @@ def run_products(run, out, *, member_map=None, dx_m=None, offline=False,
                 frame.update(status="observation-unavailable", error=str(error))
             frame["total_seconds"] = time.perf_counter() - started
             result["frames"].append(frame)
-            (out / "family-products.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+            (out / "family-products.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if not result["frames"]:
         raise ValueError("no selected output hour; use --all-frames or --valid-time for saved sub-hour frames")
     if result.get("unavailable"):  # the hours left out after the last drawn one belong in the receipt too
-        (out / "family-products.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        (out / "family-products.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     if result["scores"]:
-        with (out / "scores.csv").open("w") as stream:
+        with (out / "scores.csv").open("w", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(result["scores"][0]))
             writer.writeheader()
             writer.writerows(result["scores"])
@@ -704,7 +704,7 @@ def _run(args):
     render_fields = ({token.strip() for token in args.render_fields.split(",") if token.strip()}
                      if args.render_fields else None)
     result = run_products(args.run, args.out,
-        member_map=json.loads(args.member_map.read_text()) if args.member_map else None,
+        member_map=json.loads(args.member_map.read_text(encoding="utf-8")) if args.member_map else None,
         dx_m=args.dx_m, mrms_cache=args.mrms_cache, offline=args.offline,
         renderer=args.renderer, hours=set(args.valid_time) if args.valid_time else None,
         all_frames=args.all_frames, render_fields=render_fields, neighbourhood=args.neighbourhood)

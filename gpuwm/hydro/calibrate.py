@@ -40,7 +40,7 @@ def register_cli(commands):
     parser = commands.add_parser("calibrate", help="fit CFE/routing parameters to gauges on the GPU (ES-MDA ensemble)")
     parser.add_argument("request", type=Path, help="the calibration request JSON")
     parser.add_argument("--device", type=int, default=0, help="the card to run on (default 0)")
-    parser.set_defaults(func=lambda args: calibrate(json.loads(args.request.read_text()), device=args.device))
+    parser.set_defaults(func=lambda args: calibrate(json.loads(args.request.read_text(encoding="utf-8")), device=args.device))
 
 
 def _sha(path):
@@ -483,9 +483,9 @@ def calibrate(request, *, device=0):
     out.mkdir(parents=True, exist_ok=True)
     state_path = out / "state.json"
     table_path = Path(request.get("parameters", PARAMETER_TABLE))
-    table = json.loads(table_path.read_text())
-    zones = json.loads(Path(request["zones"]).read_text())
-    obs_meta = json.loads((Path(request["obs"]) / "obs.json").read_text())
+    table = json.loads(table_path.read_text(encoding="utf-8"))
+    zones = json.loads(Path(request["zones"]).read_text(encoding="utf-8"))
+    obs_meta = json.loads((Path(request["obs"]) / "obs.json").read_text(encoding="utf-8"))
     settings = read_settings(request["realization"])
     settings["enabled"] = True
     settings = resolve_settings(settings)
@@ -528,7 +528,7 @@ def calibrate(request, *, device=0):
                          "stations": [z["station_id"] for z in zones["zones"]]},
                "members": M, "parameters_per_member": P, "iterations": Na, "jobs": []}
     if state_path.exists():
-        state = json.loads(state_path.read_text())
+        state = json.loads(state_path.read_text(encoding="utf-8"))
     else:
         rng = np.random.default_rng(int(request.get("seed", 20230101)))
         U0 = (rng.standard_normal((M, P)) * np.asarray(sig)).tolist()
@@ -647,7 +647,7 @@ def calibrate(request, *, device=0):
             state["iteration"] += 1
             it_seconds = time.perf_counter() - ti
             job["iterations_run"].append({"iteration": row["iteration"], "seconds": it_seconds, "run_seconds": run_s})
-            state_path.write_text(json.dumps(state))
+            state_path.write_text(json.dumps(state), encoding="utf-8")
     job["wall_seconds"] = time.perf_counter() - t_all
     job["device_memory_pool_held_bytes_end"] = int(cp.get_default_memory_pool().total_bytes())
     job["parallelism"] = (f"GPU: {M + 2} members stacked in one launch per stage; "
@@ -656,7 +656,7 @@ def calibrate(request, *, device=0):
                           + f"CFE one thread per catchment-member "
                           f"({ens.C * (M + 2)} threads); MC {len(ens.router._level_launches)} level launches x "
                           f"{ens.substeps} substeps per hour over {(M + 2)} network copies; ES-MDA update on the card")
-    receipt["jobs"] = json.loads((out / "receipt.json").read_text())["jobs"] if (out / "receipt.json").exists() else []
+    receipt["jobs"] = json.loads((out / "receipt.json").read_text(encoding="utf-8"))["jobs"] if (out / "receipt.json").exists() else []
     receipt["jobs"].append(job)
     receipt["done"] = state["final"] is not None
     if receipt["done"]:
@@ -676,11 +676,11 @@ def calibrate(request, *, device=0):
             col += k
         (out / "posterior.json").write_text(json.dumps({"schema": "arwen.hydro.calibration.posterior.v1",
             "parameters": posterior, "zones": [z["station_id"] for z in zones["zones"]],
-            "u_names": names, "u_mean": um}, indent=1) + "\n")
+            "u_names": names, "u_mean": um}, indent=1) + "\n", encoding="utf-8")
         receipt["posterior"] = posterior
         receipt["stations"] = stations
         receipt["member_layout"] = {"0..M-1": "ensemble members", "M": "control: regionalised parameters (all multipliers 1)",
                                     "M+1": "ensemble mean of the parameters (the calibrated set)"}
-    (out / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
+    (out / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n", encoding="utf-8")
     print(json.dumps({"done": receipt["done"], "iteration": state["iteration"], "job": job}))
     return 0 if receipt["done"] else 3

@@ -74,6 +74,7 @@ def test_resident_table_registration_uses_native_hip_binding(monkeypatch, hip):
         hostRegister=stub if hip else lambda *a: calls.append(("cuda-register", a)),
         hostUnregister=stub if hip else lambda *a: calls.append(("cuda-unregister", a)))
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(cuda=SimpleNamespace(runtime=runtime)))
+    monkeypatch.delattr("os.sysconf", raising=False)  # Windows has none
     monkeypatch.setattr(hip_runtime, "host_register", lambda *a: calls.append(("hip-register", a)))
     monkeypatch.setattr(hip_runtime, "host_unregister", lambda *a: calls.append(("hip-unregister", a)))
     array = np.arange(128, dtype=np.float32)

@@ -70,6 +70,25 @@
    ],
    "mode": "door"
   },
+  "0246d0ca2ef6df71e32a41167d2d1205b4d4f37ff1249cbc2464223aae79c234": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_middle",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {
+     "window": true
+    }
+   ],
+   "mode": "door"
+  },
   "02afe3535c2f0600d73735e475ecf86454f34173b3e4be06c2f33064f14379b0": {
    "call": [
     "defines",
@@ -95,6 +114,13 @@
    "call": [
     "module",
     "uh_diag"
+   ],
+   "mode": "door"
+  },
+  "032aa60d2ebf6dd659394f1d93f0245f3ae52fe65493ba93de67f97e5d264702": {
+   "call": [
+    "composed",
+    "composed:scalar_pack[3]"
    ],
    "mode": "door"
   },
@@ -136,16 +162,6 @@
    ],
    "mode": "door"
   },
-  "046f9023f0a56facbe4474c5b66170755ed20dc6f0a69e15dcdd8c55280a12b4": {
-   "call": [
-    "scalar_pack",
-    4,
-    false,
-    5,
-    true
-   ],
-   "mode": "door"
-  },
   "04b96018288176046ad527f8c502655aab6e0d236be3b4367c0c087ba735cddd": {
    "call": [
     "call",
@@ -179,6 +195,23 @@
     true
    ],
    "kernel": "6b9ab098ff98a8fcd6da6593405055cdd4cfddbe1031e0542b5fa60ddf7deab8",
+   "mode": "door"
+  },
+  "055c0300996f3ef245174e1c0a21d8f28246678bab60d8ad1a881452696db4d3": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_middle",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
    "mode": "door"
   },
   "05f7774465acdc4e8b9193aecda56cd8cc06c73c2dd9ebc01248e48225be3d96": {
@@ -276,16 +309,6 @@
       1
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "08a352f910c69e3f23549b657b83ff11f5b13051b1c74aae79e43f0d3857eb4b": {
-   "call": [
-    "scalar_pack",
-    1,
-    false,
-    5,
-    true
    ],
    "mode": "door"
   },
@@ -641,12 +664,31 @@
    ],
    "mode": "door"
   },
+  "13653f55259755fc076cac5dd19c2f5730d7c8b9dd4ad973b6bd068ce3640dc0": {
+   "call": [
+    "ruc_fused",
+    9,
+    "wrf_45",
+    "wrf_461"
+   ],
+   "mode": "door"
+  },
   "14cfb558436bf0552c69af039fb539d7ae9f9c9e400ed373ed8f82caca598399": {
    "call": [
     "call",
     "core.acoustic_columns",
     "_streamed_step",
     false
+   ],
+   "mode": "door"
+  },
+  "155dd5d9083aa139d9685f8efb22d3720e75a86fe588149eaed60696b3eaa280": {
+   "call": [
+    "scalar_pack",
+    1,
+    false,
+    5,
+    true
    ],
    "mode": "door"
   },
@@ -1286,23 +1328,6 @@
    ],
    "mode": "door"
   },
-  "23fb4ae6ce5dd36622ec20f9bc8f1f0ef771c11121f94b88dc37a4ba283df231": {
-   "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_rolling_sweep",
-     1,
-     false,
-     3,
-     true,
-     false
-    ],
-    {}
-   ],
-   "mode": "door"
-  },
   "2479f49ddd72be6f9a8026bbdf42a915ab208fc51474059d4a01a27e9710368b": {
    "call": [
     "module",
@@ -1564,17 +1589,6 @@
       672
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "2cd3ac393680426755120014a48c78f5918c555781555323fef6d1da7030b8c1": {
-   "call": [
-    "scalar_pack",
-    1,
-    false,
-    3,
-    true,
-    true
    ],
    "mode": "door"
   },
@@ -1895,6 +1909,24 @@
    ],
    "mode": "door"
   },
+  "35ca46be88a2f98d31e64001ed2050621d541895671cdf5cb06b655f4bd29412": {
+   "call": [
+    "ruc_fused",
+    9,
+    "wrf_45",
+    "wrf_45"
+   ],
+   "mode": "door"
+  },
+  "3683ffd80bdc807d8c04ccae9ea3a8c5b8e84dceeb6b2e80d4306073284d6463": {
+   "call": [
+    "call",
+    "core.ntu",
+    "module_source",
+    64
+   ],
+   "mode": "door"
+  },
   "36971db2011497075d3580880a7818c7543642fb0ebd26ab97fbfa026b719ec4": {
    "call": [
     "spec",
@@ -1922,6 +1954,16 @@
      402,
      402
     ],
+    true
+   ],
+   "mode": "door"
+  },
+  "373ce7490b6c87fb54ad37a0f33ce40cb4cc4d965d73fcdd36fd974af35d8f71": {
+   "call": [
+    "scalar_pack",
+    1,
+    false,
+    3,
     true
    ],
    "mode": "door"
@@ -2829,7 +2871,7 @@
     "module",
     "rcon"
    ],
-   "mode": "door"
+   "mode": "door-binary64"
   },
   "53f930e2eda12eb5e225f203cd17c5ed1eb78324e4b27bf31e11ae56a0b32d64": {
    "call": [
@@ -2849,13 +2891,6 @@
       17
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "54734e53ac763bcb9e8ada48d9276e0ab469667df3558b59cdf9ae15cbdcd6ed": {
-   "call": [
-    "module",
-    "lbc_flow"
    ],
    "mode": "door"
   },
@@ -2942,6 +2977,19 @@
    ],
    "mode": "door"
   },
+  "56b1b59a69c3195196911be8f5d2b4cfc62cb3f45b7fd93c4b295d2019d5deca": {
+   "call": [
+    "defines",
+    "ieva",
+    [
+     [
+      "IEVA_KMAX",
+      65
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "570f272958b68cac4aa73223cb2c9d913233c62f49596ff06bca94f82b85c8d2": {
    "call": [
     "joined_uv",
@@ -2992,6 +3040,16 @@
    ],
    "mode": "door"
   },
+  "5988db84f242619df21fdb311d2f646906c3491fd27bb21499593d5ae9949120": {
+   "call": [
+    "scalar_pack",
+    1,
+    false,
+    3,
+    false
+   ],
+   "mode": "door"
+  },
   "59b43671993536a0f48153121f44a7a8828cf6ff8b037fd41d777731ad7377aa": {
    "call": [
     "defines",
@@ -3039,16 +3097,6 @@
     "core.hail_fast",
     "_kernel",
     "hailcast_active"
-   ],
-   "mode": "door"
-  },
-  "5ac0ea753db0b100eef5393e421dcd50cf67bd8bcbc2c896175e4afeb9c972bc": {
-   "call": [
-    "scalar_pack",
-    4,
-    false,
-    3,
-    true
    ],
    "mode": "door"
   },
@@ -3180,13 +3228,6 @@
    ],
    "mode": "door"
   },
-  "60fb3b0fa3c47c07053ff427c15b2693202c1ffd90cdd6047f8d416d427fefd4": {
-   "call": [
-    "module",
-    "fast_sbm"
-   ],
-   "mode": "door"
-  },
   "61109fb5efa0827fcf9236df4ff7cb28589f4f106f2401c552eda6579388c2bb": {
    "call": [
     "keywords",
@@ -3287,23 +3328,6 @@
       270
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "646150157add8f0e22e12fbc549d6cee62a0e0d2eab9f2c811785f0d82f4a1ed": {
-   "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_banded_noted",
-     1,
-     false,
-     3,
-     true,
-     false
-    ],
-    {}
    ],
    "mode": "door"
   },
@@ -3464,6 +3488,23 @@
    ],
    "mode": "door"
   },
+  "69fff788c5d02d218e44b6d41da59c9c7bb176f20670f2a6be534e9d39cc5750": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_rolling_sweep",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
   "6ac0f79803cdd47e573d6396a904897af89a7213ca613992639940044e4f4471": {
    "call": [
     "module",
@@ -3541,14 +3582,6 @@
     "gpuwm_compose_pbl_radiation_cumulus"
    ],
    "kernel": "9ca3f044f0ddb0627c36ab5f00bc0be0662b370f8f63e5cd1ad97cab0d71663c",
-   "mode": "door"
-  },
-  "6d4f5e9fb3c13a5636cd770cc04c4dd509e2b81d08978c87df190d3a670ef8df": {
-   "call": [
-    "call",
-    "ensemble.severe",
-    "source"
-   ],
    "mode": "door"
   },
   "6d6152d9fef6b51b5c379da9284ea097c681c730e2770e49b5364d006e898e0d": {
@@ -3659,23 +3692,6 @@
    ],
    "mode": "door"
   },
-  "71c3acad05b3ca37db23635a2058a4248dd15c69dbe088734930b4839c374701": {
-   "call": [
-    "defines",
-    "ieva",
-    [
-     [
-      "IEVA_KMAX",
-      65
-     ],
-     [
-      "IEVA_LIST",
-      256
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "71e9d3b83a6880f8d2d5fe19d29e5c2586fdd99274e2e4e37907d8535e36af97": {
    "call": [
     "call",
@@ -3685,6 +3701,13 @@
     false
    ],
    "kernel": "a760d7b2ed843e4a4493b186ccd4072c26a70eb7faabb935a647901e75b8ac00",
+   "mode": "door"
+  },
+  "72a79827035bd83c095e63655f344c92db8c57d9d8deb779207bc78125de917b": {
+   "call": [
+    "module",
+    "ieva"
+   ],
    "mode": "door"
   },
   "72f1cf198079fb0047e8a91242035d60371019bdfb19301dd3692389f84c625a": {
@@ -3778,6 +3801,20 @@
    ],
    "mode": "door"
   },
+  "7748fad373f5a28a732fcede69977eac73d581c81cda293999a89c459fe88d27": {
+   "call": [
+    "module",
+    "fast_sbm"
+   ],
+   "mode": "door-binary64"
+  },
+  "77cb7cce568315fb7e012a305770e6fa25a77b2b833e2dfa8e0ff248f7cc874f": {
+   "call": [
+    "module",
+    "lbc_flow"
+   ],
+   "mode": "door"
+  },
   "78761da74d5bf66a37d1aca0d754af25a361066d0f0b080aa5048e94f91fbcc7": {
    "call": [
     "call",
@@ -3807,6 +3844,23 @@
    ],
    "mode": "door"
   },
+  "794a94f147303edb534067898b033041a4ec6a48311d7b677d4a1472be162363": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_noted",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
   "795698f71339a058f746c5c4a96232489c10ec2f47893a5994340f72412b0a67": {
    "call": [
     "call",
@@ -3814,13 +3868,6 @@
     "_mapped_momentum",
     0,
     true
-   ],
-   "mode": "door"
-  },
-  "796bcb26860c14468d7e3a2ec985a2f80514549d6bb8ca34150a9426ea98b328": {
-   "call": [
-    "composed",
-    "composed:scalar_pack[3]"
    ],
    "mode": "door"
   },
@@ -4411,15 +4458,6 @@
    ],
    "mode": "door"
   },
-  "8c29b0f627e6bde39be1b3abb0c21e59ead735079323408672de86d2130d8855": {
-   "call": [
-    "ruc_fused",
-    9,
-    "wrf_45",
-    "wrf_461"
-   ],
-   "mode": "door"
-  },
   "8c5c34e3f63ddd6146c96f5eb28285216e6be8a522880f00f09e23946a48a25b": {
    "call": [
     "module",
@@ -4467,25 +4505,6 @@
     ]
    ],
    "mode": "door-plus"
-  },
-  "8dc287855db9e4df07505a6e82e827aba9591337db22ff5331a2f7d915c5a8c7": {
-   "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_rolling_sweep",
-     1,
-     false,
-     3,
-     true,
-     false
-    ],
-    {
-     "window": true
-    }
-   ],
-   "mode": "door"
   },
   "8e8a177c2dd76b44fd64b388a4dc3cbbf02f7b101379020d11f5e01a4948da9c": {
    "call": [
@@ -5086,13 +5105,6 @@
    ],
    "mode": "door"
   },
-  "a31584e7289c7fa65503624c92f56370ca186685df08a03a3a31bb4bc2f7d12b": {
-   "call": [
-    "module",
-    "ruc"
-   ],
-   "mode": "door"
-  },
   "a3c36987f33d30de3324db7493317e8721798e289105ff4144193e99d26fb526": {
    "call": [
     "fast",
@@ -5254,15 +5266,6 @@
    ],
    "mode": "door"
   },
-  "a973df6953b0d72b0d9879f14a31d42976569ffef551de1d26e6d9636db7eb9c": {
-   "call": [
-    "call",
-    "core.ntu",
-    "module_source",
-    64
-   ],
-   "mode": "door"
-  },
   "a995ae9f4e06a290dcd8569ed46608959646196b73e16841892c5fe6d0b7b2ee": {
    "call": [
     "module",
@@ -5399,23 +5402,6 @@
    ],
    "mode": "door"
   },
-  "addc7526cb8df7217e0a0c5cafe5d3387e11377393c80e74aeecd3e5cc12ebb9": {
-   "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_banded_middle",
-     1,
-     false,
-     3,
-     true,
-     false
-    ],
-    {}
-   ],
-   "mode": "door"
-  },
   "af215129fe3a6141c12133ac91760c91d6d2bb58415d9e96a6fbf938e3cd9c1d": {
    "call": [
     "call",
@@ -5458,6 +5444,17 @@
     "call",
     "core.acoustic_columns",
     "_stage_source"
+   ],
+   "mode": "door"
+  },
+  "b04222d828b09e6f0c1c59491613fd3d3dba7e9d524679b893fd5878c03fb5dd": {
+   "call": [
+    "scalar_pack",
+    1,
+    false,
+    3,
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -5659,20 +5656,10 @@
    ],
    "mode": "door-plus"
   },
-  "b513f7e8cb4bd57ad4dc574be5ae0eb5c78deab9522c7cef6e767d08e1585b38": {
+  "b56e71e551ea95094a3b67b2ab1116bd21b665cf83ef05dae62dfe79faed64fb": {
    "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_joined_stage",
-     1,
-     false,
-     5,
-     false,
-     true
-    ],
-    {}
+    "module",
+    "ruc"
    ],
    "mode": "door"
   },
@@ -5749,13 +5736,6 @@
    "call": [
     "tempo",
     "columns"
-   ],
-   "mode": "door"
-  },
-  "b7b1cff8f1cad0e8efa96bdacec9772537b298aa5d97cf7c4212c1c94e15585d": {
-   "call": [
-    "module",
-    "ieva"
    ],
    "mode": "door"
   },
@@ -6246,12 +6226,37 @@
    ],
    "mode": "door-binary64"
   },
+  "c46886f1a830a7dd4340b440a1cf81bf95e9c6f5b6f9c35568b488552da14f96": {
+   "call": [
+    "call",
+    "ensemble.severe",
+    "source"
+   ],
+   "mode": "door"
+  },
   "c48fa5a609625d8ab9e063ca07d5a7f10673eb38b8eafcd1d619a086fee8ee21": {
    "call": [
     "module",
     "mynn_dmp_sibling"
    ],
    "mode": "door-plus"
+  },
+  "c4b8e036813c1be47494b196c6f462eb6dacc43e27598be4d5dd695bf60aaafa": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_first",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
+   "mode": "door"
   },
   "c4cd49dc2b2fa470e0f2b9a1cea098b748e24db45bad0906dd0dd20e7a85619e": {
    "call": [
@@ -6291,6 +6296,23 @@
    ],
    "mode": "door"
   },
+  "c5b60406f3bda36de4f16668a21472ed12248752e1de9fe495bf1b719f4348bf": {
+   "call": [
+    "defines",
+    "ieva",
+    [
+     [
+      "IEVA_KMAX",
+      65
+     ],
+     [
+      "IEVA_LIST",
+      256
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "c6212785956b530fca3351607dfca7d36012cc393bd0489935cad7ae4424e589": {
    "call": [
     "defines",
@@ -6305,6 +6327,16 @@
       1
      ]
     ]
+   ],
+   "mode": "door"
+  },
+  "c6c5a2ed6106d446d70f49c8a266433a4bef7fc7b7232da3847a48a492abb2bb": {
+   "call": [
+    "scalar_pack",
+    4,
+    false,
+    3,
+    true
    ],
    "mode": "door"
   },
@@ -6725,22 +6757,13 @@
    ],
    "mode": "door-plus"
   },
-  "cfe3ef6e698715049f6d4bd70617c06bf5631351cd10cfa32171ef6703886c50": {
+  "cfe54a4fb69787b7f70421eb9e16c72de90b8a2c6c73b2f05c7ef0533ed406b7": {
    "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_banded_middle",
-     1,
-     false,
-     3,
-     true,
-     false
-    ],
-    {
-     "window": true
-    }
+    "scalar_pack",
+    1,
+    false,
+    5,
+    false
    ],
    "mode": "door"
   },
@@ -7013,15 +7036,6 @@
    ],
    "mode": "door-plus"
   },
-  "d96f7c34f6e7d1d45e43f92a4c08c83a95724dc4aabd139fb90a83fa8cfbe0c6": {
-   "call": [
-    "ruc_fused",
-    9,
-    "wrf_45",
-    "wrf_45"
-   ],
-   "mode": "door"
-  },
   "d9a82219ee6d750287f5eea377b519f7a7efb5f64c4def4ccac590467f103799": {
    "call": [
     "composed",
@@ -7106,23 +7120,6 @@
       450
      ]
     ]
-   ],
-   "mode": "door"
-  },
-  "dc393633c2772383032a9ebd3373659fa77ad24a3c70a34d04a4524fb971525a": {
-   "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_banded_first",
-     1,
-     false,
-     3,
-     true,
-     false
-    ],
-    {}
    ],
    "mode": "door"
   },
@@ -7238,6 +7235,25 @@
    ],
    "mode": "door"
   },
+  "de5b9888ad897bd3005abb1c7d5271ac13bdcfaa65afecabcaa42018b698fe3b": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_rolling_sweep",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {
+     "window": true
+    }
+   ],
+   "mode": "door"
+  },
   "de6774e7425e6d8d602d8ce20d62f66aa29bc970e372adf0b276e725862146b7": {
    "call": [
     "call",
@@ -7252,16 +7268,6 @@
    "call": [
     "module",
     "horizontal"
-   ],
-   "mode": "door"
-  },
-  "dee41fbd24184ff718ac667b2214b8896005485a267b8c84bf4a4d8ebbf14e9d": {
-   "call": [
-    "scalar_pack",
-    1,
-    false,
-    3,
-    false
    ],
    "mode": "door"
   },
@@ -7646,36 +7652,10 @@
    ],
    "mode": "door"
   },
-  "e915a1f65e69c8a83e9ac5dc00dc1f875ac2cdbf498e555089bbec43a3818bc4": {
-   "call": [
-    "module",
-    "severe_diagnostics"
-   ],
-   "mode": "door"
-  },
   "e9e36904aecd0f00ed0d475e78a707abe733bdab58708042dcc7783808d23240": {
    "call": [
     "module",
     "thompson_aerosol_warm"
-   ],
-   "mode": "door"
-  },
-  "ea0c358511d953ac664ef669735552e259f524259cff6ad6afccca544f2f95ad": {
-   "call": [
-    "keywords",
-    "core.scalar_pack",
-    "_kernel",
-    [
-     "scalar_pack_stage",
-     4,
-     false,
-     3,
-     true,
-     false
-    ],
-    {
-     "ring_rate": true
-    }
    ],
    "mode": "door"
   },
@@ -7953,16 +7933,6 @@
    ],
    "mode": "door"
   },
-  "f2531485b2a631dd47d96f26c935ad3b0231f25920d747b735fd9d7a8335bf80": {
-   "call": [
-    "scalar_pack",
-    1,
-    false,
-    5,
-    false
-   ],
-   "mode": "door"
-  },
   "f2e5de398c69f228fd45c2a027b79f843c2a01893d6bed0ce8395525374a5413": {
    "call": [
     "call",
@@ -7980,19 +7950,6 @@
    ],
    "mode": "door"
   },
-  "f35a876dcfce59b429ec3813569634a21c5a2404bc7b24e9a51a30e09c65c4d9": {
-   "call": [
-    "defines",
-    "ieva",
-    [
-     [
-      "IEVA_KMAX",
-      65
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "f3d861766643e63b19223504adb07a0c0e22434e3a08f02c387c85ae77d200cd": {
    "call": [
     "call",
@@ -8006,6 +7963,16 @@
    "kernel": "27d791fc7fc333e717176993151198e35a927eba099b331fbb061ae2d1357a59",
    "mode": "door"
   },
+  "f40f4e8abacc6ae6e6be93cced07b58fc051fc5036a79f1876443e0f77d7cacf": {
+   "call": [
+    "scalar_pack",
+    4,
+    false,
+    5,
+    true
+   ],
+   "mode": "door"
+  },
   "f4443a4d77b733dc3132306bad55d1f0ed81321e43398e68dde36ec414ff6c7c": {
    "call": [
     "call",
@@ -8013,6 +7980,13 @@
     "_source",
     "nssl2_driver_support",
     1
+   ],
+   "mode": "door"
+  },
+  "f445a6ce1d106c422c78b4594f5635820b5c46a7a351ff6d1d347cb68909dafe": {
+   "call": [
+    "module",
+    "severe_diagnostics"
    ],
    "mode": "door"
   },
@@ -8044,16 +8018,6 @@
    "call": [
     "module",
     "diffusion"
-   ],
-   "mode": "door"
-  },
-  "f52aee4ddecb443d37654e63813f527b6168d4f516e494b58cb2e3ad5f2c74a3": {
-   "call": [
-    "scalar_pack",
-    1,
-    false,
-    3,
-    true
    ],
    "mode": "door"
   },
@@ -8169,6 +8133,23 @@
       548
      ]
     ]
+   ],
+   "mode": "door"
+  },
+  "f89dd9163ddb7d69452b1fdbc42ab45676893b3a87d943b3f1f45bb817f6e7c1": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_joined_stage",
+     1,
+     false,
+     5,
+     false,
+     true
+    ],
+    {}
    ],
    "mode": "door"
   },
@@ -8325,6 +8306,25 @@
       16
      ]
     ]
+   ],
+   "mode": "door"
+  },
+  "fccbcf371eb3a439e68c7924e1b3d984e49c1cfee5a3453e40e7da0598f330d0": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_stage",
+     4,
+     false,
+     3,
+     true,
+     false
+    ],
+    {
+     "ring_rate": true
+    }
    ],
    "mode": "door"
   },

@@ -1208,6 +1208,27 @@ def test_an_offline_hrrr_rerun_names_no_host_for_files_it_only_checks(
 # A finished folder's files are read once per re-run, never trusted stale
 # ---------------------------------------------------------------------------
 
+def test_fetch_digest_uses_the_native_reader_for_the_complete_payload(tmp_path, monkeypatch):
+    import hashlib
+    from gpuwm.io import npfiles
+
+    path = tmp_path / "records.grib2"
+    content = _stream(3, b"\x01\x1f") * 65537
+    path.write_bytes(content)
+    calls = []
+    native = npfiles.sha256_file
+
+    def observe(source):
+        calls.append(source)
+        return native(source)
+
+    monkeypatch.setattr(npfiles, "sha256_file", observe)
+    assert fetch.sha256_file(path) == hashlib.sha256(content).hexdigest()
+    assert calls == [path]
+    with pytest.raises(FileNotFoundError):
+        fetch.sha256_file(tmp_path / "absent.grib2")
+
+
 def test_an_existing_files_digest_is_read_once_and_never_outlives_its_bytes(
         tmp_path, monkeypatch):
     import os

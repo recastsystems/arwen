@@ -152,9 +152,9 @@ def generate(generator: Path, out: Path) -> dict:
         for stem, (fname, defines, keep, spec, notice) in ENTRIES.items():
             src = KDIR / fname
             pp = Path(tmp) / f"{stem}_pp.cu"
-            pp.write_text(preprocess(src, defines, keep), encoding="utf-8")
+            pp.write_text(preprocess(src, defines, keep), encoding="utf-8", newline="\n")
             sp = Path(tmp) / f"{stem}_spec.json"
-            sp.write_text(json.dumps({"kernels": spec}), encoding="utf-8")
+            sp.write_text(json.dumps({"kernels": spec}), encoding="utf-8", newline="\n")
             cmd = [str(generator), "--input", str(pp), "--all", "--spec", str(sp), "--out-dir", str(out),
                    "--scalar-type", "auto", "--stem", stem, "--source-label", f"gpuwm/core/kernels/{fname}",
                    "--source-sha256", sha256(src), "--notice", notice, "--strip-comments"]
@@ -166,11 +166,11 @@ def generate(generator: Path, out: Path) -> dict:
                 tl = fp32_taper(tl_path.read_text(encoding="utf-8").replace("typedef double real;", "typedef ad_scalar_t real;", 1))
                 tl = fast_tl_stress(tl)
                 ad = optimize_drag_ad(ad_path.read_text(encoding="utf-8"))
-                tl_path.write_text(fast_ngw(fast_psl(tl, tl=True), tl=True), encoding="utf-8")
-                ad_path.write_text(fast_ngw(fast_psl(ad, tl=False), tl=False), encoding="utf-8")
+                tl_path.write_text(fast_ngw(fast_psl(tl, tl=True), tl=True), encoding="utf-8", newline="\n")
+                ad_path.write_text(fast_ngw(fast_psl(ad, tl=False), tl=False), encoding="utf-8", newline="\n")
             manifest["entries"].append({"stem": stem, "forward": f"gpuwm/core/kernels/{fname}",
                                         "forward_sha256": sha256(src), "defines": defines, "kernels": list(keep)})
-    (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     return manifest
 
 

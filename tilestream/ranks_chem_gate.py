@@ -37,6 +37,8 @@ SETS = {
 SETS["dust-cumulus"] = dict(SETS["dust"], cu_physics=1)
 # Dust, sea salt and the ageing of black and organic carbon, whose emission comes from a yearly inventory.
 SETS["gocart"] = dict(SETS["dust"], chem_sets="gocart_primary", chem_sources="edgar-v81", seas_opt=1)
+# Sulfur species with a daily background in the prepared store.
+SETS["sulfur"] = dict(SETS["gocart"], chem_sets="gocart_simple", chem_sources="edgar-v81,cams-oxidants")
 # The gases of the CAMS set, which settle on the ground by Wesely's resistances.
 SETS["cams-aq"] = dict(chem_sets="cams_aq", chem_sources="cams-global,edgar-v81", chem_adv_opt=2, vertmix_onoff=1)
 
@@ -51,8 +53,49 @@ class ChemStatics(SyntheticFire):
     def __init__(self, directory, name):
         super().__init__(directory)
         self.name = name
+        self.balance_sea_layers = name == "sulfur"
         self.sea_in_the_north = bool(SETS[name].get("seas_opt"))
         self.attached = False
+
+    def boundary(self, state, other, cfg):
+        super().boundary(state, other, cfg)
+        if self.balance_sea_layers:
+            import cupy as cp
+            from gpuwm.core.constants import RVOVRD
+            from gpuwm.core.diagnostics import update_diagnostics
+
+            # The random acoustic fixture perturbs each interface height
+            # independently. At 49 levels this can make the lowest two
+            # interface pressures equal. Sea salt divides by that layer's
+            # air mass. Keep the random temperature and moisture fields,
+            # pin the surface and expand each layer by the moist EOS at
+            # base pressure before forming either lateral boundary.
+            for source in (state, other):
+                theta = source.prognostic_theta()
+                base = theta - source.theta_perturbation()
+                if not source.use_theta_m:
+                    theta *= 1 + np.float32(RVOVRD) * source.qv
+                thickness = source.phb[1:] - source.phb[:-1]
+                source.php[0] = 0
+                cp.cumsum(thickness * (theta / base - 1), axis=0, out=source.php[1:])
+                update_diagnostics(source)
+                sea = slice(cfg.ny // 2, None)
+                assert bool(cp.all(source.p[0, sea] > source.p[1, sea]))
+
+            for source in (state, other):
+                for row in source.chem.prescribed:
+                    # Different columns on either side of a seam catch an
+                    # oxidant field gathered from the wrong window.
+                    value = getattr(source, row.state_attr)
+                    scale = {"oh": 1.e-13, "h2o2": 1.e-9, "no3": 1.e-11}[row.sulfur_role]
+                    value[...] = np.float32(scale) * (1 + cp.arange(cfg.nx, dtype=cp.float32) / cfg.nx)
+
+    def store_bundle(self, state, cfg, boundaries, geo):
+        from gpuwm.core.chem_statics import attach_solar_geometry
+
+        if self.name == "sulfur":
+            attach_solar_geometry(state, geo.grid)
+        return super().store_bundle(state, cfg, boundaries, geo)
 
     def __call__(self, state, cfg):
         # The first call is the resident domain, before its cache is
@@ -117,7 +160,11 @@ class ChemStatics(SyntheticFire):
 def run(name="dust", *, devices=None, grid=(1, 2), mode="threads", nsteps=20,
         directory=None):
     from tilestream.ranks_gate import config, integrate
-    cfg = replace(config(nx=96, ny=80, nz=20, rung="mynn"), mp_physics=28, **SETS[name])
+    if name == "sulfur":
+        base = replace(config(nx=160, ny=140, nz=49, rung="mynn"), dx=3000., dy=3000.)
+    else:
+        base = config(nx=96, ny=80, nz=20, rung="mynn")
+    cfg = replace(base, mp_physics=28, **SETS[name])
     with TemporaryDirectory(prefix=f"rank-{name}-") as temp:
         out = Path(directory or temp)
         out.mkdir(parents=True, exist_ok=True)

@@ -261,9 +261,9 @@ def enabled(experiment) -> bool:
 
 
 def refuse_tree(domain_count: int, route: str) -> None:
-    """A heated nested or tree run is refused.
+    """Reject one shared window series on a tree.
 
-    The forcing heats one domain: a child's feedback would overwrite heated
+    A single series heats one domain: a child's feedback would overwrite heated
     parent cells, and the child itself would run unheated under a heated
     record."""
     if int(domain_count) > 1:
@@ -274,6 +274,79 @@ def refuse_tree(domain_count: int, route: str) -> None:
             "child would run unheated while the record says heated.  "
             "mp_tend_radar = 1 heats nests that stay in place: on gpuwm run --wrfinput every "
             "domain takes the tendency its own WRF input carries")
+
+
+def check_tree_heating(exp):
+    """A separate series per fixed grid is the explicit opt-in to heating a nest."""
+    if not enabled(exp) or len(exp.domains) < 2:
+        return
+    from gpuwm.experiment import delayed_domain_ids
+
+    if "{domain}" not in exp.radar_heating.windows:
+        refuse_tree(len(exp.domains), "nested forecast")
+    if (exp.relocation.enabled or delayed_domain_ids(exp)
+            or any(d.follow or d.spawn or d.retire or d.rearm for d in exp.domains)):
+        raise ForecastHeatingRefused(
+            f"{REFUSAL_LABEL}: windows are bound to fixed grids active from the start. "
+            "A moving or delayed nest would read columns or times from another grid.")
+
+
+def tree_heating(exp, bundles):
+    """Validate *all* the domains before building any tendency or allocating a card."""
+    if not enabled(exp):
+        return None
+    check_tree_heating(exp)
+    roots = {int(bundle.grid_id): bundle.bundle for bundle in bundles}
+    hooks = {}
+    for domain in exp.domains:
+        number = int(domain.grid_id)
+        if number not in roots:
+            raise ForecastHeatingRefused(f"{REFUSAL_LABEL}: missing prepared grid d{number:02d}")
+        windows = exp.radar_heating.windows.replace("{domain}", f"d{number:02d}")
+        hook = ForecastHeating(replace(exp.radar_heating, windows=windows),
+                               start_time=exp.start_time, prepared_root=roots[number])
+        hook.validate(domain.run)
+        hooks[number] = hook
+    return _TreeHeating(hooks, exp.feedback)
+
+
+class _TreeHeating:
+    """Each grid heats its own air. Usual feedback transfers the integrated child state once."""
+
+    def __init__(self, domains, feedback):
+        self.domains = domains
+        self.feedback = int(feedback)
+        self._active = []
+
+    def attach(self, model, nodes, steppers, *, restored_seconds):
+        if set(nodes) != set(self.domains):
+            raise ForecastHeatingRefused(f"{REFUSAL_LABEL}: the live grids differ from the prepared grids")
+        try:
+            for number, hook in self.domains.items():
+                hook.plan = resume_plan(hook.heating, restored_seconds)
+                self._active.append(hook)
+                hook.attach(model, nodes[number], steppers)
+        except BaseException:
+            self.detach()
+            if getattr(model, ROUTE_ATTRIBUTE, None) in self.domains.values():
+                delattr(model, ROUTE_ATTRIBUTE)
+            raise
+        setattr(model, ROUTE_ATTRIBUTE, self)
+
+    def detach(self):
+        while self._active:
+            self._active.pop().detach()
+
+    def require_applied(self):
+        for number, hook in self.domains.items():
+            try:
+                hook.require_applied()
+            except ForecastHeatingRefused as error:
+                raise ForecastHeatingRefused(f"d{number:02d}: {error}") from error
+
+    def receipt(self):
+        return {"schema": "gpuwm.forecast-heating-tree.v1", "feedback": self.feedback,
+                "domains": {f"d{number:02d}": hook.receipt() for number, hook in self.domains.items()}}
 
 
 def require_routed(model, experiment=None) -> None:
@@ -906,7 +979,7 @@ def attach_forecast_heating(model, node, exp, *, prepared_root, steppers=None,
 __all__ = [
     "BUILD_TRANSIENT_VOLUMES", "ForecastHeating", "ForecastHeatingRefused",
     "ROUTE_ATTRIBUTE", "SCHEMA", "add_execution_argument",
-    "apply_execution_options", "attach_forecast_heating",
+    "apply_execution_options", "attach_forecast_heating", "check_tree_heating", "tree_heating",
     "detach_table_from_config", "enabled", "preparation_binds",
     "split_experiment_text",
     "execution_argument", "execution_flags", "grid_for_prepared",

@@ -62,6 +62,17 @@ def source(rounding=None):
     return "\n".join([prefix, grid, args] + parts)
 
 
+@lru_cache(maxsize=1)
+def bins_source():
+    """The scalar launch alone, its first row a mass field like the others: the spectral bins come without theta."""
+    text = source()
+    text = text[:text.index(Path(__file__).with_name("kernels").joinpath("mixing_uv.cuh").read_text(encoding="utf-8"))]
+    first = "MassField f{fields.src[n],thb,xy,n==0,base3d};"
+    if text.count(first) != 1:
+        raise ValueError("the ordered scalar launch changed: its theta row is not where it was")
+    return text.replace(first, first.replace("n==0", "false"))
+
+
 def _kernel(name):
     return kernels.compile_diffusion_source(
         source(_w_rounding()), "gpuwm.core.mixing_ordered", _OPTIONS).get_function(name)
@@ -112,6 +123,15 @@ def launch_w(state, cfg, row):
     return True
 
 
+def launch_bins(state, cfg, kh, fields, outs):
+    """:func:`launch_scalars` for up to 32 mass fields without a theta row, into ``outs``."""
+    desc = np.zeros((2, 32), dtype=np.uint64)
+    for n, (field, out) in enumerate(zip(fields, outs)):
+        desc[:, n] = field.data.ptr, out.data.ptr
+    unit = kernels.compile_diffusion_source(bins_source(), "gpuwm.core.mixing_ordered.bins", _OPTIONS)
+    _launch_rows(state, cfg, unit.get_function("mix_scalars"), kh, desc, len(fields))
+
+
 def launch_scalars(state, cfg, rows):
     """Fluxes and divergence share one geometry evaluation across scalar rows."""
     if not rows or len(rows) > 32 or rows[0][5] != "smag_rth":
@@ -124,11 +144,14 @@ def launch_scalars(state, cfg, rows):
     for n, (field, _, _, _, _, slot, _) in enumerate(rows):
         desc[0, n] = field.data.ptr
         desc[1, n] = state.scratch(field.shape, slot).data.ptr
+    _launch_rows(state, cfg, _kernel("mix_scalars"), kh, desc, len(rows))
+    return True
+
+
+def _launch_rows(state, cfg, kernel, kh, desc, count):
     arg = desc.reshape(-1).view(np.dtype(("V", desc.nbytes)))
     z, y, x = kh.shape
     args, dims = _args(state, cfg)
     sx, sy, sz = _BLOCK
     grid = ((x-1)//(sx-1)+1, (y-1)//(sy-1)+1, (z-1)//(sz-2)+1)
-    _kernel("mix_scalars")(grid, _BLOCK, (*args, kh, state.thb, arg, np.int32(len(rows)),
-                                           np.int32(state.thb.ndim == 3), *dims))
-    return True
+    kernel(grid, _BLOCK, (*args, kh, state.thb, arg, np.int32(count), np.int32(state.thb.ndim == 3), *dims))

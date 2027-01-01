@@ -331,8 +331,10 @@ class WrfStochasticPattern:
                 spectral, self.spectrum, np.int32(nx), np.int32(ny),
                 np.float32(self.dx), np.float32(self.dy),
                 np.int32(1 if component == "u" else 2)))
+        from gpuwm.fourier_plans import plan_of
         # Independent 2D FFT calls keep transform plans independent of N.
-        field = cp.fft.ifft2(spectral, norm="forward").real.copy()
+        with plan_of(spectral):
+            field = cp.fft.ifft2(spectral, norm="forward").real.copy()
         cutoff = np.float32(self.config.stddev * self.config.cutoff_sigma)
         return cp.clip(field, -cutoff, cutoff, out=field)
 

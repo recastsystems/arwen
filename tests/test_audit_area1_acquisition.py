@@ -330,7 +330,7 @@ def test_c015_staged_chain_consumes_local_manifest_without_network(tmp_path, mon
     from gpuwm.experiment import RelocationConfig
     # One domain with no chem sets: the chain's chem fetch (f6fdd81d3d)
     # reads the first domain's run before it composes the preparation.
-    exp = SimpleNamespace(relocation=RelocationConfig(),
+    exp = SimpleNamespace(relocation=RelocationConfig(), projection=None,
                           domains=(SimpleNamespace(run=SimpleNamespace(chem_sets=None)),))
     with pytest.raises(Prepared):
         runplan._staged_chain(plan, exp=exp, config_path=config,

@@ -26,6 +26,10 @@ PREPARED_PROFILE_SIBLINGS = PROFILE_SIBLINGS[:1] + (
         "thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1",
         "tempo-mynn-mynn-ruc-rte-rrtmgp-v1",
     ),
+    (
+        "tempo-mynn-mynn-ruc-rte-rrtmgp-v1",
+        "nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1",
+    ),
 ) + PROFILE_SIBLINGS[1:] + (
     (
         "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",

@@ -1343,6 +1343,27 @@ def write_imported_wps(user_wps, output, toml_text) -> list[str]:
             + "; keep it beside the configuration, gpuwm go reads the geography from it)"]
 
 
+def grid_size_remedy(config_path, exp, wps):
+    """Catch hand-edited dimensions before reading or rebuilding other files."""
+    from gpuwm.fortran_namelist import parse_namelist
+    from gpuwm.starter_template import _command_path
+
+    if exp.projection is None or not wps.is_file():
+        return None
+    try:
+        grid = parse_namelist(wps).get("geogrid", {})
+    except ValueError:
+        # Leave syntax errors to the original namelist reader.
+        return None
+    # WPS counts both edges of the grid. Each dimension is one larger
+    # than the number of cells the configuration requests.
+    for domain, width, height in zip(exp.domains, grid.get("e_we", ()), grid.get("e_sn", ())):
+        if (width, height) != (domain.run.nx + 1, domain.run.ny + 1):
+            return (f"The grid size in {config_path.name} differs from {wps.name}.\n"
+                    f"gpuwm domain-sync {_command_path(config_path)}")
+    return None
+
+
 def configuration_wps_namelist(config_path, exp, *, raw, into=None):
     """The WPS namelist one run of ``config_path`` hands its preparation.
 
@@ -1384,6 +1405,9 @@ def configuration_wps_namelist(config_path, exp, *, raw, into=None):
     renew_imported_wps(config_path)
     beside = config_path.with_name(f"{config_path.stem}.namelist.wps")
     if beside.is_file():
+        remedy = grid_size_remedy(config_path, exp, beside)
+        if remedy:
+            raise ValueError(remedy)
         return beside
     fetch = raw.get("fetch") if isinstance(raw.get("fetch"), dict) else {}
     raw = _with_edge_cadence(raw)

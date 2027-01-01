@@ -29,22 +29,14 @@ OCEAN_ICE_SEEN = ContextVar("seaice_ocean_ice_seen", default=None)
 CHECKPOINT_ICE = ContextVar("seaice_checkpoint_ice", default=None)
 
 
-#: The model where a digital filter has started the physics of a domain again.  A two-way nest gives its outer domain
-#: the ice of its frozen lakes, also on cells that are land there, and the model takes them for ice on the sea.
-#: "as-it-is": it goes on there, as in every version so far.  Such a run cannot go in tiles or be carried on; both say so.
-#: "as-before-the-filter": it stays on or off as the domain had it, so the run is the same in tiles and carried on.
-#: This changes the forecast of the outer domain in such runs.
-ICE_MODEL_AFTER_THE_FILTER = "as-it-is"
-
-
 @contextmanager
 def behind_the_filter(fields):
-    """While a digital filter starts the physics again of a domain whose driver held ``fields``."""
-    if ICE_MODEL_AFTER_THE_FILTER == "as-it-is":
-        yield
-        return
-    if ICE_MODEL_AFTER_THE_FILTER != "as-before-the-filter":
-        raise ValueError(f"ICE_MODEL_AFTER_THE_FILTER is {ICE_MODEL_AFTER_THE_FILTER!r}")
+    """While a digital filter starts the physics again of a domain whose driver held ``fields``: the model stays on or off.
+
+    THE BREAKAGE THIS PREVENTS (up to 3.1.4): a two-way nest gives its outer domain the ice of its frozen lakes, also on
+    cells that are land there.  The filter took them for ice on the sea and switched the model on: 0 heat and moisture
+    flux in those cells, a run in tiles stopped, and a whole one could not be carried on.
+    """
     token = CHECKPOINT_ICE.set("ice_volume" in fields)
     try:
         yield
@@ -52,30 +44,12 @@ def behind_the_filter(fields):
         CHECKPOINT_ICE.reset(token)
 
 
-#: What both sentences below begin with, behind the name of the domain.
-_GIVEN = "sea ice on land cells, from the frozen lakes of its nest, and"
-
-
-def refuse_ice_from_the_filter(fields, store, grid_id):
-    """Stop a domain in tiles whose digital filter has just switched the model on, with ``fields`` a slab of it.
-
-    THE BREAKAGE THIS PREVENTS: the domain in main memory has no place for the model's arrays, and the run stopped with
-    "slab 0 produced carrier 'fields/ice_concentration_change' that slab 0 did not".
-    """
-    if "ice_volume" not in fields or "fields/ice_volume" in store:
-        return
-    from gpuwm.config import ConfigurationRefused
-    raise ConfigurationRefused(
-        f"the digital filter gave d{int(grid_id):02d} {_GIVEN} a domain in tiles cannot go on with it. "
-        "Run it whole (tiles off), or set dfi_opt = 0 or feedback = 0")
-
-
 def filtered_checkpoint_refusal(missing, extra, config):
     """Why a checkpoint written behind a digital filter holds the model where the resuming run does not, or None."""
     if missing or not extra or not set(extra) <= COLD_SEEDED or not int((config or {}).get("dfi_opt", 0) or 0):
         return None
-    return (f"the digital filter gave this domain {_GIVEN} its checkpoint holds the sea-ice model for them, which a run that "
-            "is carried on starts without. Run it from its start to its end in one piece, or set dfi_opt = 0 or feedback = 0")
+    return ("the digital filter of an older version gave this domain sea ice on land cells, from the frozen lakes of its nest, "
+            "and its checkpoint holds the sea-ice model for them, which this version leaves off there. Start the run again")
 
 
 class PartsDiffer(RuntimeError):

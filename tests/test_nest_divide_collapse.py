@@ -210,10 +210,11 @@ def test_cfl_snapshot_is_rescaled_once_and_each_controller_is_queried_once(
         expected[gid] = ctl.next_dt(max_vert_cfl=vert * 2,
                                     max_horiz_cfl=horiz * 2)
 
-    def record(self, *, max_vert_cfl, max_horiz_cfl):
+    def record(self, *, max_vert_cfl, max_horiz_cfl, jet_cfl):
+        assert jet_cfl == 0.0
         calls.append((gids[id(self)], max_vert_cfl, max_horiz_cfl))
         return original(self, max_vert_cfl=max_vert_cfl,
-                        max_horiz_cfl=max_horiz_cfl)
+                        max_horiz_cfl=max_horiz_cfl, jet_cfl=jet_cfl)
 
     monkeypatch.setattr(AdaptiveTimestepController, "next_dt", record)
     clocks = {gid: model.node(gid).clock for gid in drv.order}

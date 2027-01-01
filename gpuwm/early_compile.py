@@ -248,10 +248,12 @@ class Preview:
                         self.jobs[key] = job
                         self.stats["submitted"] += 1
                         self.stats.setdefault("first_submit_s", round(time.monotonic()-self.origin, 6))
-                        if self.bound is None:
-                            continue
-                        future = self._publish(plan, key, job)
-                    job.add_done_callback(future.completed)
+                        future = None if self.bound is None else self._publish(plan, key, job)
+                    if future is not None:
+                        job.add_done_callback(future.completed)
+                    if self.stats["submitted"] == 1:
+                        from gpuwm.kernel_images import announce_compile
+                        announce_compile([shape[0]])
             except Exception:
                 self.stats["errors"] += 1
 

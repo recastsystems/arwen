@@ -5159,6 +5159,8 @@ fn main() -> ExitCode {
     }
     keep_freed_memory();
     install_rayon_worker_stack();
+    // The storms of a forecast (`gpuwm hunt`): no map is drawn.
+    if let Some(code) = rw_storms::door() { return code }
     if rustwx_core::timings::on() {
         wrf_core::timings::watch(|kind, name| Box::new(rustwx_core::timings::span(kind, name)));
     }

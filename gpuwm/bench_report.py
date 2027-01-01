@@ -59,14 +59,14 @@ def _load_json(path: Path | None) -> Any:
     if path is None or path.stat().st_size > _SMALL_JSON_BYTES:
         return None
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:
     records = []
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(errors="replace", encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -214,7 +214,7 @@ def _launch_to_done(run: Path, log: Path | None) -> dict[str, Any] | None:
         if path is None or not path.is_file():
             continue
         m = None
-        for m in _LAUNCH_TO_DONE.finditer(path.read_text(errors="replace")):
+        for m in _LAUNCH_TO_DONE.finditer(path.read_text(errors="replace", encoding="utf-8")):
             pass
         if m is not None:
             return {"seconds": int(m.group(1)) * 60 + int(m.group(2)), "file": str(path),

@@ -241,7 +241,7 @@ def run_ideal(config, *, sounding, input_directory, outdir, namelist=False,
                "native_input_metadata": parsed["_metadata"],
                "prepared_only": prepare_only, "completed": False, "restarted": restart is not None}
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / "prepared-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    (outdir / "prepared-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     if prepare_only:
         return receipt
     if restart is not None:
@@ -277,8 +277,9 @@ def run_ideal(config, *, sounding, input_directory, outdir, namelist=False,
         for name, value in frame.items():
             if not bool(cp.isfinite(cp.asarray(value)).all().item()):
                 raise FloatingPointError(f"nonfinite ideal output {name} at {clock.elapsed_seconds}s")
+        from gpuwm.filesystem_paths import time_in_name
         valid = _timestamp(start, clock.elapsed_seconds)
-        output = outdir / f"wrfout_d{cfg.grid_id:02d}_{valid}"
+        output = outdir / f"wrfout_d{cfg.grid_id:02d}_{time_in_name(valid)}"
         with WrfoutWriter(output, nx=cfg.nx, ny=cfg.ny, nz=cfg.nz,
                           dx=cfg.dx, dy=cfg.dy, global_attrs=attrs,
                           title="Coupled SFIRE ideal", field_schema=frame,
@@ -307,8 +308,8 @@ def run_ideal(config, *, sounding, input_directory, outdir, namelist=False,
                    health=health, fire=driver.fire.metadata(),
                    histories_sha256=histories, checkpoints_sha256=checkpoints,
                    device=cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["name"].decode())
-    (outdir / "run-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    (outdir / "run.done").write_text("0\n")
+    (outdir / "run-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    (outdir / "run.done").write_text("0\n", encoding="utf-8")
     return receipt
 
 

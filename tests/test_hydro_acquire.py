@@ -156,6 +156,22 @@ def test_unpacking_starts_no_more_helpers_than_archives_or_processors(tmp_path, 
     monkeypatch.setattr(acquire.os, "cpu_count", lambda: 224)
     monkeypatch.setattr(cpu_backend, "available_cpu_count", lambda: processors)
     monkeypatch.setattr(acquire, "ProcessPoolExecutor", Pool)
+    assert acquire._unpack_archives(tmp_path, []) == ([], 0)
     (tmp_path / "there").write_text("x")
-    acquire._unpack_archives(tmp_path, [{"archive": f"{n}.zip", "extracted": f"out{n}", "local": "there"} for n in range(3)])
+    archives = [{"archive": f"{n}.zip", "extracted": f"out{n}", "local": "there",
+                 "url": f"https://example.invalid/{n}.zip"} for n in (0, 1, 2, 2)]
+    monkeypatch.setattr(acquire, "_archive_jobs", lambda *_: archives)
+    monkeypatch.setattr(acquire, "land_cells", lambda *_: ({}, {}))
+    monkeypatch.setattr(acquire, "_dem_tiles", lambda *_: [])
+    monkeypatch.setattr(acquire, "_tiles", lambda *_: [])
+    monkeypatch.setattr(acquire, "_geog_soilcomp", lambda *_: tmp_path)
+    monkeypatch.setattr(acquire, "_download", lambda *args, **kwargs: ("cached", 0))
+    monkeypatch.setattr(acquire, "WORKERS", 1)
+    params = json.loads(acquire.params_table_path().read_text(encoding="utf-8"))
+    recipe = {name: {"source": next(iter(params[name + "_sources"])), "dir": "{data_root}"}
+              for name in ("dem", "land_cover", "soil")}
+    _, receipt = acquire.acquire(footprint=dict(west=-90., south=29., east=-89., north=30.),
+                                 data_root=tmp_path, builder_exe=None, builder_row="auto", recipe=recipe)
     assert started == [helpers]
+    assert len(receipt["unpack"]) == 3
+    assert receipt["unpack_parallelism"] == f"{helpers} archive processes"

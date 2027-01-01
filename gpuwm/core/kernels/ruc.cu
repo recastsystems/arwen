@@ -1971,6 +1971,18 @@ real ruc_qsn_lookup(real tn, const real* __restrict__ table)
 }
 
 
+#ifdef GPUWM_RUC_SNOW_PARTS
+// The vapour one part of a cell with patchy snow holds at the cell's temperature (gpuwm.core.ruc_tier.snow_parts): what its own
+// solve gives there, the share h of saturation and the air's for the rest, at most saturation.
+__device__ __forceinline__ real ruc_part_vapour(real tn, real qvatm, real h, real pp, const real* __restrict__ tbq) {
+    real entry = ruc_qsn_lookup(tn, tbq);
+#ifdef GPUWM_RUC_GROUND_VAPOUR
+    entry = ruc_vapour_entry(entry, pp);
+#endif /* GPUWM_RUC_GROUND_VAPOUR */
+    const real saturated = entry / pp;
+    return fminf(saturated, qvatm * (1.0f - h) + h * saturated);
+}
+#endif /* GPUWM_RUC_SNOW_PARTS */
 // One thread evaluates one module_sf_ruclsm.F:2202-2225 qsn lookup.
 extern "C" __global__
 void ruc_qsn(
@@ -4694,6 +4706,9 @@ void ruc_snow_temperature_step(
     real snoh = zero;
     real ett1 = zero;
     real epot = -__fmul_rn(qkms, __fsub_rn(qvatm, qgold));
+#ifdef GPUWM_RUC_SNOW_PARTS
+    if (!GPUWM_RUC_SNOW_V461 && mosaic_a[column]) qgold = ruc_part_vapour(soilt, qvatm, one, __fmul_rn(patm, thousand), tbq);
+#endif /* GPUWM_RUC_SNOW_PARTS */
     real rhcs = cap[column];
     real h = one;
     real trans = __fdiv_rn(
@@ -4706,6 +4721,10 @@ void ruc_snow_temperature_step(
     real snow_ras = __fmul_rn(ras, umveg);
     if (mosaic_a[column]) snow_ras = __fmul_rn(snow_ras, cover_a[column]);
 #endif /* GPUWM_RUC_SNOW_BOOKS */
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+    // The pack is water per m2 of the cell; what melts is per m2 of snow, with the heat that comes in there.
+    real snow_share = mosaic_a[column] && cover_a[column] > zero ? cover_a[column] : one;
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
     real d1 = cotso[RUC_NZS_M2];
     real d2 = rhtso[RUC_NZS_M2];
     real tn = soilt;
@@ -5007,6 +5026,9 @@ void ruc_snow_temperature_step(
                 real available = __fsub_rn(
                     __fdiv_rn(snwepr, delt),
                     __fmul_rn(__fmul_rn(beta, epot), ras));
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+                available = __fdiv_rn(available, snow_share);
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
                 smelt = fminf(smelt, available);
                 smelt = fmaxf(zero, smelt);
                 real limit = __fmul_rn(5.6e-8f, meltfactor);
@@ -5022,13 +5044,21 @@ void ruc_snow_temperature_step(
                     rsm = zero;
                 }
                 smelt = fmaxf(zero, __fsub_rn(smelt, __fdiv_rn(rsm, delt)));
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+                rsm = __fmul_rn(rsm, snow_share);
+                real of_cell = __fmul_rn(smelt, snow_share);
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
                 snwe = fmaxf(
                     zero,
                     __fsub_rn(
                         snwepr,
                         __fmul_rn(
                             __fadd_rn(
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+                                of_cell,
+#else /* GPUWM_RUC_SNOW_MELT_SHARE */
                                 smelt,
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
                                 __fmul_rn(__fmul_rn(beta, epot), ras)),
                             delt)));
             }
@@ -5067,6 +5097,9 @@ void ruc_snow_temperature_step(
                     __fsub_rn(
                         __fdiv_rn(snwepr, delt),
                         __fmul_rn(__fmul_rn(beta, epot), ras)));
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+                rr = __fdiv_rn(rr, snow_share);
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
                 if (smelt > rr) {
                     smelt = fminf(smelt, rr);
                     snwe = zero;
@@ -5086,6 +5119,10 @@ void ruc_snow_temperature_step(
                         zero, __fsub_rn(smelt, __fdiv_rn(rsm, delt)));
                 }
             }
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+            rsm = __fmul_rn(rsm, snow_share);
+            real of_cell = __fmul_rn(smelt, snow_share);
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
             if (snwe > zero) {
                 snwe = fmaxf(
                     zero,
@@ -5093,7 +5130,11 @@ void ruc_snow_temperature_step(
                         snwepr,
                         __fmul_rn(
                             __fadd_rn(
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+                                of_cell,
+#else /* GPUWM_RUC_SNOW_MELT_SHARE */
                                 smelt,
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
                                 __fmul_rn(__fmul_rn(beta, epot), ras)),
                             delt)));
             }
@@ -5222,8 +5263,13 @@ void ruc_snow_temperature_step(
             smeltg = fminf(smeltg, 5.8e-9f);
         }
         real rr = __fdiv_rn(snwe, delt);
+#ifdef GPUWM_RUC_SNOW_MELT_SHARE
+        smeltg = fminf(smeltg, __fdiv_rn(rr, snow_share));
+        snwe = fmaxf(zero, __fsub_rn(snwe, __fmul_rn(__fmul_rn(smeltg, snow_share), delt)));
+#else /* GPUWM_RUC_SNOW_MELT_SHARE */
         smeltg = fminf(smeltg, rr);
         snwe = fmaxf(zero, __fsub_rn(snwe, __fmul_rn(smeltg, delt)));
+#endif /* GPUWM_RUC_SNOW_MELT_SHARE */
         snhei = __fdiv_rn(__fmul_rn(snwe, thousand), rhosn);
         // The branch keeps the bottom melt water out of smelt.
 #ifdef GPUWM_RUC_SNOW_BOOKS

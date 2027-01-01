@@ -19,9 +19,8 @@ use support::Scratch;
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 360;
 
-/// An instantaneous surface DSWRF message at `hour`.
-fn flux_message(hour: u32, value: f64) -> MessageBuilder {
-    let grid = GridDefinition {
+fn regular_grid() -> GridDefinition {
+    GridDefinition {
         template: 0,
         nx: stored_plane_fixture::NX as u32,
         ny: stored_plane_fixture::NY as u32,
@@ -33,11 +32,15 @@ fn flux_message(hour: u32, value: f64) -> MessageBuilder {
         dy: 0.05,
         scan_mode: 0x40,
         ..Default::default()
-    };
+    }
+}
+
+/// An instantaneous surface DSWRF message at `hour`.
+fn flux_message(hour: u32, value: f64) -> MessageBuilder {
     MessageBuilder::new(0, vec![value; stored_plane_fixture::NX * stored_plane_fixture::NY])
         .center(7, 0)
         .reference_time(NaiveDate::from_ymd_opt(2026, 8, 19).unwrap().and_hms_opt(0, 0, 0).unwrap())
-        .grid(grid)
+        .grid(regular_grid())
         .product(ProductDefinition {
             template: 0,
             parameter_category: 4,
@@ -334,4 +337,119 @@ fn a_strip_carries_a_long_licence_credit_to_its_last_word() {
     let (first, second) = (strip("credit-a", "2025"), strip("credit-b", "2026"));
     assert_eq!(first.dimensions(), second.dimensions());
     assert!(first != second, "the last word of the credit is not on the picture");
+}
+
+/// One geographic box frames the run, reference and difference. The
+/// numerical comparison still uses every cell on the native grid.
+#[test]
+fn comparison_bounds_frame_each_map_without_cropping_the_grid_match() {
+    let scratch = Scratch::new("rw-compare-panels", "bounds");
+    let refs = reference_dir(&scratch.0);
+    let run = frame(&scratch.0, "a", 3600, 535.0);
+    let bounds = "-98.1,-97.8,36.1,36.7";
+    let expected = serde_json::json!([-98.1, -97.8, 36.1, 36.7]);
+    let draw = |tag: &str, zoom: bool, strip: bool| {
+        let mut args = base(&scratch.0, tag);
+        if strip {
+            let at = args.iter().position(|arg| arg == "--width").unwrap();
+            args.drain(at..at + 4);
+            args.push("--strip".into());
+        }
+        args.extend(["--reference", "hrrr", "--reference-dir", refs.to_str().unwrap()].map(String::from));
+        if zoom {
+            args.extend(["--bounds", bounds].map(String::from));
+        }
+        args.push(run.to_str().unwrap().to_string());
+        let path = rendered(&rw_compare(&args));
+        let data = std::fs::read(path.with_extension("json")).unwrap();
+        (image::open(path).unwrap().to_rgba8(), serde_json::from_slice::<Value>(&data).unwrap())
+    };
+
+    let (zoom, record) = draw("zoom", true, false);
+    let (full, original) = draw("full", false, false);
+    assert!(original.get("bounds").is_none());
+    assert_eq!(record["bounds"], expected);
+    assert_eq!(record["difference"], original["difference"]);
+    assert_eq!(record["difference"]["points"], stored_plane_fixture::NX * stored_plane_fixture::NY);
+    assert_eq!(zoom.width(), full.width(), "titles must not trim a sheet's panel widths");
+    for column in 0..3 {
+        let before = bottom(&panel(&full, 1, 0, column), HEIGHT);
+        let after = bottom(&panel(&zoom, 1, 0, column), HEIGHT);
+        assert!(before != after, "panel {column} ignored --bounds");
+    }
+    let (_, strip) = draw("strip", true, true);
+    let maps = strip["maps"].as_array().unwrap();
+    assert_eq!(maps.len(), 2);
+    for map in maps {
+        let geo = &map["georeference"];
+        assert_eq!(geo["geographic_bounds"], expected);
+        assert_eq!(geo["extent"], maps[0]["georeference"]["extent"]);
+        let rect = &geo["plot_rect_px"];
+        assert!(rect["height"].as_u64().unwrap() > rect["width"].as_u64().unwrap());
+    }
+}
+
+#[test]
+fn comparison_bounds_are_advertised_and_checked_before_opening_inputs() {
+    let listing = rw_compare(&["--list-products".into()]);
+    assert!(String::from_utf8_lossy(&listing.stdout).lines().any(|line| line == "OPTION\t--bounds\tW,E,S,N"));
+    for text in ["0,1,2", "0,1,,2,3", "1,NaN,2,3", "1,1,2,3", "0,1,3,2", "0,1,-91,3"] {
+        let error = rw_compare(&["--bounds".into(), text.into()]);
+        assert_eq!(error.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&error.stderr);
+        assert!(message.contains("--bounds") && message.contains(text), "{message}");
+    }
+}
+
+#[test]
+fn composite_pairs_by_estimated_echo_time_and_keeps_the_mosaic_stamp() {
+    let scratch = Scratch::new("rw-mosaic", "clock");
+    let frame = stored_plane_fixture::write_with_surface_planes(&scratch.0, &[("REFC", "dBZ", 35.)]);
+    let refs = scratch.0.join("mosaics");
+    std::fs::create_dir(&refs).unwrap();
+    let write = |minute, second, value| {
+        let stamp = NaiveDate::from_ymd_opt(2026, 8, 19).unwrap().and_hms_opt(0, minute, second).unwrap();
+        let message = MessageBuilder::new(209, vec![value; stored_plane_fixture::NX * stored_plane_fixture::NY])
+            .center(161, 0)
+            .reference_time(stamp)
+            .grid(regular_grid())
+            .product(ProductDefinition {
+                template: 0,
+                parameter_category: 10,
+                parameter_number: 0,
+                time_range_unit: 1,
+                forecast_time: 0,
+                level_type: 102,
+                level_value: 500.0,
+                ..Default::default()
+            })
+            .packing(PackingMethod::Simple { bits_per_value: 16 });
+        let name = format!("MRMS_MergedReflectivityQCComposite_00.50_{}.grib2", stamp.format("%Y%m%d-%H%M%S"));
+        std::fs::write(refs.join(&name), Grib2Writer::new().add_message(message).to_bytes().unwrap()).unwrap();
+        name
+    };
+    let earlier = write(0, 0, 10.);
+    let nearest = write(4, 0, 35.);
+    write(6, 0, 60.);
+    let mut args = base(&scratch.0, "refc");
+    *args.iter_mut().find(|s| s.as_str() == "swdown").unwrap() = "refc".into();
+    args.extend(["--reference", "mrms", "--reference-dir", refs.to_str().unwrap(), frame.to_str().unwrap()].map(String::from));
+    let output = rw_compare(&args);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    let png = stdout.lines().find(|line| line.starts_with("RENDERED\trefc\t")).unwrap().split('\t').last().unwrap();
+    let sheet: Value = serde_json::from_slice(&std::fs::read(Path::new(png).with_extension("json")).unwrap()).unwrap();
+    let receipt = &sheet["references"][0];
+    assert_eq!(receipt["file"], nearest);
+    assert_eq!(receipt["file_valid"], "2026-08-19T00:04:00+00:00");
+    assert_eq!(receipt["estimated_age_seconds"], 250);
+    assert_eq!(receipt["valid"], "2026-08-18T23:59:50+00:00");
+    assert_eq!(receipt["offset_seconds"], -10);
+
+    // An explicit source must pass the same GRIB header time check as an archive lookup.
+    args.truncate(args.len() - 3);
+    args.extend(["--reference-file", refs.join(earlier).to_str().unwrap(), frame.to_str().unwrap()].map(String::from));
+    let stale = rw_compare(&args);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("required observation time"));
 }

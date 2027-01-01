@@ -989,6 +989,9 @@ def test_a_bridge_that_predates_the_contract_is_missing_not_ok(
                      # tools/rustwx and resolves through GPUWM_SOUNDINGS
                      # (gpuwm.soundings.find_binary), likewise.
                      "rw_soundings",
+                     # The storm door of the renderer (gpuwm hunt); the renderer
+                     # resolves through gpuwm.rustwx's own ladder.
+                     "rw_wrfbatch",
                      # Hydro consumers resolve from their own workspaces.
                      "nextgen_hydrofabric", "arwen_nextgen_forcing",
                      "rw_nextgen_verify",
@@ -1734,7 +1737,7 @@ def _assert_the_paste_composes(remedies, *, windows):
     return clones
 
 
-def _pin_a_bundle(tmp_path, platform="linux-x86_64"):
+def _pin_a_bundle(tmp_path, platform):
     """A pins document whose numbers come from bytes on this disk.
 
     doctor only reads the platform and the download size out of it, but
@@ -1788,10 +1791,11 @@ def _set_staging(monkeypatch, tmp_path, *, available):
     if not available:
         monkeypatch.setattr(bridge_assets, "host_platform", lambda: None)
         return None
-    pins = _pin_a_bundle(tmp_path)
+    # The shell is varied independently. The executable names follow the host.
+    platform = "win-x86_64" if os.name == "nt" else "linux-x86_64"
+    pins = _pin_a_bundle(tmp_path, platform)
     monkeypatch.setattr(bridge_assets, "load_pins", lambda path=None: pins)
-    monkeypatch.setattr(bridge_assets, "host_platform",
-                        lambda: "linux-x86_64")
+    monkeypatch.setattr(bridge_assets, "host_platform", lambda: platform)
     return pins
 
 
@@ -2187,7 +2191,7 @@ def test_the_pip_remedy_names_the_native_package_first(
     assert "git clone" in remedy and "cargo build" in remedy, (
         "the source route must still be printed; it is the only one on "
         "a platform with no bundle")
-    bundle = pins.bundle_for("linux-x86_64")
+    bundle, = pins.platforms.values()
     assert f"{bundle.bytes / (1024 * 1024):.0f} MiB" in remedy, (
         "the offer should say how large the download is")
     assert str(bridges.default_bridge_dir()) in remedy

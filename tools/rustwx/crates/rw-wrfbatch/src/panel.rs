@@ -132,6 +132,17 @@ pub fn render_panel_with_unobserved_bounds(
     render_panel_impl(request,unobserved,None,false,Some(bounds),Vec::new()).map(|(path,_)|path)
 }
 
+/// A bounded comparison panel on its full canvas. Saving it as a standalone
+/// viewport PNG first would trim its margins to its own title and colour bar.
+/// Even a one-pixel difference in widths breaks lossless sheet composition.
+pub fn bounded_sheet_panel(
+    request: PanelRequest<'_>, unobserved: Option<&[bool]>,
+    bounds: (f64, f64, f64, f64),
+) -> Result<rustwx_render::RgbaImage, String> {
+    let (map, _) = map_request(request, unobserved, None, false, Some(bounds), Vec::new(), None)?;
+    rustwx_render::render_image(&map).map_err(|error| format!("draw bounded panel: {error}"))
+}
+
 /// A geographic context raster shares the numeric field's exact fine grid.
 /// The numeric values and legend remain available to the normal render path.
 /// Returns the panel's map transform with the path, so the caller folds it
@@ -189,7 +200,15 @@ pub fn planned_aspect(
 pub fn sheet_member(
     request: PanelRequest<'_>, unobserved: Option<&[bool]>, member: rustwx_render::CanvasPlan,
 ) -> Result<MapRenderRequest, String> {
-    map_request(request, unobserved, None, false, None, Vec::new(), Some(member)).map(|(request, _)| request)
+    sheet_member_in_frame(request, unobserved, member, None)
+}
+
+/// A strip cell uses the same requested map frame as the strip's aspect calculation.
+pub fn sheet_member_in_frame(
+    request: PanelRequest<'_>, unobserved: Option<&[bool]>, member: rustwx_render::CanvasPlan,
+    bounds: Option<(f64, f64, f64, f64)>,
+) -> Result<MapRenderRequest, String> {
+    map_request(request, unobserved, None, false, bounds, Vec::new(), Some(member)).map(|(request, _)| request)
 }
 
 /// The map of one panel ready for the renderer, for a caller that keeps it: the ground, the lines and the place of every

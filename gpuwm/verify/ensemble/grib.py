@@ -87,10 +87,10 @@ def decode_many(messages: list) -> list:
         src.write_bytes(b"".join(messages))
         out = Path(tmp) / "out"
         proc = subprocess.run([dump_binary(), str(src), str(out), *map(str, range(len(messages)))],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(f"grib2_dump: {proc.stderr.strip()[:300]}")
-        lines = (out / "metadata.tsv").read_text().splitlines()
+        lines = (out / "metadata.tsv").read_text(encoding="utf-8").splitlines()
         head = lines[0].split("\t")
         result = []
         for line in lines[1:]:

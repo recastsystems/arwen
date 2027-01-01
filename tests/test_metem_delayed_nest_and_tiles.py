@@ -17,12 +17,15 @@ i/j_parent_start 36/31); no file is decoded and no card is opened.
 
 from __future__ import annotations
 
+import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from gpuwm import metem_door
+from conftest import requires_cupy
 
 LAYOUT = {
     1: dict(nx=120, ny=100, GRID_ID=1.0, PARENT_ID=1.0, I_PARENT_START=1.0, J_PARENT_START=1.0,
@@ -82,7 +85,6 @@ NAMELIST = """&time_control
 
 def _one_domain(text):
     """The namelist cut to d01's column (max_dom = 1 refuses a second value)."""
-    import re
     out = []
     for line in text.splitlines():
         if "=" in line and "," in line and not line.strip().startswith("&"):
@@ -96,6 +98,12 @@ def _one_domain(text):
     return "\n".join(out) + "\n"
 
 
+def _met_em_name(gid, hour):
+    # WPS nocolons on Windows, the usual metgrid spelling elsewhere.
+    sep = "_" if sys.platform == "win32" else ":"
+    return f"met_em.d{gid:02d}.2026-03-02_{hour}{sep}00{sep}00.nc"
+
+
 def _case(tmp_path, monkeypatch, *, d02_hour=15, stream=2, d02_files=("15",), max_dom=2,
           d01_files=("12", "15", "18")):
     directory = tmp_path / "metgrid"
@@ -105,10 +113,10 @@ def _case(tmp_path, monkeypatch, *, d02_hour=15, stream=2, d02_files=("15",), ma
         text = _one_domain(text)
     (directory / "namelist.input").write_text(text, encoding="utf-8")
     for hour in d01_files:
-        (directory / f"met_em.d01.2026-03-02_{hour}:00:00.nc").write_bytes(b"")
+        (directory / _met_em_name(1, hour)).write_bytes(b"")
     if max_dom > 1:
         for hour in d02_files:
-            (directory / f"met_em.d02.2026-03-02_{hour}:00:00.nc").write_bytes(b"")
+            (directory / _met_em_name(2, hour)).write_bytes(b"")
 
     def metadata(path):
         gid = int(path.name.split(".")[1][1:])
@@ -149,6 +157,7 @@ def test_a_met_em_run_takes_the_scheme_versions_it_is_asked_for(tmp_path, monkey
         metem_door.resolve_metem_run(directory)
 
 
+@requires_cupy
 def test_the_release_reaches_the_met_em_run_its_worker_and_its_check(tmp_path, monkeypatch, capsys):
     from gpuwm import cli, metem_forecast
     asked = []
@@ -201,7 +210,7 @@ def test_a_delayed_stream_2_nest_is_accepted_and_born_from_its_parent(tmp_path, 
     (nest,) = run.delayed_nests
     assert (nest.grid_id, nest.parent_id, nest.birth) == (2, 1, metem_door.NEST_BIRTH_PARENT)
     assert "born from d01's state" in nest.sentence(exp.start_time)
-    assert run.paths[2][0].name == "met_em.d02.2026-03-02_15:00:00.nc"
+    assert run.paths[2][0].name == _met_em_name(2, "15")
     # The importer's "own analysis" sentence does not describe this door's
     # run: the key is booked as honoured instead.
     assert not [item for item in run.substitution_report.substitutions
@@ -213,7 +222,6 @@ def test_a_delayed_stream_2_nest_is_accepted_and_born_from_its_parent(tmp_path, 
 def test_a_column_with_both_kinds_of_nest_books_them_apart(tmp_path):
     # d02 starts with d01 and d03 an hour later, every entry 2: a common WRF
     # namelist.  One sentence for both would record two sources for d03.
-    import re
     import tomllib
     from gpuwm.experiment import build_experiment
     from gpuwm.namelist_import import import_namelists
@@ -280,7 +288,7 @@ def test_met_em_files_before_the_nest_start_are_left_out(tmp_path, monkeypatch):
     # What a second metgrid run in the same directory leaves behind.
     directory = _case(tmp_path, monkeypatch, d02_files=("12", "15"))
     run = metem_door.resolve_metem_run(directory)
-    assert [path.name for path in run.paths[2]] == ["met_em.d02.2026-03-02_15:00:00.nc"]
+    assert [path.name for path in run.paths[2]] == [_met_em_name(2, "15")]
 
 
 def test_a_delayed_nest_whose_met_em_is_missing_at_its_start_is_refused_by_file(
@@ -290,7 +298,7 @@ def test_a_delayed_nest_whose_met_em_is_missing_at_its_start_is_refused_by_file(
     with pytest.raises(ValueError) as refused:
         metem_door.resolve_metem_run(directory)
     message = str(refused.value)
-    assert "met_em.d02.2026-03-02_13:00:00.nc" in message
+    assert _met_em_name(2, "13") in message
     assert "which is not there" in message
     assert "2026-03-02_15:00:00" in message
     assert "per-domain start mismatch" not in message
@@ -300,7 +308,7 @@ def test_a_delayed_nest_with_met_em_only_at_the_root_start_is_refused_by_file(
         tmp_path, monkeypatch):
     # case2d/nest2late: d02 met_em at 12Z, d02 start_* 13Z.
     directory = _case(tmp_path, monkeypatch, d02_hour=13, d02_files=("12",))
-    with pytest.raises(ValueError, match=r"met_em\.d02\.2026-03-02_13:00:00\.nc"):
+    with pytest.raises(ValueError, match=re.escape(_met_em_name(2, "13"))):
         metem_door.resolve_metem_run(directory)
 
 
@@ -310,7 +318,7 @@ def test_a_delayed_stream_0_nest_starts_from_its_own_met_em(tmp_path, monkeypatc
     assert run.experiment.domain_start_time(2).isoformat() == "2026-03-02T15:00:00"
     (nest,) = run.delayed_nests
     assert nest.birth == metem_door.NEST_BIRTH_OWN_INPUT
-    assert run.paths[2][0].name == "met_em.d02.2026-03-02_15:00:00.nc"
+    assert run.paths[2][0].name == _met_em_name(2, "15")
 
 
 def test_a_concurrent_nest_is_unchanged(tmp_path, monkeypatch):
@@ -406,7 +414,8 @@ def test_a_late_nest_is_asked_whether_the_nest_around_it_has_moved(tmp_path, mon
 
 def test_the_root_still_needs_met_em_at_its_own_start(tmp_path, monkeypatch):
     directory = _case(tmp_path, monkeypatch, d01_files=("15", "18"))
-    with pytest.raises(ValueError, match=r"needs .*met_em\.d01\.2026-03-02_12:00:00\.nc, which is not there"):
+    missing = re.escape(_met_em_name(1, "12"))
+    with pytest.raises(ValueError, match=rf"needs .*{missing}, which is not there"):
         metem_door.resolve_metem_run(directory)
 
 
@@ -438,7 +447,7 @@ def test_the_met_em_time_a_run_needs_and_lacks_is_named(tmp_path, monkeypatch, f
     with pytest.raises(ValueError) as refused:
         metem_door.resolve_metem_run(directory)
     message = str(refused.value)
-    assert f"{directory / f'met_em.d01.2026-03-02_{missing}:00:00.nc'}, which is not there" in message
+    assert f"{directory / _met_em_name(1, missing)}, which is not there" in message
     assert "interval_seconds = 10800" in message and "Run metgrid.exe for that time" in message
 
 
@@ -446,7 +455,8 @@ def test_a_missing_met_em_is_spelled_as_the_files_beside_it(tmp_path, monkeypatc
     # nocolons = .true., the only spelling a Windows folder can hold.
     directory = _case(tmp_path, monkeypatch, d02_hour=15, d02_files=("12", "15"), d01_files=("12",))
     for path in directory.glob("met_em.*"):
-        path.rename(path.with_name(path.name.replace(":", "_")))
+        if ":" in path.name:
+            path.rename(path.with_name(path.name.replace(":", "_")))
     with pytest.raises(ValueError, match=r"needs .*met_em\.d01\.2026-03-02_15_00_00\.nc, which"):
         metem_door.resolve_metem_run(directory)
     (directory / "met_em.d02.2026-03-02_15_00_00.nc").unlink()

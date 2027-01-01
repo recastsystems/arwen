@@ -125,7 +125,7 @@ def _verify(spec, path, *, explicit_input=False):
     """A longer forecast or a spatial superset is reusable after identity checks."""
     from gpuwm.earth2_run import resolve_model
     path = Path(path).resolve()
-    receipt = json.loads(path.read_text())
+    receipt = json.loads(path.read_text(encoding="utf-8"))
     if receipt.get("schema") not in ("gpuwm-earth2-fetch-v1", "gpuwm-earth2-fetch-v2"):
         raise ValueError("fetch cache needs a completed gpuwm-earth2-fetch-v1 or v2 receipt")
     _, row = resolve_model(spec["model"])
@@ -151,7 +151,7 @@ def _verify(spec, path, *, explicit_input=False):
         raise ValueError("fetch cache forecast is shorter than the requested window")
     request_path = path.parent / "earth2-request.json"
     if request_path.is_file():
-        request = json.loads(request_path.read_text())
+        request = json.loads(request_path.read_text(encoding="utf-8"))
     elif legacy:
         request = {}
     else:
@@ -211,7 +211,7 @@ def remember(spec, path):
     entry = dict(identity=_identity(spec), receipt=str(Path(path).resolve()),
                  receipt_sha256=_hash(path), artifacts=artifacts)
     temporary = index.with_suffix(f".{os.getpid()}.new")
-    temporary.write_text(json.dumps(entry, sort_keys=True, indent=2) + "\n")
+    temporary.write_text(json.dumps(entry, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     temporary.replace(index)
 
 
@@ -228,7 +228,7 @@ def reuse(spec, out, input_dir=None):
                   [Path(p) for p in os.environ.get("GPUWM_EARTH2_FETCH_RECEIPTS", "").split(os.pathsep) if p])
     sealed = None
     if input_dir is None and index.is_file():
-        sealed = json.loads(index.read_text())
+        sealed = json.loads(index.read_text(encoding="utf-8"))
         if sealed["identity"] != _identity(spec):
             raise ValueError("fetch cache index identity differs")
         # Raw forecasts are disposable. A retained index whose producer or
@@ -266,7 +266,7 @@ def reuse(spec, out, input_dir=None):
             receipt.update(source="earth2-" + spec["model"], members=[0], forecast_start_hour=0)
             receipt["donor"] = dict(source=spec["ic_source"], cycle=spec["cycle"],
                 analysis=receipt["analysis"], supplements={"physical_analysis_surface_data": receipt["analysis"]})
-        (out / "earth2-run.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (out / "earth2-run.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         if files is not None:
             publish_handoffs(receipt, out)
         else:

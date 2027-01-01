@@ -217,7 +217,7 @@ class PoolMember(Member):
         doc = {}
         if index.is_file():
             import json
-            doc = json.loads(index.read_text())
+            doc = json.loads(index.read_text(encoding="utf-8"))
         frames = doc.get("frames") or []
         if isinstance(doc.get("coordinates"), dict):
             self.coordinates = root / doc["coordinates"]["path"]
@@ -387,7 +387,7 @@ def expand_roster(entry: dict) -> list[dict]:
     a reuse row (``engine: reuse``, ``from: {cycleLagHours, row}``) reads that row of the earlier run named by
     ``previous`` (the run of cycle C - cycleLagHours), aligned by valid time like every member."""
     import json
-    roster = json.loads(Path(entry["roster"]).read_text())
+    roster = json.loads(Path(entry["roster"]).read_text(encoding="utf-8"))
     run = Path(entry["path"])
     previous = Path(entry["previous"]) if entry.get("previous") else None
     rows = []

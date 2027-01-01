@@ -647,6 +647,35 @@ def test_the_fine_land_cover_is_asked_for_under_the_name_of_the_nest_itself(tmp_
     assert asked == [(0, 1), (0, 2)]
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_nest_left_out_of_the_fine_land_cover_takes_the_other_datasets_of_the_list(tmp_path, listed):
+    """The land-cover token stands for the domain around the nest; storm nests are left out by number.  The nest was
+    refused: "geog_data_res token 'cglc_modis_lcz' selects ... builds none on this domain"."""
+    from gpuwm.static.build import GeogSelection
+
+    path = make_case_toml(tmp_path, experiment=_EXPERIMENT_TOML + _NEST.format(gid=2, parent=1, nx=27))
+    path.write_text(path.read_text(encoding="utf-8") + (
+        '\n[static.highres]\nenabled = true\nfields = "all"\nlandcover_source = "cglc-modis-lcz"\n'
+        f'cache_root = "{tmp_path.as_posix()}/cache"\nexcept_domains = [2]\n'), encoding="utf-8")
+    wps = tmp_path / "namelist.wps"
+    wps.write_text(_WPS_NAMELIST.replace("'default'", "'cglc_modis_lcz+modis_15s+default'"), encoding="utf-8")
+    _, data = load_experiment_case(path)
+    if listed:
+        from types import SimpleNamespace
+        text = wps.read_text(encoding="utf-8").replace("max_dom = 1", "max_dom = 2")
+        for one, two in (("parent_id = 1", "1"), ("parent_grid_ratio = 1", "3"), ("i_parent_start = 1", "7"),
+                         ("j_parent_start = 1", "7"), ("e_we = 25", "28"), ("e_sn = 21", "28"),
+                         ("geog_data_res = 'cglc_modis_lcz+modis_15s+default'", "'cglc_modis_lcz+modis_15s+default'")):
+            assert one in text
+            text = text.replace(one, f"{one}, {two}")
+        wps.write_text(text, encoding="utf-8")
+        data = SimpleNamespace(wps_namelist=wps, geog_root=data.geog_root, static_highres=data.static_highres)
+    around, nest = (GeogSelection.from_case_data(data, domain_id=gid) for gid in (1, 2))
+    assert around.resolution_tokens == ("cglc_modis_lcz", "modis_15s", "default")
+    assert nest.resolution_tokens == ("modis_15s", "default")
+    assert nest.landuse == around.landuse and "15s" in nest.landuse
+
+
 def test_a_namelist_that_lists_every_domain_is_read_as_it_stands(tmp_path):
     _, data = load_experiment_case(make_case_toml(tmp_path))
     assert data.unlisted_nests == ()

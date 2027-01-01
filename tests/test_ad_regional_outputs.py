@@ -9,6 +9,11 @@ alone moved the one-step hydrometeor gradients by factors of up to 4.5 while
 the dynamics gradients stayed byte-identical.
 The census below is the kernel list of one recorded window of storm32.
 """
+import sys
+
+import numpy as np
+import pytest
+
 from gpuwm.ad.regional.recorder import (DEFAULT_OUT_INDICES, PASSIVE_KERNELS, POINTER_TABLE_KERNELS,
                                         _argument_outputs)
 
@@ -66,3 +71,58 @@ def test_real_domain_kernels_have_written_down_outputs():
     assert DEFAULT_OUT_INDICES["rrtmgp_prepare_sw_inputs_fp64"] == DEFAULT_OUT_INDICES["rrtmgp_prepare_sw_inputs"]
     # thompson_adapter_entry writes the graupel number (8) and sets the column flag (9)
     assert DEFAULT_OUT_INDICES["thompson_adapter_entry"] == {8, 9}
+
+
+@pytest.mark.parametrize("name,offset,clear", [("rrtmgp_lw_noscat_pair", 13, (8, 9)),
+                                               ("rrtmgp_sw_2stream_pair", 14, (9, 10))])
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("gate", ["kernel_dot_tests", "kernel_difference_tests"])
+def test_unwritten_fluxes_cannot_set_the_perturbation(monkeypatch, name, offset, clear, first, gate):
+    from gpuwm.ad.regional import gates
+
+    class Array(np.ndarray):
+        def get(self):
+            return np.asarray(self)
+
+    class Card:
+        def __getattr__(self, key):
+            return getattr(np, key)
+
+        def asarray(self, a, **kwargs):
+            return np.asarray(a, **kwargs).view(Array)
+
+    monkeypatch.setitem(sys.modules, "cupy", Card())
+    outputs = sorted(DEFAULT_OUT_INDICES[name])
+
+    def directions(stale):
+        args = [None] * 16
+        args[offset] = 0 if first else 16
+        for i in outputs:
+            args[i] = np.full((2, 5), 30, dtype=np.float32)
+            if first:
+                args[i].fill(stale)
+            elif i in clear:
+                args[i][:, 1:-1] = stale
+        capture = dict(pre_args=args, outputs=outputs, floats=outputs, kind="raw", meta={},
+                       launch=lambda *a, **kw: None, handler=lambda *a: None)
+        seen = {}
+
+        def tangent(meta, pre, dx):
+            # Differences try one argument at a time. Keep each direction as it reaches the handler.
+            for i in outputs:
+                if not first:
+                    np.testing.assert_equal(pre[i][:, (0, -1)] if i in clear else pre[i], 30)
+                if dx[i].any():
+                    seen[i] = dx[i]
+            return {}
+
+        extra = {"sizes": ()} if gate == "kernel_difference_tests" else {}
+        getattr(gates, gate)({name: capture}, {name: tangent}, **extra)
+        for i in clear:
+            np.testing.assert_equal(args[i][:, 1:-1], np.float32(stale))
+            assert np.any(seen[i][:, 1:-1])
+        return seen
+
+    small, large = directions(0.25), directions(1e20)
+    for i in outputs:
+        np.testing.assert_array_equal(small[i], large[i])

@@ -199,7 +199,13 @@ class ForecastLedger:
             pass
 
     def record(self, record):
-        unix = float(record["emitted_unix_ms"]) / 1000.0
+        emitted_ms = float(record["emitted_unix_ms"])
+        unix = emitted_ms / 1000.0
+        if record["event"] == "phase":
+            # Some phases finish before the progress writer even opens.
+            end_ms = record.get("measured_end_unix_ms")
+            if isinstance(end_ms, int) and 0 < end_ms <= emitted_ms:
+                unix = end_ms / 1000.0
         # Same-host clock conversion; readers sort timestamps, not file order.
         mono = time.monotonic() + unix - time.time()
         attrs = {"basis": "progress.jsonl.step_timer", "domain": record.get("domain"),

@@ -623,6 +623,42 @@ def test_a_refs_member_start_fetch_takes_the_companion_condensate_records(source
     assert not any(name in member for name in ("CLMR", "ICMR", "RWMR", "SNMR", "GRLE"))
 
 
+@pytest.mark.parametrize("source", ["rrfs-ens", "rrfs-ens-ak", "rrfs-ens-hi", "rrfs-ens-pr"])
+def test_a_nested_run_from_a_refs_member_reads_the_companion_condensate_in_its_window(source, tmp_path):
+    """Breakage: a nested run takes no separate start, and its window was read with the edges' profile, so it began
+    with no cloud or rain, up to 3.1.4. The config's request, the fetch's handoff and the preparation name one profile."""
+    from datetime import datetime
+    from gpuwm import fetch_routes, source_cli
+    from gpuwm.fetch import record_profile_plan
+    from gpuwm.go_cli import config_fetch_request
+    from gpuwm.initial_source import initial_state_profile
+    from gpuwm.source_adapters import get_source_adapter
+    from gpuwm.source_authorities import packaged_authorities
+    fetch = {"source": source, "member": "m002", "cycle": "2026-12-14T12", "hours": 2}
+    lent = initial_state_profile(source)
+    assert "record_profile" not in config_fetch_request({"fetch": fetch, "domain": [{}]}), "one domain has its own start"
+    assert config_fetch_request({"fetch": fetch, "domain": [{}, {}]})["record_profile"] == lent
+    assert "record_profile" not in config_fetch_request({"fetch": {**fetch, "source": "rrfs", "member": None},
+                                                         "domain": [{}, {}]}), "RRFS reads its clouds on every lead"
+    plan = fetch_routes.resolve_request(source, cycle=datetime(2026, 12, 14, 12), hours=2, member="m002")
+
+    def read_with(plan, name):
+        out = tmp_path / name
+        out.mkdir()
+        fetch_routes.write_handoff(plan, out)
+        argv = json.loads((out / fetch_routes.PREP_ARGUMENTS_NAME).read_text(encoding="utf-8"))["argv"]
+        args = source_cli._parser().parse_args(argv)
+        assert source_cli._apply_packaged_profile(args, get_source_adapter(source), "gpuwm prep") == []
+        return args
+    nested, single = read_with(record_profile_plan(plan, lent), "nested"), read_with(plan, "single")
+    assert nested.composition == packaged_authorities(lent)["composition"]
+    assert single.composition == packaged_authorities(get_source_adapter(source).packaged_profile)["composition"]
+    assert single.record_profile is None
+    single.record_profile, single.mapping, single.composition = "gfs-pgrb2-v1", None, None
+    single.provenance = single.contributing_mapping = None
+    assert "--record-profile" in source_cli._apply_packaged_profile(single, get_source_adapter(source), "gpuwm prep")[0]
+
+
 def test_a_refs_members_own_start_is_that_member():
     """Breakage: a run whose boundary source is a REFS member (no initial_source) took its start from the route's
     default member, so m002-m005 would have started from m001 under their own edges."""

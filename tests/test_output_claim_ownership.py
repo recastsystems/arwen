@@ -247,6 +247,8 @@ def test_deep_output_reaches_worker_preparation_and_publication(tmp_path, monkey
                         lambda *args, **kwargs: run)
     monkeypatch.setattr(go_cli, 'render_extra_missing', lambda: None)
     monkeypatch.setattr(supervisor, 'select_gpu', lambda *args: pytest.fail('GPU selected'))
+    run.experiment = inputs.experiment
+    monkeypatch.setattr('gpuwm.tables._ensure_for_load', lambda *_, **__: None)
 
     def prepare(run, directory, **kwargs):
         # Ordinary Path I/O deliberately uses the exact spelling the actual
@@ -263,7 +265,7 @@ def test_deep_output_reaches_worker_preparation_and_publication(tmp_path, monkey
         (evidence / 'run.json').write_bytes(b'completed worker fixture')
 
     monkeypatch.setattr(module, 'prepare_metem_run' if door == 'metem' else 'prepare_wrf_run', prepare)
-    monkeypatch.setattr(module, 'MetemInitialization' if door == 'metem' else 'WrfInitialization', lambda _: None)
+    monkeypatch.setattr(module, 'MetemInitialization' if door == 'metem' else 'WrfInitialization', lambda *_, **__: None)
     monkeypatch.setattr(prepared_domain_tree_forecast, 'run_prepared_tree', execute)
     launch = module.run_metem_forecast if door == 'metem' else module.run_wrf_forecast
     assert launch(tmp_path / 'input', output, exclusive_gpu=False, render_products='none') == 0

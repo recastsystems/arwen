@@ -283,6 +283,14 @@ class MultiGPUError(RuntimeError):
     """A decomposition that cannot be right."""
 
 
+class EdgePartTooNarrow(MultiGPUError):
+    """A part at the domain's edge without a row the outflow rule reads there (tilestream.spec.outflow_rows)."""
+
+    def __init__(self, axis, holds, rows):
+        self.why = f"the outflow at the domain's edge reads {rows} rows in, and a part at the edge in {axis} holds {holds}"
+        super().__init__(self.why + ", its halo included.  Use fewer cards or a wider domain.")
+
+
 # ==========================================================================
 # geometry
 # ==========================================================================
@@ -291,11 +299,14 @@ def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
                periodic: bool = True, *,
                periodic_x: bool | None = None,
                periodic_y: bool | None = None,
-               shares=None) -> list[_spec.TileSpec]:
+               shares=None, edge_rows=(0, 0)) -> list[_spec.TileSpec]:
     """One :class:`tilestream.spec.TileSpec` per sub-domain, on a ``gy x gx`` grid.
 
     ``shares`` (experimental, opt-in): relative interior widths along the one
     split axis, in rank order; ``None`` keeps the even cut byte for byte.
+
+    ``edge_rows``: rows from the edge, in x and in y, that a part at the domain's
+    edge has to hold with its halo, even or uneven (:class:`EdgePartTooNarrow`).
 
     Row-major order (``ty`` outer, ``tx`` inner), the same order
     ``spec.plan_tiles`` uses.
@@ -381,6 +392,9 @@ def plan_split(nx: int, ny: int, halo: int, gx: int = 2, gy: int = 1,
                 f"for halo={halo}: a seam must be served by ONE neighbour's "
                 f"interior, which needs every interior >= halo+1 = "
                 f"{halo + 1} cells.  Use a wider domain or fewer GPUs.")
+        rows, holds = int(edge_rows[axis == "y"]), min(widths[0], widths[-1]) + halo
+        if holds < rows:
+            raise EdgePartTooNarrow(axis, holds, rows)
 
     def _pads(t: int, count: int, wraps: bool) -> tuple[int, int]:
         """Halo widths (low side, high side) for sub-domain ``t`` of ``count``.

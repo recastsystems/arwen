@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use chrono::{Duration, NaiveDateTime};
 use rayon::prelude::*;
-use wx_core::grib2::{EnsembleProduct, Grib2Writer, GridDefinition, MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
+use wx_core::grib2::{EnsembleProduct, GridDefinition, MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
 
 use crate::gpu::Gpu;
 use crate::table::Row;
@@ -126,11 +126,11 @@ fn griddef(g: &grid::Lambert) -> GridDefinition {
 fn encode(row: &Row, vals: &[f32], cover: &[bool], cycle: NaiveDateTime, fh: u32, m: usize, g: &grid::Lambert, sref: bool) -> Result<Vec<u8>, String> {
     let n = vals.len();
     let mut bitmap = vec![false; n];
-    let mut v = vec![0f64; n];
+    let mut v = vec![0f32; n];
     for p in 0..n {
         if cover[p] && vals[p].is_finite() {
             bitmap[p] = true;
-            v[p] = vals[p] as f64;
+            v[p] = vals[p];
         }
     }
     let ft = if row.win > 0 { fh - row.win } else { fh };
@@ -153,7 +153,7 @@ fn encode(row: &Row, vals: &[f32], cover: &[bool], cycle: NaiveDateTime, fh: u32
     // NCEP writes the EAS records (wgrib2 from a template) with no bitmap,
     // 0 outside the members' area, resolution flags 0x30 and no southern pole.
     let eas = row.file == "eas";
-    let mut mb = MessageBuilder::new(row.disc, v)
+    let mut mb = MessageBuilder::from_f32(row.disc, &v)
         .center(7, 0)
         .reference_time(cycle)
         .grid(griddef(g))
@@ -187,7 +187,7 @@ fn encode(row: &Row, vals: &[f32], cover: &[bool], cycle: NaiveDateTime, fh: u32
             })
             .interval_increment(1, 0);
     }
-    Grib2Writer::new().add_message(mb).to_bytes()
+    mb.to_bytes()
 }
 
 fn run() -> Result<(), String> {

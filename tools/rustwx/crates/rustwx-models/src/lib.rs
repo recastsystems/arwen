@@ -85,6 +85,8 @@ pub enum RenderStyle {
     WeatherReflectivity,
     WeatherUh,
     WeatherVerticalVelocity,
+    /// Vorticity near the ground in a fine nest, two-sided.
+    WeatherRotation,
     WeatherTemperature,
     WeatherDewpoint,
     WeatherRh,
@@ -194,6 +196,10 @@ fn recipe_maturity(slug: &str) -> ProductMaturity {
         // New rows ship labelled experimental (the globe demo rows, 27 Nov 2026).
         "mslp_10m_wind_speed" | "500mb_height_wind_speed" | "300mb_height_wind_speed" | "250mb_height_wind_speed"
         | "500mb_cyclonic_vorticity_height_winds" | "2m_temperature_mslp_isobars" => ProductMaturity::Experimental,
+        // The maps of a storm in a fine nest (gpuwm hunt).
+        "lowest_level_vorticity" | "lowest_level_wind" | "nest_sea_level_pressure" | "nest_reflectivity" | "nest_2m_temperature" => {
+            ProductMaturity::Experimental
+        }
         _ => ProductMaturity::Operational,
     }
 }
@@ -3944,6 +3950,18 @@ const FIELD_STORMUH02ANTICYCLONIC: GribFieldSpec = field_spec(
     "storm_uh_0to2km_anticyclonic", "Maximum Anticyclonic Updraft Helicity 0-2 km", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormUh02Anticyclonic)), &[],
 );
+const FIELD_LOWEST_LEVEL_VORTICITY: GribFieldSpec = field_spec(
+    "lowest_level_vorticity", "Rotation at the Lowest Model Level", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LowestLevelVorticity)), &[],
+);
+const FIELD_LOWEST_LEVEL_SEA_PRESSURE: GribFieldSpec = field_spec(
+    "lowest_level_sea_pressure", "Sea Level Pressure From the Lowest Model Level", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LowestLevelSeaPressure)), &[],
+);
+const FIELD_LOWEST_LEVEL_WIND: GribFieldSpec = field_spec(
+    "lowest_level_wind", "Wind at the Lowest Model Level", ProductFamily::Surface,
+    GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::LowestLevelWind)), &[],
+);
 const FIELD_STORMGUST: GribFieldSpec = field_spec(
     "storm_gust_10m", "Derived 10 m Wind Gust", ProductFamily::Surface,
     GribLevelKind::Surface, None, Some(FieldSelector::surface(CanonicalField::StormGust)), &[],
@@ -4364,6 +4382,13 @@ pub fn recipe_note(slug: &str) -> Option<&'static str> {
         "300mb_height_wind_speed" | "250mb_height_wind_speed" => Some(
             "Experimental. Wind speed shaded from 0 kt. Heights every 12 dam, smoothed over 15 km.",
         ),
+        "lowest_level_vorticity" => Some(
+            "Experimental. Vorticity of the wind on the lowest model level; positive turns as a cyclone does, in both hemispheres.",
+        ),
+        "lowest_level_wind" => Some("Experimental. Wind speed on the lowest model level, about 10 m above the ground in most runs; arrows: 10 m wind."),
+        "nest_reflectivity" => Some("Experimental. Composite reflectivity; lines: 2-5 km updraft helicity of 500 and 2000 m2/s2 at that moment, either way round, for grids of 500 m or finer."),
+        "nest_2m_temperature" => Some("Experimental. Temperature 2 m above the ground; line: 40 dBZ; arrows: 10 m wind."),
+        "nest_sea_level_pressure" => Some("Experimental. Pressure on the lowest model level carried down to sea level, so that a storm's own low and the dips of single vortices show; arrows: 10 m wind."),
         "500mb_cyclonic_vorticity_height_winds" => Some(
             "Experimental. Absolute vorticity, its sign reversed south of the equator so cyclonic spin is positive in both hemispheres (it steps on the equator). Heights every 6 dam.",
         ),
@@ -7124,6 +7149,27 @@ const PLOT_RECIPES: &[PlotRecipe] = &[
         style: RenderStyle::WeatherTemperature,
     },
 
+    // The maps of a storm in a nest of some 100 m (gpuwm hunt). Drawn only when named (plot_design::NAMED_ONLY_ROWS).
+    PlotRecipe {
+        slug: "lowest_level_vorticity", title: "Rotation at the Lowest Model Level", filled: FIELD_LOWEST_LEVEL_VORTICITY,
+        contours: Some(FIELD_COMPOSITE_REFLECTIVITY), barbs_u: None, barbs_v: None, style: RenderStyle::WeatherRotation,
+    },
+    PlotRecipe {
+        slug: "lowest_level_wind", title: "Wind at the Lowest Model Level", filled: FIELD_LOWEST_LEVEL_WIND,
+        contours: Some(FIELD_COMPOSITE_REFLECTIVITY), barbs_u: Some(FIELD_10M_U), barbs_v: Some(FIELD_10M_V), style: RenderStyle::WeatherWindGust,
+    },
+    PlotRecipe {
+        slug: "nest_sea_level_pressure", title: "Sea Level Pressure", filled: FIELD_LOWEST_LEVEL_SEA_PRESSURE,
+        contours: Some(FIELD_COMPOSITE_REFLECTIVITY), barbs_u: Some(FIELD_10M_U), barbs_v: Some(FIELD_10M_V), style: RenderStyle::WeatherPressure,
+    },
+    PlotRecipe {
+        slug: "nest_reflectivity", title: "Composite Reflectivity / Updraft Helicity", filled: FIELD_COMPOSITE_REFLECTIVITY,
+        contours: Some(FIELD_STORMUH25), barbs_u: None, barbs_v: None, style: RenderStyle::WeatherReflectivity,
+    },
+    PlotRecipe {
+        slug: "nest_2m_temperature", title: "2 m Temperature", filled: FIELD_2M_TEMP,
+        contours: Some(FIELD_COMPOSITE_REFLECTIVITY), barbs_u: Some(FIELD_10M_U), barbs_v: Some(FIELD_10M_V), style: RenderStyle::WeatherTemperature,
+    },
 ];
 
 pub fn built_in_models() -> &'static [ModelSummary] {

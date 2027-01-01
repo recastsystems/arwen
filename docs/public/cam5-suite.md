@@ -8,6 +8,10 @@ history and rendering paths. Default fast arithmetic and opt-in strict
 arithmetic use the same physics. Required PBL/surface-layer pairings are
 validated from WRF's driver contract.
 
+A default run computes SHCU2 in [32 bits](SCHEMES-IN-32-BITS.md).
+A default run computes MP11 in [32 bits](SCHEMES-IN-32-BITS.md).
+CU7 and every strict run keep CAM's binary64.
+
 The source authority is public WRF 4.7.1 commit
 `f52c197ed39d12e087d02c50f412d90d418f6186`, pinned in
 `tools/cam5_wrf471_oracle/SOURCE.json`. Its CAM column sources are identical

@@ -1,4 +1,5 @@
 """The optional ocean ice hint must not hash the same mapping twice."""
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -53,6 +54,8 @@ def test_replacement_ice_hint_leaves_checked_load_to_refuse(tmp_path, monkeypatc
     payload, _, options = _case(tmp_path, monkeypatch)
     payload.verified_array("met/XICE")
     np.save(tmp_path / "new.npy", np.ones((2, 2), dtype=np.float32))
+    if os.name == "nt":
+        pytest.skip("Windows does not replace a file that is mapped")
     (tmp_path / "new.npy").replace(tmp_path / "ice.npy")
     # An unavailable hint is False. The real load must still fail closed.
     assert not store._domain_ocean_ice_likely(tmp_path, options)

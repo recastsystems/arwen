@@ -234,7 +234,7 @@ def grid_reflectivity(grid, volumes, out_prefix, *, reduce: str = "mean",
     if max_age_s is not None:
         command += ["--max-age-s", repr(float(max_age_s))]
     result = subprocess.run(command, capture_output=True, text=True,
-                            errors="replace", timeout=timeout)
+                            errors="replace", timeout=timeout, encoding="utf-8")
     if result.returncode != 0:
         raise RuntimeError(
             f"rw_nexrad grid-ref exited {result.returncode}: "

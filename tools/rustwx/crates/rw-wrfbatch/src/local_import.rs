@@ -5643,6 +5643,7 @@ pub(crate) fn wrf_heavy_compute_inputs(
     projection: Option<GridProjection>,
     canonical: &[(String, SelectedField2D)],
     volumes: &[IsoVolume],
+    ground_pressure_pa: Option<&[f64]>,
 ) -> Result<
     (
         rustwx_products::gridded::SurfaceFields,
@@ -5801,6 +5802,8 @@ pub(crate) fn wrf_heavy_compute_inputs(
             }
         })
         .collect::<Vec<_>>();
+    // The 2 m vapour is the file's; the columns start at the ground under the levels where the caller has its pressure.
+    let psfc_pa = ground_pressure_pa.filter(|ground| ground.len() == cells).map_or(psfc_pa, <[f64]>::to_vec);
 
     let surface = rustwx_products::gridded::SurfaceFields {
         lat: grid.lat_deg.iter().map(|value| f64::from(*value)).collect(),
@@ -5857,9 +5860,10 @@ pub(crate) fn compute_wrf_heavy_store_grids(
     projection: Option<GridProjection>,
     canonical: &[(String, SelectedField2D)],
     volumes: &[IsoVolume],
+    ground_pressure_pa: Option<&[f64]>,
 ) -> Result<(rustwx_products::derived::StoreHeavyGrids, WrfHeavyInputBasis), String> {
     let (surface, pressure, basis) =
-        wrf_heavy_compute_inputs(grid, projection, canonical, volumes)?;
+        wrf_heavy_compute_inputs(grid, projection, canonical, volumes, ground_pressure_pa)?;
     let grids = rustwx_products::derived::compute_store_heavy_grids(&surface, &pressure)
         .map_err(|err| format!("shared heavy recipe lane: {err}"))?;
     Ok((grids, basis))
@@ -5978,7 +5982,7 @@ mod tests {
     fn the_assembled_wrfout_inputs_feed_the_shared_heavy_recipe_lane() {
         let (grid, canonical, volumes) = synthetic_wrf_heavy_hour();
         let (surface, pressure, basis) =
-            wrf_heavy_compute_inputs(&grid, None, &canonical, &volumes).expect("assembled inputs");
+            wrf_heavy_compute_inputs(&grid, None, &canonical, &volumes, None).expect("assembled inputs");
 
         // Bottom level first (descending pressure), the order the shared
         // height-AGL prep and column builder read.
@@ -6009,7 +6013,7 @@ mod tests {
         assert!(surface.native_mlcape_jkg.is_none());
         assert!(surface.native_mucape_jkg.is_none());
 
-        let (heavy, _) = compute_wrf_heavy_store_grids(&grid, None, &canonical, &volumes)
+        let (heavy, _) = compute_wrf_heavy_store_grids(&grid, None, &canonical, &volumes, None)
             .expect("shared heavy recipe lane");
         let realized: Vec<&str> = heavy.grids.iter().map(|grid| grid.slug).collect();
         for slug in ["mlecape", "muecape", "sbecin", "mlecin"] {
@@ -6070,7 +6074,7 @@ mod tests {
             .into_iter()
             .filter(|(name, _)| name != "surface_pressure")
             .collect();
-        let err = wrf_heavy_compute_inputs(&grid, None, &without_psfc, &volumes)
+        let err = wrf_heavy_compute_inputs(&grid, None, &without_psfc, &volumes, None)
             .expect_err("a missing surface plane must refuse");
         assert!(err.contains("surface_pressure"), "{err}");
         assert!(err.contains("PSFC"), "{err}");

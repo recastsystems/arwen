@@ -163,6 +163,7 @@ def test_no_size_leaves_every_panel_canvas_to_the_runs_domain(tmp_path):
     command = render_compare.engine_command(Path("rw_compare"), args, store=tmp_path / "store",
         frames=[tmp_path / "frame"], context=[], size=None)
     assert "--width" not in command and "--height" not in command
+    assert "--bounds" not in command
     assert "--strip" not in command
 
 
@@ -191,6 +192,54 @@ def test_a_strip_reaches_the_engine_with_its_shape_and_refuses_what_it_cannot_ho
         assert cli.main(door + extra) == 2
         assert says in " ".join(capsys.readouterr().err.split())
     assert launched == []
+
+
+def test_an_option_the_comparison_cannot_draw_is_refused_by_name(tmp_path, capsys, monkeypatch):
+    """The breakage: `--compare mrms --bounds=...` drew the whole domain and said nothing about the box."""
+    frame = tmp_path / "wrfout_d01_2026-10-03_06_00_00"
+    frame.write_bytes(b"x")
+    monkeypatch.setattr(rustwx_lanes, "require_compare_bin", lambda: tmp_path / "rw_compare")
+    launched = []
+    monkeypatch.setattr(render_compare.subprocess, "run", lambda *a, **k: launched.append(a))
+    door = ["render", str(frame), "--out", str(tmp_path / "png"), "--compare", "mrms"]
+    for extra, flag in ((["--barbs"], "--barbs"), (["--quivers"], "--quivers")):
+        assert cli.main(door + extra) == 2
+        assert "--compare does not take --" in (said := capsys.readouterr().err) and flag in said
+    assert launched == []
+    render_compare.refuse_what_a_comparison_cannot_draw(cli.build_parser(render_only=True).parse_args(door))
+
+
+@pytest.mark.parametrize("strip", [False, True])
+def test_comparison_bounds_need_an_engine_that_draws_them(tmp_path, capsys, monkeypatch, strip):
+    from gpuwm import render, rustwx
+
+    frame, = _touch(tmp_path, "wrfout_d01_2026-10-03_06_00_00")
+    bounds = "-100.5,-89.5,38,45"
+    door = ["render", str(frame), "--out", str(tmp_path / "png"), "--compare", "mrms,hrrr",
+            f"--bounds={bounds}"] + (["--strip"] if strip else [])
+    args = cli.build_parser(render_only=True).parse_args(door)
+    monkeypatch.setattr(rustwx_lanes, "require_compare_bin", lambda: tmp_path / "rw_compare")
+    catalog = types.SimpleNamespace(returncode=0, stdout="REFERENCE\tmrms\tMRMS\nREFERENCE\thrrr\tHRRR\n")
+    monkeypatch.setattr(render_compare.subprocess, "run", lambda *a, **k: catalog)
+    monkeypatch.setattr(render, "_claim_run_dir", lambda *a: None)
+    monkeypatch.setattr(render, "_publish_run_dir", lambda *a: None)
+    monkeypatch.setattr(rustwx, "raster_device_env", lambda env: (env, "cpu"))
+    calls = []
+
+    def launch(command, **kwargs):
+        calls.append(command)
+        return types.SimpleNamespace(stdout=["RENDERED\tt2m\tx\tdrawn.png\n"], wait=lambda: 0)
+
+    monkeypatch.setattr(render_compare.subprocess, "Popen", launch)
+    assert render_compare.compare_main(args) == 2
+    assert "rw_compare cannot draw --bounds" in capsys.readouterr().err
+    assert not calls
+    catalog.stdout += "OPTION\t--bounds\tW,E,S,N\n"
+    assert render_compare.compare_main(args) == 0
+    command, = calls
+    assert command[command.index("--bounds") + 1] == bounds
+    assert ("--strip" in command) == strip
+    assert command[command.index("--reference") + 1] == "mrms,hrrr"
 
 
 def test_a_reference_left_out_of_a_strip_is_named(capsys):
@@ -578,3 +627,13 @@ def test_an_engine_given_only_frames_between_the_hours_does_not_fail_the_sheets(
     assert render_compare.compare_main(_args(wrfout=frames, out=tmp_path / "sheets", products="t2m")) == status
     said = "".join(capsys.readouterr())
     assert "comparison incomplete" not in said
+
+
+def test_estimated_radar_clock_includes_the_original_file_time(capsys):
+    render_compare._relay(
+        "SOURCE\tmrms\tobserved\t2026-08-18T23:59:50+00:00\trefc\tfile.grib2.gz"
+        "\t2026-08-19T00:04:00+00:00\t250\n", {})
+    line = capsys.readouterr().out
+    assert "estimated observation 2026-08-18T23:59:50+00:00" in line
+    assert "file time 2026-08-19T00:04:00+00:00" in line
+    assert "250 s" in line

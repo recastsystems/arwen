@@ -74,7 +74,6 @@ def fake(monkeypatch):
     monkeypatch.setattr(gather, "array_pointer", lambda a: a.ctypes.data)
     monkeypatch.setattr(gather, "is_pinned", lambda a: not isinstance(a, Device))
     monkeypatch.setattr(gather, "_batch_memcpy3d_fn", lambda: r.submit)
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_DEVICE", 0)
     monkeypatch.setattr(gather._DeviceWindows, "build", lambda _: None)
     monkeypatch.setattr(host_rows, "scratch", r.scratch)
     monkeypatch.setattr(host_rows, "STAGING", 1 << 18)
@@ -333,6 +332,32 @@ def test_trim_interior_only_copies_owned_pitched_rows(fake):
     keep = np.zeros(d["k"].shape, bool)
     keep[t.interior_in_tile("mass")] = True
     _assert_selected(fake, t, s, d, interior, keep)
+
+
+@pytest.mark.parametrize("edge", [1, 2])
+def test_trim_edge_only_copies_the_domain_s_outer_cells(fake, edge):
+    t, s, d, p = _unique_input(fake)
+    outer = gather._trim_host_gather(p, s, d, [], {"k"}, edge_only={"k"}, edge=edge)
+    y = np.arange(t.cj0, t.cj0 + t.cny)[:, None]
+    x = np.arange(t.ci0, t.ci0 + t.cnx)[None, :]
+    keep = (y < edge) | (y >= t.ny - edge) | (x < edge) | (x >= t.nx - edge)
+    _assert_selected(fake, t, s, d, outer, keep)
+
+
+@pytest.mark.parametrize("depth", [(), (3,), (4,)])
+def test_every_window_s_outer_cells_make_the_domain_s_ring(fake, depth):
+    seen = np.zeros((40, 50), int)
+    for t in spec.plan_tiles(50, 40, 10, 10, 3, False):
+        src = fake.hold(aligned(depth + (40, 50), "f4"))
+        dst = fake.hold(aligned(depth + (t.cny, t.cnx), "f4").view(Device))
+        whole = gather.build_plan({"k": src}, {"k": dst}, t, "gather", nz=3)
+        outer = gather._trim_host_gather(whole, {"k": src}, {"k": dst}, [], {"k"}, edge_only={"k"})
+        for c in outer.copies:
+            assert (c.src_y - c.dst_y, (c.src_x - c.dst_x) // 4) == (t.cj0, t.ci0)
+            seen[c.src_y:c.src_y + c.height, c.src_x // 4:(c.src_x + c.w_bytes) // 4] += 1
+    assert (seen[1:-1, 1:-1] == 0).all()
+    seen[1:-1, 1:-1] = 1
+    assert (seen > 0).all()
 
 
 def test_trim_ring_keeps_pitch_for_each_remaining_rectangle(fake):

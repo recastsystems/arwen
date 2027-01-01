@@ -278,11 +278,8 @@ def _argument_value(token: str, *, drop_interpreter: bool = False) -> Any:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io import npfiles
+    return npfiles.sha256_file(path)
 
 
 def _published_files(root: Path, cache_roots: Sequence[Path]) -> dict:
@@ -292,7 +289,9 @@ def _published_files(root: Path, cache_roots: Sequence[Path]) -> dict:
     receipts, configurations, optional corridors and exports remain bound.
     Paths are relative, so moving a complete bundle preserves its identity.
     """
-    result = {}
+    from gpuwm.io import files_ahead
+
+    paths = []
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         if relative.as_posix() in (BINDING_NAME, "progress.json"):
@@ -302,8 +301,16 @@ def _published_files(root: Path, cache_roots: Sequence[Path]) -> dict:
         if path.is_file():
             if not path.resolve().is_relative_to(root.resolve()):
                 raise ValueError(f"published artifact escapes its bundle: {relative}")
-            result[relative.as_posix()] = {
-                "bytes": path.stat().st_size, "sha256": _sha256(path)}
+            paths.append(path)
+    if not paths:
+        return {}
+    # Check containment before submitting any read. Reopen even same-size
+    # replacements and take the length and digest from the same read.
+    held = files_ahead.begin(paths)
+    result = {}
+    for index, path in enumerate(paths):
+        row = held[index]
+        result[path.relative_to(root).as_posix()] = {"bytes": row.size, "sha256": row.sha256}
     return result
 
 

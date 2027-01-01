@@ -9,6 +9,8 @@ use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 
 use super::{Carriers, GustMethod, N_OUT, Options};
 use crate::gpu::GpuPost;
+use crate::tiles::Tile;
+use crate::state::MassState as M;
 
 pub const FIELDS_KERNEL: &str = "woof_post_e_fields_v1";
 const THREADS: u32 = 128;
@@ -52,23 +54,23 @@ impl<'g> GroupEExecutor<'g> {
         self.g.device.describe()
     }
 
-    fn up(&self, a: &[f32]) -> Result<CudaSlice<f32>, String> {
-        self.g.stream().clone_htod(a).map_err(|e| derr("upload", e))
-    }
-
-    fn up_opt(&self, a: Option<&[f32]>) -> Result<Option<CudaSlice<f32>>, String> {
-        a.map(|x| self.up(x)).transpose()
-    }
-
-    /// Runs the state and field kernels; returns [N_OUT][cell] planes.
+    /// Runs the field kernels, returning [N_OUT][cell] planes.
     pub fn run(&self, c: &Carriers<'_>, opt: Options) -> Result<(Vec<f32>, Timing), String> {
-        let n = c.ncell();
+        c.validate()?;
+        let mut timing = Timing::default();
+        let words = 7 * c.nz + 13 + N_OUT;
+        let planes = Tile::map(c.ncell(), words, |tile| self.run_tile(c, opt, tile, &mut timing))?;
+        Ok((planes, timing))
+    }
+
+    fn run_tile(&self, c: &Carriers<'_>, opt: Options, tile: Tile, timing: &mut Timing) -> Result<Vec<f32>, String> {
+        let n = tile.cells;
         let n3 = n * c.nz;
         let nz = i32::try_from(c.nz).map_err(|_| "nz too large")?;
         let ncell = i32::try_from(n).map_err(|_| "grid too large")?;
         let null: u64 = 0;
         // Device bytes this frame needs: six state volumes, 2D carriers, outputs.
-        let floats = 6 * n3 + c.tke.map_or(0, <[f32]>::len) + 13 * n + N_OUT * n;
+        let floats = 6 * n3 + c.tke.map_or(0, |_| n3) + 13 * n + N_OUT * n;
         let need = floats * std::mem::size_of::<f32>();
         let (free, _) = self.g.memory().map_err(|e| format!("CUDA memory query: {e}"))?;
         if need + need / 8 > free {
@@ -76,29 +78,30 @@ impl<'g> GroupEExecutor<'g> {
         }
         let t0 = std::time::Instant::now();
 
-        // Group A's shared state: the six slots group E reads.
-        let st = super::state_cpu(c);
-        let thv = self.up(&st.theta_v)?;
-        let tk = self.up(&st.tk)?;
-        let pc = self.up(&st.p)?;
-        let zm = self.up(&st.z)?;
-        let um = self.up(&st.u)?;
-        let vm = self.up(&st.v)?;
-        let tke = self.up_opt(c.tke)?;
-        let hgt = self.up(c.hgt)?;
-        let psfc = self.up(c.psfc)?;
-        let u10 = self.up(c.u10)?;
-        let v10 = self.up(c.v10)?;
-        let ust = self.up_opt(c.ust)?;
-        let t2 = self.up_opt(c.t2)?;
-        let th2 = self.up_opt(c.th2)?;
-        let q2 = self.up_opt(c.q2)?;
-        let hfx = self.up_opt(c.hfx)?;
-        let qfx = self.up_opt(c.qfx)?;
-        let lh = self.up_opt(c.lh)?;
+        // Pack only the six state slots this kernel actually reads.
+        let up = |a: &[f32]| self.g.stream().clone_htod(tile.pack(a).as_ref()).map_err(|e| derr("upload", e));
+        let up_opt = |a: Option<&[f32]>| -> Result<Option<CudaSlice<f32>>, String> { a.map(up).transpose() };
+        let thv = up(c.state.mass_slot(M::ThetaV))?;
+        let tk = up(c.state.mass_slot(M::Tk))?;
+        let pc = up(c.state.mass_slot(M::P))?;
+        let zm = up(c.state.mass_slot(M::ZMass))?;
+        let um = up(c.state.mass_slot(M::U))?;
+        let vm = up(c.state.mass_slot(M::V))?;
+        let tke = up_opt(c.tke)?;
+        let hgt = up(c.hgt)?;
+        let psfc = up(c.psfc)?;
+        let u10 = up(c.u10)?;
+        let v10 = up(c.v10)?;
+        let ust = up_opt(c.ust)?;
+        let t2 = up_opt(c.t2)?;
+        let th2 = up_opt(c.th2)?;
+        let q2 = up_opt(c.q2)?;
+        let hfx = up_opt(c.hfx)?;
+        let qfx = up_opt(c.qfx)?;
+        let lh = up_opt(c.lh)?;
         let earth = opt.earth_winds && c.sinalpha.is_some() && c.cosalpha.is_some();
-        let sa = if earth { self.up_opt(c.sinalpha)? } else { None };
-        let ca = if earth { self.up_opt(c.cosalpha)? } else { None };
+        let sa = if earth { up_opt(c.sinalpha)? } else { None };
+        let ca = if earth { up_opt(c.cosalpha)? } else { None };
         let stream = self.g.stream();
         let mut out = stream.alloc_zeros::<f32>(N_OUT * n).map_err(|e| derr("alloc", e))?;
         stream.synchronize().map_err(|e| derr("sync", e))?;
@@ -162,13 +165,9 @@ impl<'g> GroupEExecutor<'g> {
             }
         }
         let t3 = std::time::Instant::now();
-        Ok((
-            planes,
-            Timing {
-                upload: (t1 - t0).as_secs_f64(),
-                compute: (t2_ - t1).as_secs_f64(),
-                download: (t3 - t2_).as_secs_f64(),
-            },
-        ))
+        timing.upload += (t1 - t0).as_secs_f64();
+        timing.compute += (t2_ - t1).as_secs_f64();
+        timing.download += (t3 - t2_).as_secs_f64();
+        Ok(planes)
     }
 }

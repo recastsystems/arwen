@@ -48,7 +48,9 @@ def test_bundle_wins_with_wrong_binary_first_on_path(
         estate, monkeypatch, capsys, competitor):
     own = _binary(estate["bundled"])
     wrong = _binary(estate[competitor])
-    monkeypatch.setenv("PATH", os.pathsep.join((str(wrong.parent), str(own.parent))))
+    # The relocated program still needs the interpreter's runtime DLLs.
+    # Keep both competing directories ahead of that dependency.
+    monkeypatch.setenv("PATH", os.pathsep.join((str(wrong.parent), str(own.parent), sys.base_prefix)))
     monkeypatch.chdir(wrong.parent)
     assert Path(shutil.which(own.name)).resolve() == wrong
     assert rustwx.find_renderer() == own

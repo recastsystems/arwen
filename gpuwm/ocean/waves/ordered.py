@@ -34,7 +34,7 @@ def compile_module(*, key, nf=None, nd=None, dia_coefficient=None, fast_math=Tru
         options.append(f"-DND={int(nd)}")
     if dia_coefficient is not None:
         options.append(f"-DDIA_COEFFICIENT={dia_coefficient}f")
-    source = SOURCE.read_text()
+    source = SOURCE.read_text(encoding="utf-8")
     options = tuple(options)
     module = cp.RawModule(code=source, options=options)
     record_module(key, source=source, options=options, module=module)

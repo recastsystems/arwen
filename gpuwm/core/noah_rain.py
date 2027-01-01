@@ -73,7 +73,13 @@ def applies() -> bool:
 
 
 def limited(name: str, source: str) -> str:
-    """The composed text of the unit ``name`` with the limit, where :func:`applies` says so."""
+    """The composed text of the unit ``name`` with the limit, where :func:`applies` says so.
+
+    The last change of Noah's text on both routes, so the option of :mod:`gpuwm.core.noah_longwave` (off unless asked for)
+    goes in here: the loader that calls this is sealed byte for byte.
+    """
+    from gpuwm.core.noah_longwave import true_longwave
+    source = true_longwave(name, source)
     if name not in UNITS or not applies():
         return source
     done = 0

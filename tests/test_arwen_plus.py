@@ -376,6 +376,27 @@ _MOIST = {"use_theta_m": 1, "specified": True, "mp_physics": 8, "bl_mynn_version
 _AS_IMPORTED = {"ra_physics": 4, "ra_lw_physics": -1, "ra_sw_physics": -1}
 
 
+@pytest.mark.parametrize("change, blocker", [
+    ({}, None),
+    ({"diff_6th_slopeopt": 1}, "diff_6th_slopeopt = 1"),
+    ({"diff_6th_opt": 0}, "diff_6th_opt = 0"),
+    ({"diff_6th_form": "noaa_wrf39"}, "diff_6th_form = noaa_wrf39"),
+    ({"obs_nudge_opt": 1}, "obs_nudge_opt = 1"),
+    ({"diff_opt": 2, "diff_6th_slopeopt": 1}, None),
+])
+def test_the_mixing_line_follows_the_coordinate_filter(change, blocker, tmp_path, monkeypatch):
+    from gpuwm.core import dycore
+    settings = dict(_MOIST, diff_opt=1, diff_6th_opt=2, diff_6th_slopeopt=0, diff_6th_form="wrf_461")
+    run = _with(_experiment(tmp_path), **(settings | change)).domains[0].run
+    monkeypatch.setenv(arwen_plus.ENV, "1")
+    head, _, ordinary = arwen_plus.domain_line(run).partition("; ordinary kernels: ")
+    if run.diff_opt == 1:
+        assert dycore._filter_mass(SimpleNamespace(p=SimpleNamespace(size=1)), run) == (blocker is None)
+    assert ("mixing" in head) == (blocker is None)
+    if blocker:
+        assert "mixing (" in ordinary and blocker in ordinary
+
+
 @pytest.mark.parametrize("change, said", [
     (_MOIST, "longwave (ra_lw_physics = 4, not with moist theta)"),
     ({**_MOIST, **_AS_IMPORTED}, "longwave (ra_lw_physics = 4, not with moist theta)"),
@@ -583,6 +604,33 @@ def test_an_ensembles_members_take_one_decision_between_them(tmp_path, monkeypat
     assert run([held, held]) == "1"
     with pytest.raises(ValueError, match="does not run this ensemble: use_theta_m = 1"):
         run([held, moist])
+
+
+def test_members_prepared_side_by_side_decide_each_for_itself(tmp_path, monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: every preparation settled its own configuration in the environment of the process they
+    share, and one of 16 ended with ``KeyError: 'ARWEN_PLUS'`` when another took the word out first."""
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    held, moist = _experiment(tmp_path), _with(_experiment(tmp_path), use_theta_m=1, damp_opt=1)
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda *a: True)
+    monkeypatch.delenv(arwen_plus.ENV, raising=False)
+
+    def prepare(experiment):
+        said = []
+        for _ in range(20):
+            with arwen_plus.beside_others():
+                arwen_plus.validate_experiment(experiment)
+                said.append(arwen_plus.requested())
+                assert arwen_plus.ENV not in os.environ
+        return set(said)
+
+    before = list(arwen_plus._DOMAINS), list(arwen_plus._SETTLED), arwen_plus._RUN_OFF
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(prepare, [held, moist] * 4)) == [{True}, {False}] * 4
+    assert (list(arwen_plus._DOMAINS), list(arwen_plus._SETTLED), arwen_plus._RUN_OFF) == before
+    assert arwen_plus.ENV not in os.environ and not arwen_plus.requested()
+    door = (Path(arwen_plus.__file__).parents[1] / "ensemble/recipe_door.py").read_text(encoding="utf-8")
+    assert "arwen_plus.beside_others():\n                            result = prepare_member(" in door
 
 
 def test_one_members_boundary_layer_form_turns_the_part_off_for_all(tmp_path, monkeypatch, member_session):

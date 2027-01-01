@@ -171,14 +171,14 @@ class ObjectWatch:
 
 def read_json(path):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
 def atomic_json(path, data):
     temporary = path.with_suffix(path.suffix + ".new")
-    temporary.write_text(json.dumps(data, indent=2, allow_nan=False, default=str) + "\n")
+    temporary.write_text(json.dumps(data, indent=2, allow_nan=False, default=str) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
@@ -241,7 +241,7 @@ def dry_inputs(args):
 
 
 def posting_objects(path, cycle, keys):
-    document = json.loads(Path(path).read_text())
+    document = json.loads(Path(path).read_text(encoding="utf-8"))
     rows = document if isinstance(document, list) else document.get("rows", document.get("objects", []))
     if isinstance(rows, dict):
         rows = list(rows.values())
@@ -311,7 +311,7 @@ def write_receipt(root, receipt):
               "Object-watch errors:", "```json", json.dumps(receipt.get("noaa_watch", {}).get("errors", []), indent=2), "```", "",
               "Receipt sources:", "```json", json.dumps(receipt.get("receipt_sources", []), indent=2), "```", ""]
     temporary = root / "RACE.md.new"
-    temporary.write_text("\n".join(lines))
+    temporary.write_text("\n".join(lines), encoding="utf-8")
     temporary.replace(root / "RACE.md")
 
 
@@ -369,7 +369,7 @@ def materialize_config(row, cycle, hours, root):
         domain.pop("history_interval2_s", None)
         domain.pop("history_interval_change_s", None)
     target = root / "experiment.toml"
-    target.write_text(emit_experiment_toml(config))
+    target.write_text(emit_experiment_toml(config), encoding="utf-8")
     return target
 
 
@@ -426,7 +426,7 @@ def command_for(args, row, cycle, root):
 
 def _json_lines(path):
     try:
-        with path.open() as stream:
+        with path.open(encoding="utf-8") as stream:
             for line in stream:
                 try:
                     yield json.loads(line)
@@ -442,7 +442,7 @@ def collect_receipts(root, publish_receipt=None, *, publish_root=None, cycle=Non
     roots = [base, base / "run", base / "forecast"]
     pointer = base / "latest-run.txt"
     if pointer.exists():
-        child = base / pointer.read_text().strip()
+        child = base / pointer.read_text(encoding="utf-8").strip()
         if child.is_relative_to(base) and child.is_dir():
             roots += [child, child / "run"]
     result = {"stages": [], "receipt_sources": [], "online": {}, "first_step_at": None}

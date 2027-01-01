@@ -36,6 +36,7 @@ from gpuwm.config import RunConfig
 from gpuwm.core import preflight as pf
 from gpuwm.core import streaming as st
 from tilestream import autoplan as ap
+from conftest import requires_cupy
 
 GIB = 1024 ** 3
 POINT = (16.38581807563628, -123.76623740203063)
@@ -434,7 +435,7 @@ def test_nested_domains_take_narrower_boundary_layer_pieces_where_one_launch_doe
         assert mynn.MYNN_PBL_COLUMN_CHUNK_MINIMUM <= width < own
         assert int(mynn.resolve_mynn_column_chunk(nz)) == width
         assert priced[-1].peak_envelope_bytes <= free < wide        # the run's own ledger, at the pinned width
-        assert "the widest that fits" in capsys.readouterr().out
+        assert "with room for other programs" in capsys.readouterr().out
     finally:
         mynn.pin_mynn_column_chunk(None)
 
@@ -841,6 +842,7 @@ def _tree_door(monkeypatch, tmp_path, exp, *, source="gfs", rows=None):
     return tree, inputs
 
 
+@requires_cupy
 def test_the_override_lets_every_resident_door_reach_its_constructor(
         tmp_path, monkeypatch, capsys):
     """Over the envelope, under ``--no-memory-gate``: each door proceeds.
@@ -1098,6 +1100,7 @@ def _wrf_door(monkeypatch, tmp_path, exp, door, boundaries):
     return tree, inputs, initialization
 
 
+@requires_cupy
 @pytest.mark.parametrize("door", ["wrfinput", "met_em"])
 def test_the_wrf_input_doors_reach_their_admission_on_their_own_bundles(
         tmp_path, monkeypatch, door):
@@ -1243,6 +1246,7 @@ def test_the_prepared_doors_price_the_masses_a_mapped_cache_carries(
     assert refused.value.need_bytes == tree_need
 
 
+@requires_cupy
 def test_a_cache_sealed_with_water_vapour_edges_is_priced_on_them(
         tmp_path, monkeypatch):
     """A HRRR cache sealed before its boundary carried hydrometeors.

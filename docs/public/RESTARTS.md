@@ -20,6 +20,9 @@ so the resumed run says so and computes radiation on its first step.
 That holds for a forecast of one domain. A forecast with nests started by
 `gpuwm go` goes on only under the version that wrote the checkpoint.
 
+A scheme that a new run computes in 32 bits and the checkpoint's run computed in 64
+goes on in 64, and the restart says so ([Schemes in 32 bits](SCHEMES-IN-32-BITS.md)).
+
 ## May change at a restart
 
 | Setting | Where | Effect |
@@ -100,11 +103,15 @@ strict numerics always does.
 
 This serves nests that move, that wait for a storm, that end with it or that
 start late (they stand where the checkpoint had them, and are born, moved and
-ended again from there), and runs from `wrfinput` and `met_em` files. A member of
-an ensemble ends at its first failure, and the others go on. The frames a nest of its own storm wrote after the
+ended again from there), runs from `wrfinput` and `met_em` files, and the members
+of an ensemble. The frames a nest of its own storm wrote after the
 checkpoint are moved to `evidence/frames-before-step-back-N`, because the storm
 may be found at another time now; every other frame is written again under its
-own name. A run with `--analysis` that goes back inside the
+own name. A member of an ensemble goes back alone. Its hours whose maps are drawn
+keep them; the ones that still wait for other members take the new values.
+Members that step together in one pack each begin again by themselves when the
+pack fails. A branch of `gpuwm ensemble --branch-from` begins again at its branch
+point, in a new `attempt-NNN` folder. A run with `--analysis` that goes back inside the
 analysis window forces only the part that is still missing.
 
 ## May not change

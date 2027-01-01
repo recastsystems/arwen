@@ -225,27 +225,29 @@ class StochasticModelProvider:
             import cupy as array_module
         from cupy.cuda import cufft
         from cupy.fft._fft import _get_cufft_plan_nd
+        from gpuwm.fourier_plans import alone
         shapes = {self.pattern_shape(domain.run) for exp in experiments for domain in exp.domains
                   if self.sppt is not None or self.skebs_psi is not None or any(
                       getattr(domain.run, f"spp_{name}", 0) for name in ("conv", "pbl", "lsm"))}
-        pool = array_module.cuda.MemoryPool()
-        plans = []
-        try:
-            with array_module.cuda.using_allocator(pool.malloc):
-                if array_module.fft.config.enable_nd_planning:
-                    plans.extend(_get_cufft_plan_nd(shape, cufft.CUFFT_C2C,
-                                 axes=(-2, -1), order="C", to_cache=False) for shape in sorted(shapes))
-                else:
-                    keys = {(nx, ny) for ny, nx in shapes} | {(ny, nx) for ny, nx in shapes}
-                    plans.extend(cufft.Plan1d(length, cufft.CUFFT_C2C, batch)
-                                 for length, batch in sorted(keys))
-                return sum(int(plan.work_area.mem.size) for plan in plans)
-        finally:
-            array_module.cuda.get_current_stream().synchronize()
-            plans.clear()
-            import gc
-            gc.collect()
-            pool.free_all_blocks()
+        with alone():
+            pool = array_module.cuda.MemoryPool()
+            plans = []
+            try:
+                with array_module.cuda.using_allocator(pool.malloc):
+                    if array_module.fft.config.enable_nd_planning:
+                        plans.extend(_get_cufft_plan_nd(shape, cufft.CUFFT_C2C,
+                                     axes=(-2, -1), order="C", to_cache=False) for shape in sorted(shapes))
+                    else:
+                        keys = {(nx, ny) for ny, nx in shapes} | {(ny, nx) for ny, nx in shapes}
+                        plans.extend(cufft.Plan1d(length, cufft.CUFFT_C2C, batch)
+                                     for length, batch in sorted(keys))
+                    return sum(int(plan.work_area.mem.size) for plan in plans)
+            finally:
+                array_module.cuda.get_current_stream().synchronize()
+                plans.clear()
+                import gc
+                gc.collect()
+                pool.free_all_blocks()
 
     def bind_model(self, *, model, member_id, seed, prepared_member=None, say=True):
         """Attach full-domain owners before validating a member restart."""

@@ -1744,21 +1744,18 @@ def _pinned_long_step(measured: ClockAdaptation, run) -> ClockAdaptation:
 
 
 #: ``(|u| + |v|) dt / dx`` the longer step keeps to.  Fifth-order advection under the three-stage step is stable to 1.42,
-#: and the controller's Courant number reads ``u`` and ``v`` each by itself.  3 km over the Appalachians, 13 Jan 2024,
+#: and WRF's horizontal Courant number reads each component by itself.  3 km over the Appalachians, 13 Jan 2024,
 #: ``|u| + |v|`` 125 m/s at the start and 129 later: 24 and 30 s clean, 33 and 36 s noise at jet level within the hour.
-_JET_COURANT = 1.25
-
-
 def _under_the_jet(adaptation: ClockAdaptation, run) -> ClockAdaptation:
     """``adaptation`` with the longer step of ``gpuwm domain`` no longer than the wind aloft holds."""
-    from gpuwm.core.adaptive_clock import carries_storm_scale_step
+    from gpuwm.core.adaptive_clock import JET_COURANT, carries_storm_scale_step
 
     jet = None if adaptation.crest is None else adaptation.crest.jet_m_s
     if not jet or adaptation.adaptive_span is None or not carries_storm_scale_step(run):
         return adaptation
     start, low, high = adaptation.adaptive_span
     longest = Fraction(high if adaptation.ceiling is None else min(high, adaptation.ceiling))
-    held = Fraction(math.floor(_JET_COURANT * adaptation.dx / jet * 100.0), 100)
+    held = Fraction(math.floor(JET_COURANT * adaptation.dx / jet * 100.0), 100)
     if held >= longest:
         return adaptation
     return replace(adaptation, ceiling=held, cap_per_km=float(held) / (adaptation.dx / 1000.0), cap_source="jet",

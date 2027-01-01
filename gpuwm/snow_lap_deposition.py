@@ -35,7 +35,7 @@ SPECIES_TABLE = Path(__file__).resolve().parent/"data"/"snow_papers"/"lap_specie
 
 
 def source_row(name: str) -> dict:
-    rows = json.loads(TABLE.read_text())["sources"]
+    rows = json.loads(TABLE.read_text(encoding="utf-8"))["sources"]
     if name not in rows:
         raise SystemExit(f"unknown LAP source {name!r}; table rows: {', '.join(rows)}")
     return rows[name]
@@ -70,7 +70,7 @@ def channels(row: dict) -> list[dict]:
         for key, part in ((phil, "hydrophilic"), (phob, "hydrophobic")):
             dry[key] = terms(f[part]["dry"])
             wet[key] = terms(f[part]["wet"]) + shared(f.get("shared_wet"), members, f[part]["wet"][0])
-    target = [s["diameter_um"] for s in json.loads(SPECIES_TABLE.read_text())["species"][4:]]
+    target = [s["diameter_um"] for s in json.loads(SPECIES_TABLE.read_text(encoding="utf-8"))["species"][4:]]
     d = row["dust"]
     source = [[2 * lo, 2 * hi] for lo, hi in d["radius_um"]]
     frac = overlap_matrix(source, target)
@@ -122,7 +122,7 @@ def fetch(url: str, cache: Path) -> Path:
         while chunk := r.read(1 << 22):
             f.write(chunk)
         whole(r)
-    part.rename(path)
+    part.replace(path)
     return path
 
 
@@ -158,13 +158,13 @@ def produce(source: str, start: datetime, end: datetime, domain: Path, out: Path
                 "channels": channels(row),
                 "target_latitude": str(out/"target_latitude.f64"),
                 "target_longitude": str(out/"target_longitude.f64")}
-    (out/"manifest.json").write_text(json.dumps(manifest, indent=1))
+    (out/"manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     subprocess.run([str(resolve_netcdf_bin()), "snow-lap-deposition", str(out/"manifest.json"),
                     str(out), str(jobs)], check=True)
     if fetched and not keep_downloads:
         for p in fetched:
             p.unlink(missing_ok=True)
-    receipt = json.loads((out/"receipt.json").read_text())
+    receipt = json.loads((out/"receipt.json").read_text(encoding="utf-8"))
     assert receipt["columns"] == columns
     return receipt
 

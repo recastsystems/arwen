@@ -71,6 +71,8 @@ def test_zip64_end_records_match_np_savez(tmp_path, monkeypatch):
 def test_an_archive_written_in_turns_is_the_same_and_holds_one_turn(tmp_path, monkeypatch, packed, limit):
     """The checkpoint of a run in tiles copied every field of its store at once, and ended a 16 GB computer."""
     from gpuwm.core import optional_pinned
+    # Keep exercising the fallback on installations that have the new native entry too.
+    monkeypatch.setattr(npfiles._library(), "gpuwm_npz_write_rows", None, raising=False)
     if limit:
         monkeypatch.setattr(zipfile, "ZIP64_LIMIT", limit)
         monkeypatch.setattr(npfiles, "ZIP64_FROM", limit)
@@ -94,6 +96,63 @@ def test_an_archive_written_in_turns_is_the_same_and_holds_one_turn(tmp_path, mo
     with npfiles.load(turns) as back:
         assert back.files == list(payload)
         assert all(np.asarray(value).tobytes() == back[name].tobytes() for name, value in payload.items())
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_tiled_archive_takes_padded_rows_without_copying_whole_fields(tmp_path, monkeypatch, packed):
+    """Rows cross 1 MiB pieces and only the live columns may reach either the CRC or the archive."""
+    from gpuwm.core import optional_pinned
+    from tilestream.host_rows import _Owner
+
+    if not hasattr(npfiles._library(), "gpuwm_npz_write_rows"):
+        pytest.skip("the installed writer needs the earlier contiguous interface")
+    rng = np.random.default_rng(19)
+    wind = rng.standard_normal((8, 200, 256), dtype=np.float32)
+    ice = np.full_like(wind, np.nan)
+    ice[..., 7:232] = -0.0
+    padded = {"state/wind": np.asarray(_Owner(wind, 225)), "state/ice": ice[..., 7:232],
+              "state/categories": np.arange(160, dtype=">i4").reshape(10, 16)[:, :9]}
+    padded["state/ice"].setflags(write=False)
+    payload = {**padded, "state/empty": np.empty((0, 5), np.float32),
+               "state/fortran": np.asfortranarray(np.eye(12)), "state/backwards": np.eye(15)[::-1, ::2]}
+    dense = {k: v.copy(order="C") if k in padded else v for k, v in payload.items()}
+    expected, path = tmp_path / "dense.npz", tmp_path / "tiled.npz"
+    write = parallel_npz.write_compressed_npz if packed else parallel_npz.write_npz
+    monkeypatch.setattr(npfiles, "ZIP64_FROM", 1 << 20)
+    monkeypatch.setattr(npfiles, "_TURN", 1 << 20)
+    monkeypatch.setattr(optional_pinned, "room", lambda: 0)
+    write(expected, dense, workers=2)
+
+    copied, contiguous = [], np.ascontiguousarray
+
+    def record(array, *args, **kwargs):
+        if any(np.shares_memory(array, field) for field in padded.values()):
+            copied.append(array.nbytes)
+        return contiguous(array, *args, **kwargs)
+
+    monkeypatch.setattr(np, "ascontiguousarray", record)
+    size = write(path, payload, workers=2)
+    assert copied == []
+    assert size == path.stat().st_size and path.read_bytes() == expected.read_bytes()
+    with np.load(path, allow_pickle=False) as archive:
+        for key, field in payload.items():
+            back = archive[key]
+            assert back.dtype == field.dtype and back.shape == field.shape
+            assert back.tobytes() == field.tobytes()
+
+
+def test_padded_rows_require_uniform_strides_and_in_bounds_storage(tmp_path):
+    backing = np.empty((3, 8, 16), dtype=np.float32)
+    assert npfiles._row_layout(backing[:, :, 2:11]) == (36, 64, 23 * 64 + 36)
+    for value in (backing, backing[..., ::2], backing[..., ::-1], backing[:, ::-1, :12],
+                  backing[:, 1:, :12], backing.transpose(1, 0, 2), np.broadcast_to(backing[:1], backing.shape)):
+        assert npfiles._row_layout(value) is None
+    with pytest.raises(ValueError, match="object array"):
+        npfiles.write_archive(tmp_path / "objects.npz", {"bad": np.empty((4, 8), dtype=object)[:, :3]})
+    for step, error in ((backing.nbytes, "backing allocation"), (sys.maxsize - 3, "overflows")):
+        invalid = np.lib.stride_tricks.as_strided(backing, shape=(2, 4), strides=(step, 4))
+        with pytest.raises(ValueError, match=error):
+            npfiles._row_layout(invalid)
 
 
 @pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(), reason="the race needs a free-threaded Python")

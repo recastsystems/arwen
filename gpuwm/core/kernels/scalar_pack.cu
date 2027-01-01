@@ -39,6 +39,7 @@ struct FramePack {
     const real* scalar[PACK_N];
     const real* mup[PACK_N];
     real* out[PACK_N];
+    unsigned long long advected_condensate;  // one bit per scalar in this batch
 };
 
 static __device__ __forceinline__
@@ -112,7 +113,7 @@ void scalar_pack_frame(FramePack p,
                            west, west_t, east, east_t, south, south_t, north, north_t,
                            dtbc, &specified, false)) {
             result = specified;
-        } else if (side >= 0) {
+        } else if (side >= 0 && !(p.advected_condensate & (1ull << n))) {
             const real* value = side == 0 ? west : (side == 1 ? east : (side == 2 ? south : north));
             const real* rate = side == 0 ? west_t : (side == 1 ? east_t : (side == 2 ? south_t : north_t));
             const real* a = p.scalar[n];

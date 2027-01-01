@@ -81,6 +81,7 @@ mod wrf_column_planes;
 mod ivt;
 
 pub mod atlas;
+pub mod film;
 /// Any variable of a file with the row of the field table that draws it.
 pub mod fields;
 pub mod cf_grid;

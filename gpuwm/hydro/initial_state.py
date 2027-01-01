@@ -143,14 +143,14 @@ def _matching_fetch(directory, jobs):
     usable, without claiming integrity evidence they did not record.
     """
     try:
-        receipt = json.loads((directory / "fetch-receipt.json").read_text())
+        receipt = json.loads((directory / "fetch-receipt.json").read_text(encoding="utf-8"))
         parts = {part["name"]: part for part in receipt["slices"]}
         if len(parts) != len(receipt["slices"]) or set(parts) != {name for name, _ in jobs}:
             return None
         payloads = []
         for name, request in jobs:
             if (not (directory / f"{name}.nc").is_file()
-                    or json.loads((directory / f"{name}.request.json").read_text()) != request):
+                    or json.loads((directory / f"{name}.request.json").read_text(encoding="utf-8")) != request):
                 return None
             payloads.append((directory / f"{name}.nc", parts[name]))
         if payloads:
@@ -296,7 +296,7 @@ def source_last_time(row: dict) -> datetime | None:
         return asked[1]
     try:
         proc = offline.run([os.fspath(_rw_zarr()), "coverage", access["store"]], program="rw_zarr", at=access["store"],
-                           capture_output=True, text=True, timeout=180)
+                           capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             return None
         coverage = json.loads(proc.stdout)
@@ -624,7 +624,7 @@ def run_stage(command: str, request: dict, workdir: Path) -> dict:
     req = workdir / f"{command}.request.json"
     req.write_text(json.dumps(request, indent=1), encoding="utf-8")
     proc = subprocess.run([os.fspath(_rw_hydro_init()), command, os.fspath(req)],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(f"rw_hydro_init {command} failed: {proc.stderr[-4000:]}")
     return json.loads(proc.stdout)

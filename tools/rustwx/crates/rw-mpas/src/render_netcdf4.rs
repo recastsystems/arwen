@@ -1,7 +1,8 @@
 //! Lossless storage for the render-frame schema: the DEFAULT container of
 //! every frame `rw_mpas_convert` writes.
 //!
-//! Regional and hex get features together. ArWen's history frames became
+//! Lossless compression is the default since 2026-10-28, and since 2026-10-27
+//! regional and hex get features together. ArWen's history frames became
 //! lossless NetCDF-4 in gpuwm 2.9.10 (`netcdf_writer::Nc4Writer`); hex's map
 //! frames are written here by the same writer. Only the container changes:
 //! every dimension (Time stays the unlimited record dimension), attribute,

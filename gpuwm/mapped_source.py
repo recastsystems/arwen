@@ -356,8 +356,6 @@ def _snapshot_authority(
                 inode=int(path_before.st_ino),
                 mode=int(path_before.st_mode),
             )
-    digest = hashlib.sha256()
-    retained = bytearray() if retain_bytes else None
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) \
         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(path, flags)
@@ -370,10 +368,14 @@ def _snapshot_authority(
                 f"retained authority exceeds {_MAX_RETAINED_AUTHORITY_BYTES} "
                 f"bytes: {path}"
             )
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-            if retained is not None:
-                retained.extend(block)
+        if retain_bytes:
+            data = stream.read()
+            digest = hashlib.sha256(data).hexdigest()
+        else:
+            # A GRIB file can be shared by every grid in a moving window.
+            # Keep the file descriptor bound to both identity checks.
+            data = None
+            _, digest = npfiles.sha256_stream(stream)
         after = os.fstat(stream.fileno())
     path_after = path.stat()
 
@@ -397,14 +399,13 @@ def _snapshot_authority(
         or path_before.st_mode != path_after.st_mode
     ):
         raise ValueError(f"authority changed while snapshotting: {path}")
-    data = None if retained is None else bytes(retained)
     if data is not None and len(data) != after.st_size:
         raise ValueError(f"authority changed while reading: {path}")
     from gpuwm import authority_digests
-    authority_digests.remember(path, path_after, digest.hexdigest())
+    authority_digests.remember(path, path_after, digest)
     return _AuthoritySnapshot(
         path=path,
-        sha256=digest.hexdigest(),
+        sha256=digest,
         size=int(after.st_size),
         mtime_ns=int(after.st_mtime_ns),
         device=int(after.st_dev),

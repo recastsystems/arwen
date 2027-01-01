@@ -155,7 +155,10 @@ def test_a_real_change_during_the_hash_is_still_refused(tmp_path, monkeypatch, c
         else:
             replacement = tmp_path / "next"
             replacement.write_bytes(PAYLOAD)
-            os.replace(replacement, path)
+            try:
+                os.replace(replacement, path)
+            except PermissionError:
+                pytest.skip("this system lets nobody replace a file that is open")
 
     _during_hash(monkeypatch, path, act)
     with pytest.raises(output_identity.OutputChangedError, match="changed"):

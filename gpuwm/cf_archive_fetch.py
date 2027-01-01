@@ -1927,7 +1927,7 @@ def acquire(*, source: str, cycle: datetime, hours: int, cadence: int | None,
             if old is not None:
                 old_manifest = out / "fetch-manifest.json"
                 if old_manifest.is_file():
-                    owned += [entry["path"] for entry in json.loads(old_manifest.read_text())["files"]]
+                    owned += [entry["path"] for entry in json.loads(old_manifest.read_text(encoding="utf-8"))["files"]]
                 owned += [path.name for path in out.glob("*.fetch.json")]
                 for url in old["urls"]:
                     # Primary filenames are the annual key's last component, before its query.

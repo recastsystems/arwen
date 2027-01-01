@@ -62,6 +62,8 @@ pub struct Kept<'a> {
     pub lat: &'a [f64],
     pub lon: &'a [f64],
     pub ps: &'a [f64],
+    /// Height of the lowest mass level above the ground, m.
+    pub above: &'a [f64],
     pub terrain: &'a [f64],
     pub t2: &'a [f64],
     pub q2: &'a [f64],
@@ -156,7 +158,7 @@ fn notes_table() -> Map<String, Value> {
 
 /// The surface planes of one frame. Runs in the caller's rayon pool.
 pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface> {
-    let Kept { nx, ny, nz, lat, lon, p, t_c, z, ps, terrain, t2, q2, u10, v10 } = g;
+    let Kept { nx, ny, nz, lat, lon, p, t_c, z, ps, above, terrain, t2, q2, u10, v10 } = g;
     let n = nx * ny;
     let mut planes: Vec<Plane> = vec![];
     let mut absent: Map<String, Value> = Map::new();
@@ -252,11 +254,20 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     let hagl: Vec<f64> = z.par_iter().enumerate().with_min_len(crate::CELLS_PER_TASK).map(|(idx, hv)| hv - terrain[idx % n]).collect();
     lap(&mut stages, "seed_ms");
 
-    // 3. Sea-level pressure, the map's: the reduction, then the smoothing over high ground.
+    // 3. Sea-level pressure, the map's: the reduction from the pressure at the ground, then the smoothing over high ground.
+    // That pressure is PSFC, on a fine grid the lowest level's brought down (wrf-core's ground_pressure); the parcels of
+    // stage 4 start from it too.
+    let fine = rw_mpas::mslp::starts_from_lowest_level(f.global_attr_f64("DX").unwrap_or(f64::NAN));
+    let lowest: Vec<f64> = (0..if fine { n } else { 0 })
+        .into_par_iter()
+        .with_min_len(crate::CELLS_PER_TASK)
+        .map(|ij| rw_mpas::mslp::ground_pressure_pa(p[ij], tk[ij], qv[ij], above[ij]).unwrap_or(ps[ij]))
+        .collect();
+    let ground: &[f64] = if fine { &lowest } else { ps };
     let mut values: Vec<f32> = (0..n)
         .into_par_iter()
         .with_min_len(crate::CELLS_PER_TASK)
-        .map(|ij| rw_mpas::mslp::shuell_mslp_pa(ps[ij], terrain[ij], tk[ij], qv[ij], z[ij]) as f32)
+        .map(|ij| rw_mpas::mslp::shuell_mslp_pa(ground[ij], terrain[ij], tk[ij], qv[ij], z[ij]) as f32)
         .collect();
     drop(z);
     let terrain32: Vec<f32> = terrain.iter().map(|z| *z as f32).collect();
@@ -270,7 +281,7 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
     // 4. Instability: wrf-core's sbcape, sbcin, mlcape and mucape, the same numbers, in one pass over the columns
     // (crate::cape); then the freezing level.
     let names = ["sbcape_jkg", "sbcin_jkg", "mlcape_jkg", "mucape_jkg"];
-    match isolate("sbcape, sbcin, mlcape and mucape", || crate::cape::planes(&p, &t_c, &qv, &hagl, ps, t2, q2, n, nz)) {
+    match isolate("sbcape, sbcin, mlcape and mucape", || crate::cape::planes(&p, &t_c, &qv, &hagl, ground, t2, q2, n, nz)) {
         Ok(c) => {
             for (name, v) in names.into_iter().zip([c.sbcape, c.sbcin, c.mlcape, c.mucape]) {
                 planes.push(Plane { name, units: "J/kg", data: plane32(&v) });

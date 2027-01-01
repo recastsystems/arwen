@@ -79,7 +79,7 @@ def physical_route(monkeypatch, tmp_path):
         mapped.clear()
         result = gfs_direct.prepare_gfs_wrf(
             **{**arguments, "output_root": tmp_path / name}, stock_wrf_export=False, **kwargs)
-        identity = json.loads((tmp_path / name / "prepared-cache" / "header.json").read_text())["identity"]
+        identity = json.loads((tmp_path / name / "prepared-cache" / "header.json").read_text(encoding="utf-8"))["identity"]
         return result, identity, tuple(initialized), tuple(mapped)
 
     return prepare, snapshots, arguments, initialized
@@ -139,7 +139,7 @@ def test_gfs_replacement_refuses_drift_before_native_initialization(physical_rou
     prepare, _, _, initialized = physical_route
     prepare("capture", physical_output_store=tmp_path / "physical")
     manifest = tmp_path / "physical" / "physical-store.json"
-    document = json.loads(manifest.read_text())
+    document = json.loads(manifest.read_text(encoding="utf-8"))
     if drift == "grid":
         document["grid"]["dx_m"] += 1
     elif drift == "times":
@@ -148,7 +148,7 @@ def test_gfs_replacement_refuses_drift_before_native_initialization(physical_rou
         document["source"]["relative_humidity_convention"] = "ice"
     else:
         document["source"]["static_identity"]["fields"]["HGT_M"]["sha256"] = "0" * 64
-    manifest.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    manifest.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
     with pytest.raises(ValueError, match={"grid": "grid|geometry", "times": "valid times",
                                         "source": "source authority", "static": "static"}[drift]):
         prepare("refused", physical_input_store=manifest.parent)

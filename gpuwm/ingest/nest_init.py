@@ -2165,6 +2165,45 @@ def _fork_start_emission(number, emission, cfg) -> None:
         launch_wrf39_start_emission(number, emission, dx=cfg.dx, dy=cfg.dy)
 
 
+def close_birth_numbers(state, cfg) -> dict | None:
+    """Give a nest filled from its live parent the particle numbers its interpolated masses lack.
+
+    THE BREAKAGE THIS PREVENTS (21 May 2024 19 UTC, a 1 km Thompson nest born over a 3 km parent): mass and number are
+    interpolated and limited apart from each other, so at the edges of the echoes 4,125 cells kept a trace of rain with
+    no drops. The birth frame drew them as drops of millimetres: 453 speckles of 25 to 50 dBZ in clear air, none of
+    them in the parent. ``gpuwm downscale`` closes its child the same way (:mod:`gpuwm.ingest.handover_numbers`, on
+    under the same key, off in strict numerics and ``physics.mode = "exact"``). Needs the state's pressure and volume.
+    """
+    from gpuwm.ingest import handover_numbers as hn
+
+    if not getattr(cfg, "moist", False) or not hn.closure_active(cfg):
+        return None
+    from gpuwm.boundary_fields import graupel_volume_field
+    mp = int(cfg.mp_physics)
+    pairs = hn.handover_number_pairs(mp, cfg)
+    held = lambda names: {name: value for name in names if (value := getattr(state, name, None)) is not None}
+    masses, numbers = held(mass for mass, _ in pairs), held(number for _, number in pairs)
+    if volume := graupel_volume_field(mp):
+        numbers.update(held((volume,)))
+    if not masses or not numbers:
+        return None
+    shape = state.qv.shape
+
+    def density(idx):
+        return 1.0 / hn.take(state.alt, idx, shape).astype("float64")
+
+    def temperature(idx):
+        base = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
+        theta = hn.take(base, idx, shape).astype("float64") + hn.take(state.thp, idx, shape)
+        if state.use_theta_m:
+            theta = theta / (1.0 + c.RVOVRD * hn.take(state.qv, idx, shape))
+        return hn.temperature_from_theta(theta, hn.take(state.p, idx, shape))
+
+    return hn.close_numbers(mp, masses, numbers, rho=density, temperature=temperature,
+                            rimed=int(getattr(cfg, "morr_rimed_ice", 1)), nwfa=getattr(state, "nwfa", None),
+                            bound_thompson=True)
+
+
 def parent_only_init(child_dc: DomainConfig,
                      parent_node: DomainNode, *,
                      scratch_arena=None,
@@ -2477,9 +2516,10 @@ def parent_only_init(child_dc: DomainConfig,
         clamped.update(extra_clamped)
         clamped.update(chem_clamped)
 
-    seed_rk_time_t_copies(child)
     _set_map_fields(child, grid)
     update_diagnostics(child, cfg.hypsometric_opt)
+    close_birth_numbers(child, cfg)
+    seed_rk_time_t_copies(child)
     return ChildInitResult(
         state=child, grid=grid, coord=coord, real=None,
         static_fields=None, horizontal=None, soil=None, domain=child_dc,

@@ -174,12 +174,12 @@ pub fn write_frame(
     let encoded = cs::encode_main(&columns_write(&g, &td2, domain, member, valid, tile, exact, run))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let encode_ms = started.elapsed().as_secs_f64() * 1e3;
-    let WrfGrid { nx, ny, nz, lat, lon, p, z, t, td, u, v, omega, ps, terrain, t2, q2, u10, v10 } = g;
+    let WrfGrid { nx, ny, nz, lat, lon, p, z, t, td, u, v, omega, ps, above, terrain, t2, q2, u10, v10 } = g;
     // Freed side by side: a 1 km globe's grid is tens of GB of pages to hand back.
     vec![td, u, v, omega].into_par_iter().for_each(drop);
     let started = std::time::Instant::now();
     let kept = surface::Kept {
-        nx, ny, nz, p, t_c: t, z, lat: &lat, lon: &lon, ps: &ps, terrain: &terrain, t2: &t2, q2: &q2, u10: &u10, v10: &v10,
+        nx, ny, nz, p, t_c: t, z, lat: &lat, lon: &lon, ps: &ps, above: &above, terrain: &terrain, t2: &t2, q2: &q2, u10: &u10, v10: &v10,
     };
     let (mut planes, mut notes, mut stages) = match surface::compute(f, src, ti, kept) {
         Ok(s) => (s.planes, s.notes, s.stages),
@@ -363,6 +363,7 @@ mod tests {
             v: v3(&|k, _, _| 5.0 - k as f64),
             omega: v3(&|_, _, _| f64::NAN),
             ps: v2(&|_, _| 98_000.0),
+            above: v2(&|_, _| 50.0),
             terrain: v2(&|_, _| 250.0),
             t2: v2(&|_, _| 300.0),
             q2: v2(&|_, _| 0.012),

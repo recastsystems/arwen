@@ -80,6 +80,7 @@ import shlex
 import shutil
 import textwrap
 import tomllib
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from fractions import Fraction
@@ -5675,6 +5676,50 @@ def _governing_tiles(exp) -> list:
     return [streaming.options_for_domain(dc, tree_options) for dc in exp.domains]
 
 
+#: Columns the radiation takes at once in this sizing, and whether a scheme with fixed pieces was sized
+#: (:func:`_with_radiation_pieces`).
+_RADIATION_PIECES: ContextVar[dict | None] = ContextVar("gpuwm_domain_radiation_pieces", default=None)
+
+
+def _with_radiation_pieces(attempt):
+    """``attempt()``, and where no layout fits, again with the widest pieces of the radiation that let one fit.
+
+    The run takes them by itself on such a card (:func:`gpuwm.core.streaming.radiation_pieces_that_run`), so the file
+    names no number. A layout that fits today is not sized again: with narrower pieces it could be larger, and slower.
+    THE BREAKAGE: RRTM/Dudhia with 300 levels had no layout at all on an 8 GB card.
+    """
+    from gpuwm.config import DEFAULT_COLUMN_CHUNK
+    from gpuwm.core.preflight import recommend_column_chunk
+    from gpuwm.core.streaming import LEAST_RADIATION_PIECE
+
+    pieces = dict(width=None, sized=False)
+    token = _RADIATION_PIECES.set(pieces)
+    try:
+        try:
+            return attempt()
+        except DomainFitError as error:
+            if not pieces["sized"] or error.memory_record() is None and error.resource != "vram":
+                raise
+            refusal = error
+        done = []
+
+        def fits(width):
+            pieces["width"] = int(width)
+            print(f"radiation: no layout fits with {DEFAULT_COLUMN_CHUNK:,} columns at once; trying {width:,}, which "
+                  "the run takes by itself on such a card (the same forecast, a longer radiation call)")
+            try:
+                done.append(attempt())
+            except DomainFitError:
+                return False
+            return True
+        if recommend_column_chunk(None, 0, start_chunk=DEFAULT_COLUMN_CHUNK // 2, floor=LEAST_RADIATION_PIECE,
+                                  fits=fits) is None:
+            raise refusal
+        return done[0]
+    finally:
+        _RADIATION_PIECES.reset(token)
+
+
 def _sizing_phases(exp, *, free_bytes: int, machine=None,
                    tiles_room: bool = False, **kwargs):
     """Price the emitted route against the declared card, including refusals.
@@ -5699,8 +5744,13 @@ def _sizing_phases(exp, *, free_bytes: int, machine=None,
     from gpuwm.core.mynn_pbl_scratch import (
         MYNN_ONE_LAUNCH_CARD_BYTES, mynn_pricing_memory, mynn_pricing_total_bytes)
     from gpuwm.core.child_price_terms import card_not_asked
-    from gpuwm.core.preflight import run_narrows_mynn
+    from gpuwm.core.preflight import radiation_in_pieces, run_narrows_mynn
 
+    pieces = _RADIATION_PIECES.get()
+    if pieces is not None and exp.column_chunk_by == "default" and radiation_in_pieces(exp):
+        pieces["sized"] = True
+        if pieces["width"] is not None:
+            exp = replace(exp, column_chunk=pieces["width"], column_chunk_by="card")
     # The run walks in pieces only where one launch is above its budget; a size that is searched keeps a headroom of it.
     # THE BREAKAGE: a stated price took the pieces a headroom early, 256 MB below what the run then held in one launch.
     room = int(free_bytes) - EXTERNAL_MARGIN_BYTES
@@ -7343,7 +7393,7 @@ def pace_line(exp: ExperimentConfig, *, chosen: bool) -> str | None:
     if hour is not None:
         seconds, card = hour
         said.append(f"one forecast hour takes about {_duration(5.0 * max(1, round(seconds / 5.0)))} on an {card} "
-                    f"(measured on one storm day with mp {exp.domains[0].run.mp_physics} at {exp.domains[0].run.dx / 1000:g} km, "
+                    f"(measured on one day with mp {exp.domains[0].run.mp_physics} at {exp.domains[0].run.dx / 1000:g} km, "
                     "radiation and files counted, the start of the run not); a slower card takes longer")
     if chosen:
         run = exp.domains[0].run
@@ -8324,7 +8374,19 @@ def _domain_target_hardware(args, sizing_budget=None):
 @one_question()
 def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                 memory: dict | None = None) -> int:
-    """``gpuwm domain``: :func:`_domain_main`, each warning sentence printed once.
+    """``gpuwm domain``: :func:`_domain_main_at_a_width`, from the same arguments for every width it is tried with."""
+    asked = dict(vars(args))
+
+    def attempt():
+        vars(args).clear()
+        vars(args).update(asked)
+        return _domain_main_at_a_width(args, sizing_budget=sizing_budget, memory=memory)
+    return _with_radiation_pieces(attempt)
+
+
+def _domain_main_at_a_width(args, *, sizing_budget: SizingBudget | None = None,
+                            memory: dict | None = None) -> int:
+    """:func:`_domain_main`, each warning sentence printed once.
 
     The emitted file is loaded to be written and again by the handed-off
     ``gpuwm check``; both loads raise the same loader warnings.

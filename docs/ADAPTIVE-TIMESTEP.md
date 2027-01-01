@@ -334,10 +334,14 @@ dt slower than the steps it saves.
 **+1.1% on the median against a 2.5% SE** — under the measurement
 host's noise floor.
 
-The nest coupling costs nothing extra: every domain runs its own
-controller, and the nest's step is snapped to a *divisor* of its
-parent's.  `parent_time_step_ratio` was already independent of
-`parent_grid_ratio`; they are equal only by convention.
+Each domain runs its own controller. A nest starts the parent interval
+with a step that divides the parent's step. For an adaptive nest with no
+children, the driver also reads the Courant numbers between solves when
+there is room for a shorter step. If either limit is exceeded, it splits
+the remaining steps in two, subject to the minimum step and the limit
+on substeps. Any leftover ticks go to the last solves so the nest
+reaches the parent exactly before feedback. The parent continues on its
+original clock. The single-domain timing above excludes these extra reads.
 
 ---
 

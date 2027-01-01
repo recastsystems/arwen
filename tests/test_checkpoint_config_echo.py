@@ -64,6 +64,9 @@ _SEAICE_BOUND = ("seaice_prognostic", "seaice_initial_thickness",
 #: Every default-off field restart._drop_default_off_run_keys drops at its
 #: default, moved, as (overrides, the keys the echo must then carry).
 MOVED = {
+    "nest_storm_start": (dict(nest_storm_start=True, moist=True, mp_physics=6,
+                             terrain_opt=1, wsm6_conservative_surface=True),
+                         {"nest_storm_start", "wsm6_conservative_surface"}),
     "umove": (dict(umove=12.0), {"umove"}),
     "vmove": (dict(vmove=-8.0), {"vmove"}),
     "output_diagnostics": (dict(output_diagnostics=1), {"output_diagnostics", "diag_int", "wind_int"}),
@@ -375,6 +378,8 @@ DEFAULT_OFF = frozenset({
     # domain with the archive on (restart._drop_inert_nest_archive); this
     # fixture is not nested, so it is absent, as in a 2.9.6 header.
     "nest_accumulation_archive",
+    # Keep older checkpoints valid when live storm startup is off.
+    "nest_storm_start",
     # 2.9.4 capabilities campaign, each absent at its default as in a 2.9.3
     # header: development branch's 3-D PWP controls (dropped with the
     # ocean off), development branch's default-on shadow (explicit 0 binds),

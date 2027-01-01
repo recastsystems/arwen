@@ -453,14 +453,17 @@ def urlopen(request, timeout=30):
 #: ``{server: time.monotonic()}`` of those that opened no connection, for the domains one runner starts
 #: (:func:`_one_start`); None outside a runner.  It ends with the runner and is never written down.
 _NOT_OPENED = contextvars.ContextVar('gpuwm_lake_not_opened', default=None)
+_START_LINES = contextvars.ContextVar('gpuwm_lake_start_lines', default=None)
 
 
 @contextlib.contextmanager
 def _one_start():
     token = _NOT_OPENED.set({})
+    lines = _START_LINES.set(set())
     try:
         yield
     finally:
+        _START_LINES.reset(lines)
         _NOT_OPENED.reset(token)
 
 
@@ -744,7 +747,7 @@ def acquire_field(row, field, valid_time, bounds, cache, attempts=None):
     note = Path(shared)/(hashlib.sha256('\n'.join((field['name'], *days[0])).encode()).hexdigest()+'.json')
     with _held(note.with_suffix('.lock')):
         try:
-            answer = json.loads(note.read_text())
+            answer = json.loads(note.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             answer = {}
         if answer.get('unavailable'):
@@ -768,7 +771,7 @@ def acquire_field(row, field, valid_time, bounds, cache, attempts=None):
         def settle(**what):
             _wait_unless_stopped(0)
             attempts.extend(asked)
-            note.write_text(json.dumps(dict(what, attempts=asked), indent=1))
+            note.write_text(json.dumps(dict(what, attempts=asked), indent=1), encoding="utf-8")
         try:
             path, url = _newest_served(row, field, valid_time, bounds, cache, asked)
         except LakeAnalysisUnavailable as e:
@@ -806,7 +809,7 @@ def _remembered(cache, url, stamp, rule):
     if not rule:
         return None
     try:
-        note = json.loads(_refusal_note(cache, url).read_text())
+        note = json.loads(_refusal_note(cache, url).read_text(encoding="utf-8"))
         asked = utc(note['asked'])
         if (note['url'] == url and _final(stamp, asked, rule)
                 and asked <= _now() < asked+timedelta(days=rule['kept_days'])):
@@ -825,7 +828,7 @@ def _remember(cache, url, stamp, rule, told):
     partial = _partial_path(note)
     try:
         partial.write_text(json.dumps(dict(url=url, asked=asked.isoformat(), outcome=told['outcome'], said=told['said']),
-                                      indent=1))
+                                      indent=1), encoding="utf-8")
         replace_file_with_retry(partial, note)
     except OSError:
         with contextlib.suppress(OSError):
@@ -2066,6 +2069,19 @@ def knowing_input_lake_cells(lake_mask, build):
     return wrapped
 
 
+def _start_line(receipt):
+    """Keep automatic download details in the receipt, including every failed attempt."""
+    if receipt.get('requested') == 'auto':
+        status = receipt.get('status')
+        if status == 'forcing_fallback':
+            return 'note: No lake update was available. Lakes use the input temperatures.'
+        if status == 'outside_source_coverage':
+            return 'note: Lakes here use the input temperatures.'
+        if status in ('partial_forcing_fallback', 'combined', 'bound'):
+            return 'note: Lakes use available updates and keep input values elsewhere.'
+    return describe(receipt)
+
+
 def publish_receipt(receipt):
     """Write the receipt beside the lake cache, record its path, print the one line."""
     receipt_dir = Path(os.environ.get('GPUWM_LAKE_RECEIPT_DIR', os.environ.get('GPUWM_LAKE_STATE_CACHE', str(Path.home()/'.gpuwm/cache/lake-state'))))
@@ -2073,8 +2089,13 @@ def publish_receipt(receipt):
     key = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()[:16]
     receipt_path = receipt_dir/f'lake-init-{key}.json'
     receipt['receipt_path'] = str(receipt_path)
-    receipt_path.write_text(json.dumps(receipt, indent=2)+'\n')
-    print(describe(receipt), file=sys.stderr, flush=True)
+    receipt_path.write_text(json.dumps(receipt, indent=2)+'\n', encoding="utf-8")
+    line = _start_line(receipt)
+    shown = _START_LINES.get()
+    if shown is None or line not in shown:
+        print(line, file=sys.stderr, flush=True)
+        if shown is not None:
+            shown.add(line)
     return receipt
 
 

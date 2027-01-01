@@ -42,6 +42,8 @@ def _kernel32():
         kernel32.GetExitCodeProcess.restype = wintypes.BOOL
         kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
         kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
         _KERNEL32 = kernel32
@@ -291,11 +293,8 @@ def signal_process(record: Any, sig: int, *, tree: bool = False) -> bool:
 def _windows_end(pid: int, record: dict[str, Any], tree: bool) -> bool:
     """End the Windows process ``record`` names (and its tree), holding its handle so the PID cannot move."""
 
-    import ctypes
-    from ctypes import wintypes
-
     kernel32 = _kernel32()
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
     if not handle:
         return False
     try:
@@ -304,11 +303,16 @@ def _windows_end(pid: int, record: dict[str, Any], tree: bool) -> bool:
         command = ["taskkill", "/F", *(["/T"] if tree else []), "/PID", str(pid)]
         done = subprocess.run(command, capture_output=True, timeout=30,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        code = wintypes.DWORD()
-        still = bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
-        if done.returncode and still:
+        # taskkill can return before the server releases the card. Wait for the original
+        # process to finish, even when its exit code is already available.
+        status = kernel32.WaitForSingleObject(handle, 0 if done.returncode else 10_000)
+        if status == 0:  # WAIT_OBJECT_0, including a process that ended before taskkill
+            return True
+        if done.returncode:
             raise OSError(done.stderr.decode("utf-8", "replace").strip() or f"taskkill could not end process {pid}")
-        return True
+        if status == 258:  # WAIT_TIMEOUT
+            raise TimeoutError(f"process {pid} did not end within 10 seconds of taskkill")
+        raise OSError(f"could not wait for process {pid} to end (status {status})")
     finally:
         kernel32.CloseHandle(handle)
 

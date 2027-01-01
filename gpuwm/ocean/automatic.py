@@ -140,7 +140,7 @@ def prepare_atmosphere(*,grid,latitude,longitude,state,physics,start_time,run_se
             physical={k:v for k,v in identity.items() if k!='end'}
             covering=[]
             for candidate in (cache/'prepared').glob('*/receipt.json'):
-                previous=json.loads(candidate.read_text())
+                previous=json.loads(candidate.read_text(encoding="utf-8"))
                 prior=previous.get('identity',{})
                 if (previous.get('status')=='complete' and
                         {k:v for k,v in prior.items() if k!='end'}==physical and
@@ -148,7 +148,7 @@ def prepare_atmosphere(*,grid,latitude,longitude,state,physics,start_time,run_se
                     covering.append((prior['end'],candidate))
             if covering:receipt_path=min(covering)[1]
         if receipt_path.is_file():
-            receipt=json.loads(receipt_path.read_text())
+            receipt=json.loads(receipt_path.read_text(encoding="utf-8"))
         else:
             entry.mkdir(parents=True,exist_ok=True)
             # A failed preparation gets its own attempt folder. A retry can
@@ -162,12 +162,12 @@ def prepare_atmosphere(*,grid,latitude,longitude,state,physics,start_time,run_se
                              "cosalpha":"cosalpha","sinalpha":"sinalpha","map_factor":"map_factor","dx":grid.dx,"dy":grid.dy,
                              **{name:name for name in surface}}}
             request_path=request_dir/"prepare.json"
-            request_path.write_text(json.dumps(request,indent=2)+"\n")
+            request_path.write_text(json.dumps(request,indent=2)+"\n", encoding="utf-8")
             run_preparation(binary,request_path,request_dir/"prepare.log")
-            receipt=json.loads((attempt/"receipt.json").read_text())
+            receipt=json.loads((attempt/"receipt.json").read_text(encoding="utf-8"))
             receipt["identity"]=identity;receipt["request_path"]=str(request_path)
             temporary=receipt_path.with_suffix(".json.new")
-            temporary.write_text(json.dumps(receipt,indent=2)+"\n");temporary.replace(receipt_path)
+            temporary.write_text(json.dumps(receipt,indent=2)+"\n", encoding="utf-8");temporary.replace(receipt_path)
         if receipt.get("status")!="complete" or receipt.get("source_grid_sha256")!=identity["source_grid_sha256"]:
             raise ValueError("automatic wave preparation receipt does not match the atmosphere grid")
         prepared=PreparedWaves(receipt["prepared"])

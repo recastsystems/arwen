@@ -35,7 +35,7 @@ def source_inventory(source: str) -> SeedInventory:
     fields = set(adapter.seed_fields)
     levels = ()
     if adapter.packaged_profile is not None:
-        mapping = json.loads(packaged_authorities(adapter.packaged_profile)["mapping"].read_text())
+        mapping = json.loads(packaged_authorities(adapter.packaged_profile)["mapping"].read_text(encoding="utf-8"))
         fields.update(mapping.get("fields", {}))
         vertical = mapping.get("coordinates", {}).get("vertical", {})
         if vertical.get("kind") == "pressure" and vertical.get("units") == "Pa":

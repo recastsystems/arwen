@@ -9,6 +9,7 @@ from gpuwm.core.devices import DeviceOptions
 from gpuwm.core.cfl_inventory import fold_cfl_words, WRF_CFL_WORDS
 from tilestream import driver, harness, multigpu, physics_inventory
 from tilestream.ranks import RankedRun, RankedRunError, choose_transports
+from conftest import requires_cupy
 
 
 def test_ranked_plan_acoustic_ceiling_and_forcing():
@@ -101,7 +102,8 @@ def test_cfl_device_fold_matches_atomic_word_arithmetic():
     assert np.array_equal(got[:, 0].view(np.float32), [3., 3.])
     assert np.array_equal(got[:, 3].view(np.float32), [8., 8.])
     assert np.array_equal(got[:, 1:3], [[6, 6], [9, 9]])
-    assert np.all(got[:, 4:] == 21)
+    assert np.all(got[:, 4:-1] == 21)
+    assert np.all(got[:, -1] == 7)  # maximum of local sums
     overflow = np.zeros((2, WRF_CFL_WORDS), np.uint32)
     overflow[:, 2] = [0xffffffff, 2]
     assert fold_cfl_words(overflow)[2] == 1
@@ -341,6 +343,7 @@ def test_rrtmgp_tables_upload_once_per_card_under_concurrent_slabs(monkeypatch):
     assert tables._device == {0: results[0]}
 
 
+@requires_cupy
 def test_thompson_tables_load_once_and_wait_on_the_uploading_stream(monkeypatch):
     """Thompson's device tables: one load per card, waited on its own stream.
 
@@ -366,7 +369,7 @@ def test_thompson_tables_load_once_and_wait_on_the_uploading_stream(monkeypatch)
         time.sleep(0.02)
         return SimpleNamespace(roundtrip_verified=True)
     monkeypatch.setattr(classic, "load_validated_classic_tables",
-                        lambda root, version="wrf_461": None)
+                        lambda root, version="wrf_461", begun=None: None)
     monkeypatch.setattr(classic, "_upload_table_set", slow_upload)
     monkeypatch.setattr(classic, "_DEVICE_CACHE", {})
     results = _race(fake, lambda: classic.load_classic_device_tables(

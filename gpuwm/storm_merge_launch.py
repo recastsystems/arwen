@@ -43,7 +43,7 @@ def prepare_launch(args, config, payload):
     if getattr(args, "data_dir", None):
         raise ValueError("storm merge's canonical source needs its own full-field fetch directory; omit --data-dir or select the canonical source row explicitly")
     text = emit_experiment_toml(raw)
-    output.write_text(text)
+    output.write_text(text, encoding="utf-8")
     args.config = output
     print(f"go: TC initialization selects {selected} from {source}'s canonical preparation row: {output}")
     return output, raw

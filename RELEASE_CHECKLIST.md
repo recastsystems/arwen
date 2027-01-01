@@ -137,6 +137,14 @@ reproduce them, not because their proofs are optional:
       <packet>/gpuwm_*.whl`. The cut publisher runs it and stops at anything
       that is gone: put it back, or write the owner's yes to that one item, with
       its reason, into `tools/release/dropped_names.tsv`.
+- [ ] Compare the names of the fields in the history files with the last public
+      version: run the small case at the head of
+      `tools/release/history_fields.py` whole, in tiles, with a nest and as an
+      ensemble, then `python tools/release/history_fields.py compare
+      tools/release/history_fields.json new.json`. A name that is gone, or that
+      one way lacks, is put back or gets its reason in
+      `tools/release/dropped_history_fields.tsv`; `new.json` becomes
+      `history_fields.json` with the release.
 - [ ] **The committed public snapshot tree equals the verified snapshot,
       file for file, BEFORE the tag.**  Compare `git ls-tree -r HEAD
       --name-only` in the public repo against `find . -type f` in the

@@ -128,7 +128,7 @@ def test_the_older_port_layout_is_read_the_same_way(tmp_path):
     receipt = admit_parent_device(port_root=root, cells=10, mesh="m",
                                   card=_card(16_000))
     assert receipt["sized"] is True
-    assert receipt["model_module"].endswith("mpas_port/device_admission.py")
+    assert Path(receipt["model_module"]) == Path(root) / "src/mpas_port/device_admission.py"
 
 
 def test_a_port_with_no_admission_model_is_run_unsized_and_says_so(tmp_path):

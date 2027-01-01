@@ -183,8 +183,7 @@ def test_a_split_that_names_one_card_twice_still_writes_its_receipt():
 
 
 def test_one_distinct_card_streams_in_the_table_s_own_write_mode():
-    """``ids = [0, 0]`` streams with one worker, and was planned with the two
-    stores several cards need."""
+    """Repeated IDs use one worker. Distinct cards honour the requested write mode."""
     from gpuwm.core import streaming
     machine = streaming.planner_machine(vram_bytes=24 * 2**30, name="test")
     exp = _experiment("on")
@@ -193,6 +192,8 @@ def test_one_distinct_card_streams_in_the_table_s_own_write_mode():
                                             machine=machine, reason="test")
         return found.write_mode, found.cards
     assert road((0, 0)) == ("ring", ())
+    assert road((0, 1)) == ("ring", (0, 1))
+    exp = _experiment("on", write_mode="shadow")
     assert road((0, 1)) == ("shadow", (0, 1))
 
 

@@ -137,30 +137,40 @@ __device__ __forceinline__ double tn396_height(double tv_star, double ps, double
 
 // ---- group_b.rs twins ------------------------------------------------------
 
-struct Col {
-    int nz;
-    double pi[NZ_MAX + 1];
-    double lnpi[NZ_MAX + 1];
-    double zi[NZ_MAX + 1];
-    double pm[NZ_MAX];
-    double lnp[NZ_MAX];
-    double tk[NZ_MAX];
-    double tv[NZ_MAX];
-    double q[NZ_MAX];
-    double uu[NZ_MAX];
-    double vv[NZ_MAX];
+// Read the shared state in place.  Copying ten arrays of NZ_MAX doubles
+// per thread reserved several GiB of local memory on large cards even for
+// a small grid. Adjacent threads now read adjacent words at each level.
+struct Profile {
+    const float* data;
+    long long stride;
+    __device__ __forceinline__ double operator[](int k) const {
+        return (double)data[k * stride];
+    }
 };
 
-__device__ __forceinline__ double interp_mass(const Col& s, double p_t, double lnp_t, const double* a) {
-    int k = 0;
-    while (k + 1 < s.nz) {
-        if (p_t <= s.pm[k] && p_t >= s.pm[k + 1]) {
-            double w = (lnp_t - s.lnp[k]) / (s.lnp[k + 1] - s.lnp[k]);
-            return a[k] + w * (a[k + 1] - a[k]);
-        }
-        k += 1;
+struct Col {
+    int nz;
+    Profile pi, zi, pm, tk, tv, q, uu, vv;
+};
+
+// Share the bracket and its two logarithms across temperature, moisture
+// and both wind components at one pressure.
+struct Bracket {
+    int k;
+    double w;
+    __device__ __forceinline__ double at(Profile a) const {
+        return k < 0 ? dnan() : a[k] + w * (a[k + 1] - a[k]);
     }
-    return dnan();
+};
+
+__device__ __forceinline__ Bracket bracket(const Col& s, double p_t, double lnp_t) {
+    for (int k = 0; k + 1 < s.nz; ++k) {
+        if (p_t <= s.pm[k] && p_t >= s.pm[k + 1]) {
+            double lo = wm_ln(s.pm[k]);
+            return {k, (lnp_t - lo) / (wm_ln(s.pm[k + 1]) - lo)};
+        }
+    }
+    return {-1, 0.0};
 }
 
 __device__ __forceinline__ double temperature_at(const Col& s, double p_t, double lnp_t, double t_star, double pg, double zs) {
@@ -168,9 +178,9 @@ __device__ __forceinline__ double temperature_at(const Col& s, double p_t, doubl
     if (p_t < s.pm[nz - 1]) {
         return dnan();
     } else if (p_t <= s.pm[0]) {
-        return interp_mass(s, p_t, lnp_t, s.tk);
+        return bracket(s, p_t, lnp_t).at(s.tk);
     } else if (p_t <= pg) {
-        double w = (lnp_t - s.lnp[0]) / (s.lnpi[0] - s.lnp[0]);
+        double w = (lnp_t - wm_ln(s.pm[0])) / (wm_ln(s.pi[0]) - wm_ln(s.pm[0]));
         return s.tk[0] + w * (t_star - s.tk[0]);
     } else {
         return tn396_temperature(t_star, pg, zs, p_t);
@@ -182,9 +192,9 @@ __device__ __forceinline__ double virtual_temperature_at(const Col& s, double p_
     if (p_t < s.pm[nz - 1]) {
         return dnan();
     } else if (p_t <= s.pm[0]) {
-        return interp_mass(s, p_t, lnp_t, s.tv);
+        return bracket(s, p_t, lnp_t).at(s.tv);
     } else if (p_t <= pg) {
-        double w = (lnp_t - s.lnp[0]) / (s.lnpi[0] - s.lnp[0]);
+        double w = (lnp_t - wm_ln(s.pm[0])) / (wm_ln(s.pi[0]) - wm_ln(s.pm[0]));
         return s.tv[0] + w * (tv_star - s.tv[0]);
     } else {
         return tn396_temperature(tv_star, pg, zs, p_t);
@@ -234,23 +244,9 @@ extern "C" __global__ void woof_post_b_column(
         return;
     }
 
-    Col s;
-    s.nz = nz;
-    for (int k = 0; k <= nz; ++k) {
-        s.pi[k] = (double)pint[k * n2 + cell];
-        s.lnpi[k] = wm_ln(s.pi[k]);
-        s.zi[k] = (double)zint[k * n2 + cell];
-    }
-    for (int k = 0; k < nz; ++k) {
-        long long c = k * n2 + cell;
-        s.pm[k] = (double)sp[c];
-        s.tk[k] = (double)stk[c];
-        s.tv[k] = (double)stv[c];
-        s.q[k] = (double)sq[c];
-        s.lnp[k] = wm_ln(s.pm[k]);
-        s.uu[k] = (double)su[c];
-        s.vv[k] = (double)sv[c];
-    }
+    Col s = {nz, {pint + cell, n2}, {zint + cell, n2},
+             {sp + cell, n2}, {stk + cell, n2}, {stv + cell, n2},
+             {sq + cell, n2}, {su + cell, n2}, {sv + cell, n2}};
 
     double pg = s.pi[0];
     double zs = (double)hgt[cell];
@@ -268,11 +264,12 @@ extern "C" __global__ void woof_post_b_column(
         if (pt < s.pm[nz - 1]) {
             tt = dnan(); e = dnan(); uo = dnan(); vo = dnan();
         } else if (pt <= s.pm[0]) {
-            tt = interp_mass(s, pt, lnpt, s.tk);
-            double qq = interp_mass(s, pt, lnpt, s.q);
+            Bracket pair = bracket(s, pt, lnpt);
+            tt = pair.at(s.tk);
+            double qq = pair.at(s.q);
             e = vapour_pressure(qq, pt);
-            uo = interp_mass(s, pt, lnpt, s.uu);
-            vo = interp_mass(s, pt, lnpt, s.vv);
+            uo = pair.at(s.uu);
+            vo = pair.at(s.vv);
         } else {
             tt = temperature_at(s, pt, lnpt, t_star, pg, zs);
             e = rh_bot * esat_water(tt);
@@ -293,8 +290,8 @@ extern "C" __global__ void woof_post_b_column(
         } else if (pt <= pg) {
             int kk = 0;
             while (kk + 1 < nz + 1 && !(pt <= s.pi[kk] && pt >= s.pi[kk + 1])) kk += 1;
-            double down = s.lnpi[kk] - lnpt;
-            double up = lnpt - s.lnpi[kk + 1];
+            double down = wm_ln(s.pi[kk]) - lnpt;
+            double up = lnpt - wm_ln(s.pi[kk + 1]);
             double a = RD * s.tv[kk] / G;
             z = down <= up ? s.zi[kk] + a * down : s.zi[kk + 1] - a * up;
         } else {

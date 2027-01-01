@@ -79,9 +79,9 @@ def test_an_explicit_analysis_start_is_the_whole_fetched_series(tmp_path, source
     explicit = _author(out, roles, source, 0)
     omitted = _author(out, roles, source, None)
     assert omitted["files"]["series"]["name"] == f"{source}-series.tsv"
-    # The same rows, byte for byte: f000 selects everything that was fetched.
-    assert ((out / explicit["files"]["series"]["name"]).read_bytes()
-            == (out / omitted["files"]["series"]["name"]).read_bytes())
+    # The same rows: f000 selects everything that was fetched. Their line ends are the writer's, the fetch or the author.
+    assert ((out / explicit["files"]["series"]["name"]).read_bytes().splitlines()
+            == (out / omitted["files"]["series"]["name"]).read_bytes().splitlines())
     assert ({role: entry for role, entry in explicit["files"].items()
              if role != "series"}
             == {role: entry for role, entry in omitted["files"].items()

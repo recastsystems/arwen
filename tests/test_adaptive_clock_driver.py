@@ -67,6 +67,7 @@ class FakeRun:
     cu_physics: int = 0
     bldt: float = 0.0
     min_time_step_sound: int = 0
+    use_adaptive_time_step: bool = False
     # The grid size: a nested landing weighs its candidates by cell-steps.
     nx: int = 50
     ny: int = 50
@@ -189,6 +190,53 @@ def test_full_step_alarm_does_not_hide_new_child_cfl():
     driver(1, clocks)
     assert clocks[2].step_ticks == 2 * TICK_DEN
     assert driver.controllers[2].last_dt == Fraction(12, 5)
+
+
+def test_a_new_jet_constrains_the_step_after_an_alarm():
+    # Full and shortened landings both keep WRF's pre-alarm CFL memory.
+    # The independent wind ceiling must see the new, local 90 + 70 m/s jet.
+    for nested in (False, True):
+        for remaining in (15, 30):
+            model = _capped_alarm_tree(remaining_s=remaining)
+            if not nested:
+                model.root.children.clear()
+            run = model.root.cfg.run
+            run.dx = run.dy = 3000.
+            run.target_hcfl = 1.1
+            run.max_time_step = 36
+            clocks = {i: model.node(i).clock for i in ((1, 2) if nested else (1,))}
+            cfls = {1: (0., 0.), 2: (0., 0.)}
+            driver = _driver(model, cfls)
+            driver(0, clocks)
+            assert driver.controllers[1].stepping_to_time
+            assert clocks[1].step_ticks == remaining * TICK_DEN
+            _executor_boundary(clocks)
+            factor = remaining / 3000.
+            cfls[1] = (0., 90 * factor, 160 * factor * 1.1 / 1.25)
+            driver(1, clocks)
+            assert 0 < clocks[1].step_ticks <= (1.25 * 3000 / 160) * TICK_DEN
+
+
+def test_saved_jet_survives_a_shortened_step_and_is_consumed_once():
+    from gpuwm.core.adaptive_clock import publish_completed_cfl
+
+    model = _capped_alarm_tree(remaining_s=15)
+    model.root.children.clear()
+    run = model.root.cfg.run
+    run.dx = run.dy = 3000.
+    run.target_hcfl = 1.1
+    run.max_time_step = 36
+    clocks = {1: model.root.clock}
+    driver = _driver(model, {1: (0., 0.)})
+    driver(0, clocks)
+    assert driver.controllers[1].stepping_to_time
+    _executor_boundary(clocks)
+    sample = [0., .45, 160 * 15 / 3000 * 1.1 / 1.25]
+    publish_completed_cfl(clocks, lambda gid: sample)
+    assert clocks[1].adaptive_state["completed_cfl"] == sample
+    driver(1, clocks)
+    assert 0 < clocks[1].step_ticks <= (1.25 * 3000 / 160) * TICK_DEN
+    assert "completed_cfl" not in clocks[1].adaptive_state
 
 
 def test_actual_child_clipping_keeps_baseline_and_physics_cadence():
@@ -1169,3 +1217,33 @@ def test_restart_at_every_hour_keeps_adaptive_steps(nested):
     assert reference[1].ticks == 48 * hour
     assert cuts == list(range(1, 48))
     assert len(steps) > 2
+
+
+@pytest.mark.parametrize("minimum, expected", [
+    (100, [200] + [100] * 10),
+    (110, [200, 133, 133, 134] + [120] * 5),
+    (200, [200] * 6),
+])
+def test_refinement_across_two_force_blocks(minimum, expected):
+    """A grandchild sees one FORCE per parent step in the root period."""
+    from gpuwm.core.clock import Op, FORCE, STEP
+
+    model = _tree(6, ratio=3)
+    clocks = {gid: model.node(gid).clock for gid in (1, 2)}
+    cfls = {1: (.1, .1), 2: (.1, .1)}
+    driver = _driver(model, cfls)
+    model.node(2).cfg.run.use_adaptive_time_step = True
+    driver.controllers[2].min_dt = Fraction(minimum, TICK_DEN)
+    clocks[1].ticks = 600
+    steps = []
+    block = [Op(STEP, 2, 0)] * 3
+    for op in driver.refine_steps(block + [Op(FORCE, 2, 1)] + block, clocks):
+        if op.kind == FORCE:
+            assert clocks[2].ticks == clocks[1].ticks
+            clocks[1].ticks += 600
+            continue
+        steps.append(clocks[2].step_ticks)
+        clocks[2].ticks += steps[-1]
+        cfls[2] = (3., .1) if len(steps) == 1 else (.1, .1)
+    assert steps == expected
+    assert clocks[2].ticks == clocks[1].ticks

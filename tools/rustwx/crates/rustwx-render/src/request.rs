@@ -724,7 +724,8 @@ pub struct ContourRules {
 /// below `levels[0]`, NaN and non-finite values are left clear.  The colours
 /// carry their own alpha so the field underneath shows through.  It is
 /// drawn over the data raster and under linework and contour lines, so the
-/// 2026-11-05: "shading inside the UH contours").
+/// outlines stay on top (UH tracks shaded over reflectivity,
+/// since 2026-11-05: shading inside the UH contours).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContourFillLayer {
     pub data: Vec<f32>,

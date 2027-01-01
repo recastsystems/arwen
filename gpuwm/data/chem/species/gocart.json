@@ -1889,6 +1889,108 @@
         "r_hi_um": 10.0,
         "from": "chem/module_data_gocart_seas.F:2-3"
       }
+    },
+    {
+      "name": "backg_oh",
+      "output_name": null,
+      "long_name": "Daily mean hydroxyl radical mole fraction",
+      "units": "mol mol-1",
+      "phase": "gas",
+      "family": "oxidant",
+      "sets": [
+        "gocart_simple",
+        "gocart_lite"
+      ],
+      "transported": false,
+      "floor": 0.0,
+      "default_inflow": 0.0,
+      "molar_mass_g_mol": 17.007,
+      "processes": [
+        "chem.sulfur"
+      ],
+      "boundary": [
+        {
+          "source": "cams-oxidants",
+          "fields": [
+            "hydroxyl_radical"
+          ],
+          "weights": [
+            1.0
+          ],
+          "conversion": "kg_kg_moist_to_mol_mol_dry",
+          "provenance": "Convert CAMS moist mass fraction to dry mole fraction with the same frame's specific humidity and this gas's molar mass before averaging the day."
+        }
+      ],
+      "sulfur_role": "oh",
+      "provenance": "The prescribed GOCART background OH field consumed by chem.sulfur."
+    },
+    {
+      "name": "backg_h2o2",
+      "output_name": null,
+      "long_name": "Daily mean hydrogen peroxide mole fraction",
+      "units": "mol mol-1",
+      "phase": "gas",
+      "family": "oxidant",
+      "sets": [
+        "gocart_simple",
+        "gocart_lite"
+      ],
+      "transported": false,
+      "floor": 0.0,
+      "default_inflow": 0.0,
+      "molar_mass_g_mol": 34.014,
+      "processes": [
+        "chem.sulfur"
+      ],
+      "boundary": [
+        {
+          "source": "cams-oxidants",
+          "fields": [
+            "hydrogen_peroxide"
+          ],
+          "weights": [
+            1.0
+          ],
+          "conversion": "kg_kg_moist_to_mol_mol_dry",
+          "provenance": "Convert CAMS moist mass fraction to dry mole fraction with the same frame's specific humidity and this gas's molar mass before averaging the day."
+        }
+      ],
+      "sulfur_role": "h2o2",
+      "provenance": "The prescribed GOCART background H2O2 field consumed by chem.sulfur."
+    },
+    {
+      "name": "backg_no3",
+      "output_name": null,
+      "long_name": "Daily mean nitrate radical mole fraction",
+      "units": "mol mol-1",
+      "phase": "gas",
+      "family": "oxidant",
+      "sets": [
+        "gocart_simple",
+        "gocart_lite"
+      ],
+      "transported": false,
+      "floor": 0.0,
+      "default_inflow": 0.0,
+      "molar_mass_g_mol": 62.004,
+      "processes": [
+        "chem.sulfur"
+      ],
+      "boundary": [
+        {
+          "source": "cams-oxidants",
+          "fields": [
+            "nitrate_radical"
+          ],
+          "weights": [
+            1.0
+          ],
+          "conversion": "kg_kg_moist_to_mol_mol_dry",
+          "provenance": "Convert CAMS moist mass fraction to dry mole fraction with the same frame's specific humidity and this gas's molar mass before averaging the day."
+        }
+      ],
+      "sulfur_role": "no3",
+      "provenance": "The prescribed GOCART background NO3 field consumed by chem.sulfur."
     }
   ]
 }

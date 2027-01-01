@@ -72,7 +72,7 @@ MWDRY_G_MOL = 28.966
 #: conversion -> (scale, divide by dry air).  ``ppmv`` scales need the row's
 #: molar mass and are built in :func:`_conversion`.
 _CONVERSIONS = ("identity", "kg_kg_moist_to_ug_kg_dry",
-                "kg_kg_moist_to_ppmv_dry")
+                "kg_kg_moist_to_ppmv_dry", "kg_kg_moist_to_mol_mol_dry")
 
 
 class BoundaryRemapError(ValueError):
@@ -323,11 +323,12 @@ def _conversion(row, entry) -> tuple[float, bool]:
         return 1.0, False
     if kind == "kg_kg_moist_to_ug_kg_dry":
         return 1.0e9, True
-    if kind == "kg_kg_moist_to_ppmv_dry":
+    if kind in ("kg_kg_moist_to_ppmv_dry", "kg_kg_moist_to_mol_mol_dry"):
         if row.molar_mass_g_mol is None:
             raise BoundaryRemapError(
-                f"{row.name}: a ppmv conversion needs the row's molar mass")
-        return MWDRY_G_MOL / float(row.molar_mass_g_mol) * 1.0e6, True
+                f"{row.name}: a mole fraction conversion needs the row's molar mass")
+        scale = 1.0e6 if kind == "kg_kg_moist_to_ppmv_dry" else 1.0
+        return MWDRY_G_MOL / float(row.molar_mass_g_mol) * scale, True
     raise BoundaryRemapError(
         f"{row.name}: boundary conversion {kind!r} is not one a 3-D mixing-"
         f"ratio source supplies (this remap converts {list(_CONVERSIONS)})")

@@ -59,7 +59,7 @@ def register(root, path, kind, *, row, cycle, protected=False):
     with _os_lock(root / "artifacts.mutex"):
         manifest = root / "artifacts.json"
         import json
-        items = json.loads(manifest.read_text()) if manifest.exists() else []
+        items = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else []
         items = [x for x in items if x["path"] != str(path)]
         items.append(dict(path=str(path), kind=kind, row=row, cycle=cycle,
                           created=time.time(), bytes=path.stat().st_size, protected=protected))
@@ -96,7 +96,7 @@ def _prune_pass(root, policy, cap, *, now):
     deleted, in_use = [], set()
     with _os_lock(root / "artifacts.mutex"):
         manifest = root / "artifacts.json"
-        items = json.loads(manifest.read_text()) if manifest.exists() else []
+        items = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else []
         latest = {}
         for item in items:
             if item["kind"] == "checkpoints":

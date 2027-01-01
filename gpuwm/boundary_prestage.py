@@ -65,11 +65,11 @@ class _PinnedTables:
         self.add(intervals)
 
     def add(self, intervals):
-        import os
+        import mmap
         import cupy as cp
         arrays = tuple(_arrays(intervals))
         self.arrays += arrays
-        page = os.sysconf("SC_PAGE_SIZE")
+        page = mmap.PAGESIZE
         ranges = sorted((int(a.ctypes.data) // page * page,
                          (int(a.ctypes.data) + a.nbytes + page - 1) // page * page)
                         for a in arrays if a.nbytes)

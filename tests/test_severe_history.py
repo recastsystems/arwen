@@ -60,10 +60,10 @@ def test_one_name_has_one_source_beside_every_other_switch(monkeypatch, opts):
     baseline, state = _state(disabled, monkeypatch), _state(enabled, monkeypatch)
     old, frame = live_state_history_fields(baseline), live_state_history_fields(state)
     assert not set(severe.PERSISTENT).intersection(baseline._scratch)
-    # The other packages keep each name they had, from their own planes; severe adds thirteen new ones.
+    # The other packages keep each name they had, from their own planes; severe adds fifteen new ones.
     assert not set(old) & severe.NAMES
     assert set(frame) - set(old) == severe.NAMES and set(old) <= set(frame)
-    assert len(severe.NAMES) == len(severe.HISTORY) == 13
+    assert len(severe.NAMES) == len(severe.HISTORY) == 15
     for name in old:
         assert not any(frame[name] is state.existing_scratch(slot) for slot in severe.PERSISTENT), name
     old_shapes, shapes = produced_history_shapes(disabled), produced_history_shapes(enabled)
@@ -72,6 +72,19 @@ def test_one_name_has_one_source_beside_every_other_switch(monkeypatch, opts):
         assert frame[name] is state.existing_scratch(slot)
         assert shapes[name] == (enabled.ny, enabled.nx)
         assert REGISTRY_VAR_META[name] == (description, units)
+
+
+def test_the_pressure_extremes_say_what_they_are_and_start_again_with_every_frame():
+    for slot, name, word in zip(severe.PRESSURE_SLOTS, ('MSLP_MIN', 'MSLP_MAX'), ('Minimum', 'Maximum')):
+        assert severe.HISTORY[slot][:2] == (name, 'Pa') and slot in severe.RESET_SLOTS
+        text = REGISTRY_VAR_META[name][0]
+        assert text.startswith(word + ' sea-level pressure since last history output')
+        assert 'over high ground it swings with the surface temperature' in text and '0: no step counted yet' in text
+    # The older rows stand where they stood; the new ones follow them.
+    names = [name for name, _, _ in severe.HISTORY.values()]
+    assert names[-3:] == ['HAIL_DIAM_MAX', 'MSLP_MIN', 'MSLP_MAX']
+    rows = list(REGISTRY_VAR_META)
+    assert [name for name in rows if name in severe.NAMES] == names
 
 
 def test_no_other_package_declares_a_severe_name():

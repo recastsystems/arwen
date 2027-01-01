@@ -316,6 +316,25 @@ def initial_state_profile(source):
         return None
 
 
+def window_state_profile(source, *, domains):
+    """The profile a nested run's boundary window is fetched and read with; None where the route's own serves.
+
+    A nested run takes no separate start (:func:`own_start_request`), so the
+    window's own first frame has to hold what the start reads.  Breakage it
+    prevents: every nested run from a REFS member, up to 3.1.4, began with no
+    cloud or rain, because its window was read with the edges' profile, which
+    borrows none from the deterministic run.
+    """
+    from gpuwm.source_adapters import get_source_adapter
+
+    if domains < 2:
+        return None
+    profile = initial_state_profile(source)
+    if not profile or profile == get_source_adapter(str(source)).packaged_profile:
+        return None
+    return profile
+
+
 def own_start_request(hints, *, domains=1):
     """The start fetch of a run whose boundary source is also its start (no initial_source).
 
@@ -326,7 +345,8 @@ def own_start_request(hints, *, domains=1):
     cycle not yet named ("latest").
 
     A nested run (``domains`` above 1) starts from the window's first frame
-    too: the preparation takes a separate start on one domain only.  Breakage
+    too (:func:`window_state_profile`): the preparation takes a separate start
+    on one domain only.  Breakage
     it prevents: every nested run from a REFS member downloaded its window and
     its start, then stopped with "separate initial inputs currently require a
     complete single-domain forcing window".

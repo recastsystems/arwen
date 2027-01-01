@@ -120,7 +120,7 @@ def _command(stage, command, root, receipt):
         ended = time.monotonic()
         record.update(returncode=process.returncode, wall_seconds=round(ended - start, 3))
         if prefix and admission.is_file():
-            admitted = json.loads(admission.read_text())
+            admitted = json.loads(admission.read_text(encoding="utf-8"))
             record.update(admission=admitted, wall_with_queue_seconds=record["wall_seconds"],
                           queue_wall_seconds=round(admitted["monotonic"] - start, 3),
                           wall_seconds=round(ended - admitted["monotonic"], 3))
@@ -187,7 +187,7 @@ def input_roster(spec, earth2_input):
         return None
     from gpuwm.earth2_run import RECEIPT, resolve_model
     root = Path(earth2_input).expanduser().resolve()
-    receipt = json.loads((root / RECEIPT).read_text())
+    receipt = json.loads((root / RECEIPT).read_text(encoding="utf-8"))
     _, row = resolve_model(spec["model"])
     wanted = list(range(ensemble["members"]))
     held = receipt.get("members", [])
@@ -279,7 +279,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
                 area = [float(v) for v in area.split(",")] if isinstance(area, str) else area
                 acquisition = dict(spec, area=area)
                 acquisition_path = root / "acquisition-spec.json"
-                acquisition_path.write_text(canonical_json(acquisition))
+                acquisition_path.write_text(canonical_json(acquisition), encoding="utf-8")
             else:
                 acquisition_path = spec_path
         else:
@@ -289,7 +289,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
             receipt["earth2_input"] = str(Path(earth2_input).expanduser().resolve())
             fetch_command.extend(("--earth2-input", receipt["earth2_input"]))
         _command("fetch-model", fetch_command, root, receipt)
-        fetched = json.loads((root / "source" / "earth2-run.json").read_text())
+        fetched = json.loads((root / "source" / "earth2-run.json").read_text(encoding="utf-8"))
         runner = fetched.get("runner", {})
         model_seconds = float(runner.get("load_seconds", 0)) + float(
             runner.get("inference_seconds", runner.get("run_seconds", 0)))
@@ -354,7 +354,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
                                              members=[t["member"] for t in roster])
             rows = ", ".join("{" + ", ".join(f"{key} = {json.dumps(value)}" for key, value in t.items()) + "}"
                              for t in roster)
-            with config.open("a") as stream:
+            with config.open("a", encoding="utf-8") as stream:
                 stream.write('\n[ensemble]\nrecipe = "member-roster"\nmembers = ' + str(len(roster))
                              + '\ntrajectories = [' + rows + ']\n')
             _command("sim", [*cli, "ensemble", config, "--outdir", root / "ensemble", *geog_args], root, receipt)
@@ -364,7 +364,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
             # JSON inline objects are also valid TOML inline tables after using '='.
             rows = ", ".join('{source = ' + json.dumps(_source_token(r["source"])) + ', members = ' + str(r["members"]) + '}'
                              for r in spec["ensemble"]["mix"])
-            with config.open("a") as stream:
+            with config.open("a", encoding="utf-8") as stream:
                 stream.write('\n[ensemble]\nrecipe = "wofs"\nmembers = ' + str(spec["ensemble"]["members"]) + '\nsources = [' + rows + ']\n')
             _command("sim", [*cli, "ensemble", config, "--outdir", root / "ensemble", *geog_args], root, receipt)
             history = root / "ensemble"
@@ -372,7 +372,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
             prepared = root / "prepared"
             handoff = root / "source" / "prep-arguments.json"
             if handoff.is_file():
-                arguments = json.loads(handoff.read_text())
+                arguments = json.loads(handoff.read_text(encoding="utf-8"))
                 if arguments.get("unbound_supplement_roles"):
                     raise ValueError(f"acquisition left unbound donor roles: {arguments['unbound_supplement_roles']}")
                 prep = [*cli, "prep", *arguments["argv"]]
@@ -458,7 +458,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
 def _fetch(spec_path, out, input_dir=None):
     from gpuwm.earth2_run import run_model
     from gpuwm.earth2_fetch_cache import remember, reuse
-    spec = json.loads(Path(spec_path).read_text())
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     # The simulation may stop between a model's boundary times. Acquire the
     # next boundary too, with cadence defined only by the authority row.
     from gpuwm.earth2_run import resolve_model

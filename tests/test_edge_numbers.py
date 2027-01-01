@@ -42,7 +42,7 @@ def _start(mp, **overrides):
 
 
 def _ring(state):
-    """The coupled frame, uncoupled: what the ring brings in per kg."""
+    """The coupled frame, uncoupled in the scheme's native units."""
     coupled = lateral_bc._coupled_device_fields(state)
     mu = state.total_mu()
     chm = state.c1h[:, None, None] * mu[None] + state.c2h[:, None, None]
@@ -53,6 +53,54 @@ def _density(state):
     from gpuwm.ingest.edge_numbers import _LevelAir
     mu = state.total_mu()
     return np.stack([_LevelAir(state, mu, k).rho() for k in range(state.qv.shape[0])])
+
+
+def test_wdm6_takes_the_measured_drop_numbers_on_every_frame():
+    """The analysis counts drops per kg. WDM6 uses nr/(rho*qr) in its slope."""
+    from test_real_init import _analyzed_hrrr_real_init
+
+    frames = []
+    for factor in (1, 2):
+        counts = {"nc": 1e8 * factor, "nr": 2e3 * factor}
+        extra = {"Q" + name.upper() + suffix: value for name, value in counts.items()
+                 for suffix in ("", "_SFC")}
+        result, cfg = _analyzed_hrrr_real_init(
+            16, shape=(12, 13), specified=True, extra_fields=extra,
+            init_kwargs={"boundary_species": source_boundary_species("hrrr"),
+                         "boundary_only": factor == 2})
+        state = result.state
+        ring = _ring(state)
+        assert set(counts) <= set(ring)
+        assert admissible_boundary_inventory(cfg, ring)
+        volume = np.asarray(result.total_specific_volume, dtype=np.float32)
+        assert np.ptp(volume) > 1.0
+        for name, per_kg in counts.items():
+            expected = per_kg / volume
+            np.testing.assert_allclose(getattr(state, name), expected, rtol=2e-6)
+            np.testing.assert_allclose(ring[name], expected, rtol=2e-6)
+        frames.append(state)
+    interval = lateral_bc.build_state_lateral_boundaries(frames, [0., 3600.]).intervals[0]
+    assert lateral_bc.paired_ring_numbers(interval.fields, FIVE) == ("nc", "nr")
+    for name in counts:
+        face = interval.fields[name].west
+        np.testing.assert_allclose(face.tendency * 3600., face.value, rtol=2e-6)
+
+
+def test_wdm6_only_carries_analyzed_numbers_beside_their_own_mass():
+    from gpuwm.boundary_fields import potential_external_scalar_fields
+
+    state, cfg = _start(16)
+    assert state._external_scalar_boundary_fields == ("qv", *FIVE)
+    assert admissible_boundary_inventory(cfg, ("qv", *FIVE))
+    assert admissible_boundary_inventory(cfg, ("qv", "qr", "nr"))
+    assert not admissible_boundary_inventory(cfg, ("qv", "qr", "nc"))
+    assert potential_external_scalar_fields(cfg, boundary_species=FIVE) == ("qv", *FIVE, "nc", "nr")
+    extra = {"QNR": 2e3, "QNR_SFC": 2e3}
+    state, _ = _start(16, extra_fields=extra)
+    assert state._external_scalar_boundary_fields == ("qv", *FIVE, "nr")
+    exact, _ = _start(16, extra_fields=extra, **correct_mode.resolve("exact").settings)
+    assert exact._external_scalar_boundary_fields == ("qv", *FIVE)
+    np.testing.assert_allclose(exact.nr, 2e3, rtol=2e-6)
 
 
 def test_an_nssl_ring_carries_the_moments_of_its_masses():

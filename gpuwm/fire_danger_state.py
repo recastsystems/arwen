@@ -68,8 +68,8 @@ def run(request: Path, *, render: bool = False, land_mask: Path | None = None) -
     if land_mask is not None:
         command += ["--land-mask", str(land_mask)]
     subprocess.run(command, check=True, env=rustwx.renderer_env())
-    config = json.loads(request.read_text())
-    receipt = json.loads(Path(config["receipt"]).read_text())
+    config = json.loads(request.read_text(encoding="utf-8"))
+    receipt = json.loads(Path(config["receipt"]).read_text(encoding="utf-8"))
     if render:
         draw(receipt, Path(config["output"]))
     return receipt
@@ -106,7 +106,7 @@ def spinup(config_path: Path) -> dict:
     from datetime import datetime, timedelta, timezone
     from gpuwm.era5_arco import ARCO_STORE
     from gpuwm.fetch import ERA5_PRESSURE_LEVELS_HPA
-    config = json.loads(config_path.read_text())
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     if config.get("research_era5_license") != "CC-BY-4.0":
         raise ValueError("ERA5 spin-up requires research_era5_license=CC-BY-4.0")
     start = datetime.fromisoformat(config["start"].replace("Z", "+00:00"))
@@ -163,7 +163,7 @@ def spinup(config_path: Path) -> dict:
     native.update(inputs=inputs, state_out=str(out / "state.json"),
                   output=str(out / "indices.nc"), receipt=str(out / "receipt.json"))
     request_path = out / "run.json"
-    request_path.write_text(json.dumps(native, indent=2) + "\n")
+    request_path.write_text(json.dumps(native, indent=2) + "\n", encoding="utf-8")
     return run(request_path, land_mask=land_mask)
 
 
@@ -176,15 +176,15 @@ def _kept(request: dict, request_path: Path, target: Path) -> bool:
     result_path = request_path.with_suffix(".result.json")
     hash_path = request_path.with_suffix(".sha256")
     return (hash_path.is_file() and target.is_file() and request_path.is_file() and result_path.is_file()
-            and json.loads(request_path.read_text()) == request
-            and json.loads(result_path.read_text()).get("schema") == "arwen.regular-forcing.v1"
-            and hash_path.read_text().strip() == _sha256(target))
+            and json.loads(request_path.read_text(encoding="utf-8")) == request
+            and json.loads(result_path.read_text(encoding="utf-8")).get("schema") == "arwen.regular-forcing.v1"
+            and hash_path.read_text(encoding="utf-8").strip() == _sha256(target))
 
 
 def _acquire(request: dict, request_path: Path, target: Path) -> None:
     from gpuwm.zarr_bridge import extract_regular_zarr
     extract_regular_zarr(request, request_path=request_path, output=target)
-    request_path.with_suffix(".sha256").write_text(_sha256(target) + "\n")
+    request_path.with_suffix(".sha256").write_text(_sha256(target) + "\n", encoding="utf-8")
 
 
 def _sha256(path: Path) -> str:

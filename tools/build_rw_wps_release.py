@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import zipfile
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -103,6 +104,11 @@ _TOP_LEVEL_EXCLUDES = {
     # gpuwm/nest_lives.py, which stages.  A preprocessing wheel authors no
     # nests.
     "storm_nests.py",
+    # `gpuwm hunt`: nests on the storms of a finished forecast. It starts
+    # gpuwm downscale and gpuwm go (gpuwm.downscale, gpuwm.offline_child,
+    # gpuwm.resume), none of which is staged; its only importer is gpuwm.cli
+    # (excluded above).
+    "hunt.py", "hunt_forecast.py", "hunt_maps.py", "hunt_plan.py", "hunt_run.py", "hunt_storms.py",
     # `gpuwm go` drives tools/prepared_single_domain_forecast.py through
     # the GPU forecast.  Its imports happen to resolve against what RW-WPS
     # stages, so the scan would not have caught it -- but the runner it
@@ -213,6 +219,8 @@ _TOP_LEVEL_EXCLUDES = {
     "early_dynamics.py",
     "early_hint.py",
     "early_physics.py",
+    # The door for programs that run the engine themselves; its only importer is gpuwm/live, which is not staged either.
+    "library.py",
     "prepared_domain_tree_forecast.py",
     # Per-model-time-step progress for those two runners: the WRF-shaped
     # `Timing for main:` line, progress.jsonl and the frame-ready
@@ -952,6 +960,8 @@ _IO_MODULES = {"__init__.py", "classic_product.py", "classic_tape.py",
 _ROOT_DATA = {
     # gpuwm.fetch_pool sizes its transfer pool from this table at import (2.8.9).
     "fetch-width-rows.json",
+    "compile_memory.json",
+    "storm_detect_rows.json",
     "native_wrf_support_v1.json",
     "physics_params_registry_v1.json",
     "physics_registry_v2.json",
@@ -960,6 +970,29 @@ _ROOT_DATA = {
     "terrain_clock_map_local_face.json",
     "terrain_clock_adaptive_local_face.json",
 }
+# Preparation's own data. Keep staging selective: a checkout also carries
+# forecast coefficients and test oracles. The wheel takes *every* staged
+# data file, so it does not need a second, parallel list of these tables.
+_PREPARATION_DATA = (
+    # Table identity and source lookups run even for local Noah inputs.
+    "data/cam3/table-assets.json", "data/cam3/WRF-LICENSE.txt",
+    "data/physics_tables.v1.json", "data/table_sources.v1.toml",
+    "data/gfdleta/MANIFEST.json", "data/gfdleta/WRF-NOTICE.txt",
+    "data/bridges/bridge-pins.json", "core/kernels/LICENSE-third-party.txt",
+    # Static sources, their pins, geography indices and local repairs.
+    "data/static_sources/static-sources.v1.toml", "data/static_sources/pinned-files.v1.toml",
+    "data/static_sources/*.json", "data/geog/soiltemp_era5_1deg/*",
+    "data/geog_tiles/*.npz", "data/geog_repairs/gmted2010_e180_glo30.npz",
+    "data/geog_repairs/README.md", "data/recipes/*.toml",
+    # Initial conditions and the packaged source selectors used by ingest.
+    "data/initial-blends.v1.json", "data/ice-share.v1.json", "data/start-air.v1.json",
+    "data/soil/land-state.v1.json", "data/soil/*.npz", "data/snow/snow-analysis.v1.json",
+    "data/surface_analyses.json", "data/system_suites/*.json", "data/wrf_namelist/*.json",
+    "data/vtables/Vtable.ERA5_CDO", "data/vtables/LICENSE-WRF.txt", "data/vtables/PROVENANCE.md",
+    "data/wind/*.json", "data/wind/NOTICE.txt", "data/tc/vortex_perturbation.json",
+    "data/stations/world-stations.v1.json", "obs/data/*.json",
+    "timeline/single_core_allowlist.json",
+)
 _TOOL_FILES = {"__init__.py", *HRRR_HELPERS}
 _FORBIDDEN_STAGED_FILES = {
     f"gpuwm/{name}" for name in _TOP_LEVEL_EXCLUDES
@@ -1253,6 +1286,10 @@ _OPTIONAL_STAGED_IMPORTS = {
         "gpuwm.prepared_single_domain_forecast directly above: the "
         "preparation handoff asks missing_forecast_runners() before it "
         "resolves a bundle, so a finished preparation here imports neither",
+    ("gpuwm/stage_cli.py", "gpuwm.storm_nests"):
+        "prep_main alone, the `gpuwm prep` command, which writes a "
+        "[storm_nests] table out for the forecast after it; rw-wps has its "
+        "own command in source_cli and never calls it",
     ("gpuwm/stage_cli.py", "gpuwm.go_cli"):
         "go's end-of-run render stage, imported inside _finish_sim_pictures, "
         "which sim_main calls only after one of the two forecast runners "
@@ -2272,6 +2309,9 @@ include = ["gpuwm*", "tools"]
 
 [tool.setuptools.package-data]
 gpuwm = [
+  "fetch-width-rows.json", "compile_memory.json", "storm_detect_rows.json",
+  "ocean/rows.json", "obs/data/*.json", "timeline/*.json",
+  "core/kernels/LICENSE-third-party.txt",
   "native_wrf_support_v1.json",
   "physics_params_registry_v1.json",
   "knobs/families/*.toml", "knobs/WRF-NOTICE.txt",
@@ -2283,21 +2323,7 @@ gpuwm = [
   "authorities/*.json",
   "core/kernels/*.cu",
   "core/kernels/*.cuh",
-  "data/noah_tables/*.TBL",
-  "data/noah_tables/*.md",
-  "data/surface_ocean.json",
-  "data/output_formats.json",
-  "data/chem/*.json",
-  "data/chem/*.md",
-  "data/chem/species/*.json",
-  "data/chem/sets/*.json",
-  "data/chem/sources/*.json",
-  "data/chem/diagnostics/*.json",
-  "data/chem/wesely/*.json",
-  "data/chem/wesely/*.md",
-  "data/thompson/fork-build/*.F90",
-  "data/wsm_family/schemes.json",
-  "data/physics_sources/request-defaults.v1.toml",
+  "data/**/*",
 ]
 tools = ["*.sh"]
 """
@@ -2369,6 +2395,30 @@ def _copy_source(source: Path, destination: Path) -> None:
     shutil.copyfile(source, destination)
 
 
+def _verify_staged_wheel(wheel: Path, project: Path, files: list[str]) -> None:
+    """Compare installed payloads with the inventory from before the build.
+
+    Sources such as pyproject.toml and README contribute to wheel metadata.
+    Everything in either staged package must survive byte for byte.
+    """
+    expected = {name for name in files if name.startswith(("gpuwm/", "tools/"))}
+    seen = set()
+    with zipfile.ZipFile(wheel) as archive:
+        for entry in archive.infolist():
+            name = entry.filename
+            if entry.is_dir() or name.partition("/")[0].endswith(".dist-info"):
+                continue
+            if name in seen:
+                raise ValueError(f"duplicate RW-WPS wheel payload: {name}")
+            if name not in expected:
+                raise ValueError(f"unstaged RW-WPS wheel payload: {name}")
+            if archive.read(entry) != (project / name).read_bytes():
+                raise ValueError(f"changed RW-WPS wheel payload: {name}")
+            seen.add(name)
+    if expected != seen:
+        raise ValueError(f"RW-WPS wheel missing staged files: {sorted(expected - seen)}")
+
+
 def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
     """Create the source-matched, forecast-executor-free wheel project."""
 
@@ -2379,6 +2429,12 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
             _copy_source(source, package / source.name)
     for name in sorted(_ROOT_DATA):
         _copy_source(REPO / "gpuwm" / name, package / name)
+    for pattern in _PREPARATION_DATA:
+        sources = sorted((REPO / "gpuwm").glob(pattern))
+        if not sources:
+            raise FileNotFoundError(f"RW-WPS preparation data missing: {pattern}")
+        for source in sources:
+            _copy_source(source, package / source.relative_to(REPO / "gpuwm"))
     for subpackage, excludes in (
         ("ingest", _INGEST_EXCLUDES),
         # Radar observation ingest.  `gpuwm doctor` checks for the NEXRAD
@@ -2663,6 +2719,8 @@ def build_release(args: argparse.Namespace) -> dict[str, object]:
         if len(wheels) != 1:
             raise RuntimeError(
                 f"wheel build produced {len(wheels)} RW-WPS wheels: {wheels}")
+
+        _verify_staged_wheel(wheels[0], python_project, python_inventory["files"])
 
         cargo_target = temporary / "cargo-target"
         environment = _cargo_release_environment(

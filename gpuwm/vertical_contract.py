@@ -47,7 +47,7 @@ def planned_source_top_pressure_pa(source: str) -> float | None:
     if adapter.packaged_profile is None:
         return None
     top = _mapping_top_pa(
-        source, json.loads(packaged_authorities(adapter.packaged_profile)["mapping"].read_text()))
+        source, json.loads(packaged_authorities(adapter.packaged_profile)["mapping"].read_text(encoding="utf-8")))
     if top is None:
         return None
     # A composition whose companion extends the column above the primary top
@@ -64,7 +64,7 @@ def planned_source_top_pressure_pa(source: str) -> float | None:
         path = contributing.get((binding or {}).get("mapping_role"))
         if companion.get("vertical_extension") != "above_primary_top" or path is None:
             continue
-        reach = _mapping_top_pa(source, json.loads(Path(path).read_text()))
+        reach = _mapping_top_pa(source, json.loads(Path(path).read_text(encoding="utf-8")))
         if reach is not None:
             top = min(top, reach)
     return top

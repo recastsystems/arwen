@@ -52,6 +52,8 @@ Milbrandt-Yau, NTU) start at that zero, and their ring takes the number
 of their own rule (:mod:`gpuwm.ingest.edge_numbers`).  NSSL numbers its start's masses at its first step, and the
 start frame's echo takes those numbers without writing them
 (:func:`gpuwm.core.state_reflectivity._nssl_first_frame`).
+WDM6 (mp=16) takes the analysis's own cloud and rain numbers where it
+supplies them, converted to counts per cubic metre on each forcing frame.
 """
 from __future__ import annotations
 
@@ -251,7 +253,18 @@ def _carried_masses(cfg, species) -> tuple[str, ...]:
                  if name in wanted and name in allocated)
 
 
-def boundary_hydrometeor_fields(cfg, species) -> tuple[str, ...]:
+def wdm6_analyzed_numbers(cfg, masses, numbers) -> tuple[str, ...]:
+    """Counts accompanying an analysed mass, in WDM6's warm-rain package."""
+    if int(getattr(cfg, "mp_physics", 0) or 0) != 16 or not numbers:
+        return ()
+    from gpuwm.ingest.handover_numbers import closure_active
+    if not closure_active(cfg):
+        return ()
+    return tuple(number for mass, number in (("qc", "nc"), ("qr", "nr"))
+                 if mass in masses and number in numbers)
+
+
+def boundary_hydrometeor_fields(cfg, species, *, analyzed_numbers=()) -> tuple[str, ...]:
     """Masses ``species`` supplies that the scheme carries, then their numbers.
 
     ``species`` is what the SOURCE publishes on every forcing frame; the
@@ -280,6 +293,7 @@ def boundary_hydrometeor_fields(cfg, species) -> tuple[str, ...]:
     # The schemes that size a mass without a number themselves, by their own rule.
     from gpuwm.ingest.edge_numbers import edge_number_pairs
     numbers += tuple(moment for mass, moment in edge_number_pairs(cfg) if mass in masses)
+    numbers += wdm6_analyzed_numbers(cfg, masses, analyzed_numbers)
     return (*masses, *numbers)
 
 
@@ -299,7 +313,7 @@ def tempo_analyzed_aerosol_boundaries(cfg) -> bool:
 
 
 def external_scalar_fields(cfg, *, aerosol_from_input: bool | None = None,
-                           boundary_species=()):
+                           boundary_species=(), analyzed_numbers=()):
     """Ordered scalar inventory, with an optional resolved ingest decision.
 
     The decision records whether initialization actually read aerosols. It
@@ -314,7 +328,8 @@ def external_scalar_fields(cfg, *, aerosol_from_input: bool | None = None,
         aerosol_from_input = (
             int(getattr(cfg, "aer_init_opt", 0)) > 0
             or getattr(cfg, "mp28_aerosol_source", "auto") == "climatology")
-    hydrometeors = boundary_hydrometeor_fields(cfg, boundary_species)
+    hydrometeors = boundary_hydrometeor_fields(
+        cfg, boundary_species, analyzed_numbers=analyzed_numbers)
     from gpuwm.config import thompson_aerosol_aware
     if thompson_aerosol_aware(cfg.mp_physics) and aerosol_from_input:
         return ("qv", *hydrometeors, *AEROSOL_BOUNDARY_FIELDS)
@@ -339,7 +354,8 @@ def potential_external_scalar_fields(cfg, *, boundary_species=()):
         cfg, aerosol_from_input=(
             int(getattr(cfg, "aer_init_opt", 0)) > 0
             or getattr(cfg, "mp28_aerosol_source", "auto") != "synthetic"),
-        boundary_species=boundary_species)
+        # Include both possible WDM6 number rows when only the masses are known.
+        boundary_species=boundary_species, analyzed_numbers=("nc", "nr"))
 
 
 def admissible_boundary_inventory(cfg, scalars) -> bool:
@@ -391,7 +407,9 @@ def admissible_boundary_inventory(cfg, scalars) -> bool:
     masses = tuple(name for name in BOUNDARY_HYDROMETEOR_MASSES
                    if name in rest)
     try:
-        expected = boundary_hydrometeor_fields(cfg, masses)
+        # A source may publish neither, one or both of WDM6's warm-rain
+        # numbers. Each carried number must have its own mass.
+        expected = boundary_hydrometeor_fields(cfg, masses, analyzed_numbers=rest)
     except (AttributeError, TypeError, ValueError):
         return False
     # Such a scheme's ring sealed before its RING_NUMBERS_SINCE release holds

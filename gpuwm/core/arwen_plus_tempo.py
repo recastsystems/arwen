@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import cupy as cp
@@ -1770,6 +1771,19 @@ def _default_work_bytes() -> int:
     return (11 << 29) if total >= (23 << 30) else (2 << 30) if total >= (14 << 30) else (1 << 30)
 
 
+#: The most bytes a launch outside the step works in: the analysis' reflectivity and the call that seeds the numbers.
+_COLD_BYTES = 1 << 30
+
+
+def _tiles_that_fit(room, col_bytes, work_bytes) -> int:
+    """Columns, in whole tiles of 32, whose two arrays fit in ``room`` with the alignment between them."""
+    per_col = col_bytes + work_bytes
+    fit = room // (32 * per_col) * 32
+    if fit * per_col + (-fit * col_bytes) % 512 > room:
+        fit -= 32
+    return max(0, fit)
+
+
 class ArwenPlusTempoRuntime(_tr.TempoRuntime):
     """:class:`gpuwm.core.tempo_runtime.TempoRuntime` with this module's step for a warm aerosol-aware call."""
 
@@ -1818,14 +1832,56 @@ class ArwenPlusTempoRuntime(_tr.TempoRuntime):
         #: gpuwm.core.tempo.apply's preparation through this module.
         self.fused_io = sys.modules[__name__]
 
-    def _arwen_buffers(self, n: int, transient_block=None):
+    def _buffers(self, n):
+        cold = getattr(self, "_cold_buffers", None)
+        return super()._buffers(n) if cold is None else cold
+
+    @contextmanager
+    def _cold_columns(self, block=None, warm_bytes=0):
+        """The ordinary runtime's column work for a launch the warm steps do not repeat.
+
+        THE WASTE: the warm steps work in the domain's transient block, so what the analysis' reflectivity took from the
+        column arena (up to 5.5 GiB on a 24 GiB card, 2 GiB on a 16 GiB one) was held beside that block for the whole
+        run, and the first call took 1 GiB of its own beside it.  The arena goes back here, and the first call works in
+        the block, in as many columns as its size for the warm steps (``warm_bytes``) holds.
+        """
+        from gpuwm.core import column_scratch
+        batch, lease, held = self.batch, None, column_scratch.held_bytes()
+        room = _COLD_BYTES
+        if block is not None and block.active is None:
+            room = min(room, max(block.capacity, warm_bytes))
+        else:
+            block = None
+        fit = _tiles_that_fit(room, self.col_bytes, self.work_bytes)
+        self.batch = min(batch, max(32, fit))
+        try:
+            if block is not None and fit:
+                cols, work, lease = self._arwen_buffers(self.batch, block, seed=True)
+                self._cold_buffers = cols, work
+            yield
+        finally:
+            self.batch, self._cold_buffers = batch, None
+            if lease is not None:
+                lease.close()
+            elif column_scratch.held_bytes() > held:
+                column_scratch.release(cp.cuda.runtime.getDevice())
+                cp.get_default_memory_pool().free_all_blocks()
+
+    def reflectivity(self, state, cfg):
+        if not self._arwen_ready:
+            return super().reflectivity(state, cfg)
+        with self._cold_columns():
+            return super().reflectivity(state, cfg)
+
+    def _arwen_buffers(self, n: int, transient_block=None, *, seed=False):
         """(column, work) blocks for ``n`` columns, borrowed from the domain's transient block when it is free.
 
-        MYNN, the legacy radiation and TEMPO never hold their workspaces at once.
+        MYNN, the legacy radiation and TEMPO never hold their workspaces at once.  ``seed``: in the ordinary runtime's
+        sizes, for the first call.
         """
         n_tiles = -(-n // 32) * 32
-        ncols = n_tiles * self.arwen_col_bytes // 8
-        nwork = n_tiles * self.arwen_work_bytes // 8
+        ncols = n_tiles * (self.col_bytes if seed else self.arwen_col_bytes) // 8
+        nwork = n_tiles * (self.work_bytes if seed else self.arwen_work_bytes) // 8
         start = -(-ncols // 64) * 64
         need_bytes = (start + nwork) * 8
         if transient_block is not None and transient_block.active is None:
@@ -1886,20 +1942,15 @@ class ArwenPlusTempoRuntime(_tr.TempoRuntime):
              transient_block=None):
         if not self._can_use_arwen_fast(fields, cfg, exner, eff_out, skip_coldiag):
             # The run's first call seeds the scheme's number concentrations and is the ordinary runtime's, in
-            # batches of at most 1 GiB; its work block is given back before the domain's own is borrowed.
-            first, batch = bool(self.first_call), self.batch
-            if first and transient_block is not None:
-                self.batch = min(batch, max(32, (1 << 30) // max(1, self.work_bytes + self.col_bytes)))
-            try:
+            # batches of at most 1 GiB of the block the warm steps borrow.
+            scope = nullcontext()
+            if self.first_call and transient_block is not None and self._arwen_ready:
+                columns = min(self.arwen_batch, int(np.prod(fields["p"].shape[1:])) + 32)
+                scope = self._cold_columns(transient_block, columns * (self.arwen_col_bytes + self.arwen_work_bytes))
+            with scope:
                 return super().step(
                     fields, dt, cfg, exner=exner, surface_emission=surface_emission, qc_bl=qc_bl,
                     fraction_bl=fraction_bl, eff_out=eff_out, refl_out=refl_out, skip_coldiag=skip_coldiag)
-            finally:
-                self.batch = batch
-                if first and transient_block is not None:
-                    from gpuwm.core import column_scratch
-                    column_scratch.release(cp.cuda.runtime.getDevice())
-                    cp.get_default_memory_pool().free_all_blocks()
 
         nz, ny, nx = fields["p"].shape
         if nz > self.nz_max:

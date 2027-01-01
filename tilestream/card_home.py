@@ -73,11 +73,14 @@ def moves(cfg):
 
         record, _ = step_record.find(cfg)
         return (frozenset(), frozenset()) if record is None else Lists(record, moved_by(cfg)).moves()
+    from tilestream.physics_inventory import edge_transfers
     never = row.zero | row.idle | row.written
+    if edge_transfers():
+        never |= row.ringed | row.reflectivity
     return never | row.radiation | row.radii, never | row.fixed | row.radiation | row.held | row.radii
 
 
-def names_for(store, geography, cfg, decision) -> tuple:
+def names_for(store, geography, cfg, decision, *, split=False, reserved=0) -> tuple:
     """The carriers of ``store`` that fit the room the plan gave (``card_home_bytes`` of its detail)."""
     from tilestream.autoplan import is_periodic_x, is_periodic_y
     from tilestream.spec import plan_tiles
@@ -92,7 +95,37 @@ def names_for(store, geography, cfg, decision) -> tuple:
     if detail.get("card_home_geography"):
         # The store can hold a plane more than the plan counted. A plane then stays out, not 170 MB of base state.
         found.sort(key=lambda row: row[3] != GEOGRAPHY)
-    return fit(found, room_for(cfg, decision)).names
+    room = max(0, room_for(cfg, decision) - reserved)
+    if not split:
+        return fit(found, room).names
+    # Put maps in the existing allowance, never on top of it. Leave the
+    # mapped fields in the ordinary ring. A field without a device mapping
+    # stays on the normal copy path at construction.
+    from tilestream.sparse_store import CANDIDATES, mask_bytes
+    sparse = []
+    if (int(cfg.mp_physics) == 18 and not is_periodic_x(cfg) and not is_periodic_y(cfg)
+            and fit(found).vram_bytes > room):
+        shape = (int(cfg.nz), int(cfg.ny), int(cfg.nx))
+        size = mask_bytes(shape)
+        for _, _, _, name, up, down in found:
+            if (name in CANDIDATES and up and down and size <= room
+                    and store[name].shape == shape):
+                sparse.append(name)
+                room -= size
+    dense = fit([r for r in found if r[3] not in sparse], room)
+    if not sparse:
+        return dense.names, ()
+    # Once the ordinary carriers have their space, spend the remainder on
+    # whole stacks instead of leaving them on the bus. The ordered ledger
+    # puts the cloud fractions and heating ahead of hydrometeor species.
+    left = room - dense.vram_bytes
+    promoted = []
+    for _, stack, bands, name, _, _ in found:
+        if name in sparse and stack + bands - size <= left:
+            left -= stack + bands - size
+            promoted.append(name)
+            sparse.remove(name)
+    return tuple(sorted((*dense.names, *promoted))), tuple(sparse)
 
 
 def room_for(cfg, decision) -> int:
@@ -234,7 +267,7 @@ def give_back(need: int):
 class CardHome:
     """The arrays on the card, and the two whole-domain copies that keep the store true for everybody else."""
 
-    def __init__(self, home, names, *, nz, ny, nx, cfg=None):
+    def __init__(self, home, names, *, nz, ny, nx, cfg=None, sparse=()):
         import cupy as cp
         from tilestream.spec import plan_tiles
 
@@ -243,7 +276,14 @@ class CardHome:
         self._plans = {}
         self.arrays = {name: cp.empty(home[name].shape, home[name].dtype) for name in names}
         #: All that began here. A carrier given back stays one of them: its window's copies are still made here.
+        self.sparse = None
         self.names = frozenset(self.arrays)
+        if sparse:
+            from tilestream.sparse_store import SparseStore
+            maps = SparseStore(home, sparse, nz, ny, nx)
+            if maps.host:
+                self.sparse = maps
+                self.names |= frozenset(maps.host)
         #: ``{name: bytes}`` of the carriers that went back to system memory during the run.
         self.returned: dict = {}
         self.device, self._cfg = int(cp.cuda.runtime.getDevice()), cfg
@@ -273,7 +313,8 @@ class CardHome:
 
     @property
     def nbytes(self) -> int:
-        return sum(int(a.nbytes) for a in self.arrays.values())
+        return (sum(int(a.nbytes) for a in self.arrays.values())
+                + (self.sparse.mask.nbytes if self.sparse is not None else 0))
 
     def _plan(self, direction, src, dst, spec, *, place=None):
         key = (direction, place, tuple(src if direction == "scatter" else dst))
@@ -308,6 +349,9 @@ class CardHome:
     def gather(self, itile, buffer, window, spec, stream) -> int:
         if not window:
             return 0
+        if self.sparse is not None:
+            self.sparse.copy(window, spec, itile, "gather", stream)
+            window = {k: a for k, a in window.items() if k not in self.sparse.host}
         window, sent = self._from_the_store(window)
         if sent:
             src = {name: self._store[name] for name in sent}
@@ -325,6 +369,9 @@ class CardHome:
     def scatter(self, itile, buffer, window, spec, stream) -> int:
         if not window:
             return 0
+        if self.sparse is not None:
+            self.sparse.copy(window, spec, itile, "scatter", stream)
+            window = {k: a for k, a in window.items() if k not in self.sparse.host}
         window, sent = self._from_the_store(window)
         if sent:
             dst = {name: self._store[name] for name in sent}
@@ -377,7 +424,10 @@ class CardHome:
         if not self.store_written:
             return
         src = {name: self._store[name] for name in self.arrays}
-        self._plan("gather", src, self.arrays, self._domain).execute(src, self.arrays, stream)
+        if self.sparse is not None:
+            self.sparse.invalidate(stream)
+        if src:
+            self._plan("gather", src, self.arrays, self._domain).execute(src, self.arrays, stream)
         stream.synchronize()
         self.changed.clear()
         self.store_written = False

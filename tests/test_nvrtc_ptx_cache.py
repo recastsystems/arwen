@@ -305,6 +305,26 @@ def test_image_artifact_preserves_type_bytes_and_symbol_mapping(tmp_path, image)
     assert cache._read_entry(entry, {**identity, "target": ["sm_89", "cubin"]}) is None
 
 
+@pytest.mark.parametrize("image", [b"\x7fELF\x00__cov_buf\x00", ".global .u8 __cov_buf[16];"])
+def test_counted_images_do_not_enter_the_direct_cache(tmp_path, image):
+    entry = tmp_path / "unit.image"
+    assert not cache._write_entry(entry, {}, image, None)
+    assert not entry.exists()
+
+
+def test_an_old_count_with_the_right_digest_is_never_loaded(tmp_path):
+    import hashlib
+    import json
+    import struct
+
+    entry = tmp_path / "unit.image"
+    image = b"\x7fELF\x00__cov_buf\x00"
+    header = json.dumps(dict(identity={}, image_type="bytes", mapping=None,
+                             image_sha256=hashlib.sha256(image).hexdigest())).encode()
+    entry.write_bytes(cache._MAGIC + struct.pack("<I", len(header)) + header + image)
+    assert cache._read_entry(entry, {}) is None
+
+
 def test_warm_report_counts_direct_image_artifacts_recursively(runtime):
     from gpuwm.warm_kernels import _direct_cache_inventory, _direct_cache_counts
     compiler, _ = runtime

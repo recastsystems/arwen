@@ -57,6 +57,12 @@ def _index_lock(path):
 SCHEMA = "gpuwm.warm-images/v2"
 
 
+def _forecast_image(image):
+    # Older branch counters injected instrumentation after the cache key
+    # was formed. Such an image can have a valid digest under a plain key.
+    return isinstance(image, bytes) and image.startswith(b"\x7fELF") and b"__cov_buf" not in image
+
+
 def cache_root():
     """Persistent image store, independent of a forecast's plan or output."""
     return Path(os.environ.get("GPUWM_KERNEL_CACHE") or
@@ -110,7 +116,7 @@ class WarmImages:
 
     def _read(self):
         try:
-            document = json.loads(self.index.read_text())
+            document = json.loads(self.index.read_text(encoding="utf-8"))
             if document["binding"] == self.binding and isinstance(document["entries"], dict):
                 return document["entries"]
             raise ValueError("index binding mismatch")
@@ -191,7 +197,7 @@ class WarmImages:
                 if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
                     raise ValueError("invalid image digest")
                 image = (self.root / (digest + ".cubin")).read_bytes()
-                if not image.startswith(b"\x7fELF") or hashlib.sha256(image).hexdigest() != digest:
+                if not _forecast_image(image) or hashlib.sha256(image).hexdigest() != digest:
                     raise ValueError("image digest mismatch")
                 mapping = row["mapping"]
                 if mapping is not None and (not isinstance(mapping, dict) or
@@ -208,7 +214,7 @@ class WarmImages:
 
     def put(self, arguments, result):
         image, mapping = result
-        if not isinstance(image, bytes) or not image.startswith(b"\x7fELF"):
+        if not _forecast_image(image):
             return  # PTX/linking routes keep their existing cache and compiler.
         key = self._request_key(arguments)
         if key is None:
@@ -320,7 +326,7 @@ def _checked_files(root, architectures=()):
             _validate_row(key, row)
             blob = index.parent / (row["image"] + ".cubin")
             data = blob.read_bytes()
-            if not data.startswith(b"\x7fELF") or hashlib.sha256(data).hexdigest() != row["image"]:
+            if not _forecast_image(data) or hashlib.sha256(data).hexdigest() != row["image"]:
                 raise ValueError(f"kernel image digest mismatch: {blob}")
             files[blob.relative_to(root).as_posix()] = data
         files[index.relative_to(root).as_posix()] = index_bytes
@@ -381,7 +387,7 @@ def seed(pack_path, *, root=None, sha256=None):
     pack_path = Path(pack_path)
     digest = hashlib.sha256(pack_path.read_bytes()).hexdigest()
     if sha256 is None:
-        sha256 = Path(str(pack_path) + ".sha256").read_text().strip()
+        sha256 = Path(str(pack_path) + ".sha256").read_text(encoding="utf-8").strip()
     if digest != sha256:
         raise ValueError("kernel pack SHA256 mismatch; seed refused, ordinary compilation remains available")
     with tarfile.open(pack_path, "r:gz") as archive:

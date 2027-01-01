@@ -1098,9 +1098,26 @@ def _holds_beside(initialization) -> bool:
             or bool(getattr(getattr(initialization, "inputs", None), "radar_tendencies", None)))
 
 
-def admit_tiles_before_preparing(exp, *, door, initialization_type,
-                                 boundary_interval_seconds, forcing_intervals,
-                                 boundary_species=(), urban_columns=None):
+def admit_tiles_before_preparing(exp, **question):
+    """:func:`_admit_tiles_before_preparing`, with the pieces of the radiation the forecast stage will take."""
+    return _admit_tiles_before_preparing(
+        streaming.radiation_pieces_that_run(exp, lambda one: _starts(one, question)), **question)
+
+
+def _starts(exp, question) -> bool:
+    """Whether :func:`_admit_tiles_before_preparing` lets ``exp`` through."""
+    # A file that names no road is asked with tiles too, as in streaming.run_starts.
+    exp = streaming.streams_when_the_card_cannot_hold_it(exp, log=lambda _line: None)
+    try:
+        _admit_tiles_before_preparing(exp, **question)
+    except ValueError:
+        return False
+    return True
+
+
+def _admit_tiles_before_preparing(exp, *, door, initialization_type,
+                                  boundary_interval_seconds, forcing_intervals,
+                                  boundary_species=(), urban_columns=None):
     """Refuse, before an external door prepares, tiles this machine cannot hold.
 
     Breakage this prevents: the met_em and WRF-input doors asked the planner
@@ -2254,6 +2271,7 @@ def preflight_prepared_tree(
     devices: int | None = None,
     devices_options=None,
     simulated_radar=None,
+    radar_heating=None,
     edge_hold: float | None = None,
     branch_config: Path | None = None,
     tiles: str | None = None,
@@ -2278,6 +2296,7 @@ def preflight_prepared_tree(
         **({} if tiles is None else {"tiles": tiles}),
         **({} if tiles_vram_gib is None else {"tiles_vram_gib": tiles_vram_gib}),
         **({} if simulated_radar is None else {"simulated_radar": simulated_radar}),
+        **({} if radar_heating is None else {"radar_heating": radar_heating}),
         **({} if branch_config is None else {"branch_config": branch_config})))
     if (preparation_receipt_sha256 is None) == (prepared_head_sha256 is None):
         raise ValueError(
@@ -2380,6 +2399,11 @@ def preflight_prepared_tree(
     arwen_plus.validate_experiment(exp)
     from gpuwm.simulated_radar_config import apply_execution_options
     exp = apply_execution_options(exp, simulated_radar)
+    from gpuwm.da import forecast_heating
+    exp = forecast_heating.apply_execution_options(exp, radar_heating)
+    forecast_heating.check_tree_heating(exp)
+    if head is not None and forecast_heating.enabled(exp):
+        raise TreeHeadNeedsSeal("radar heating checks every domain's sealed grid before the first step")
     if exp.simulated_radar.enabled:
         # Before the model is built or a card allocated, not at the first
         # history: a missing or stale rw_simradar, or a scan the host
@@ -3562,7 +3586,7 @@ def _birth_repricer(exp, split_ids, grid_id, *, stream_head=None, **pricing):
 
 
 def _admit_devices_tree(exp, split_ids, *, forcing_intervals,
-                        forcing_interval_seconds, source, stream_head=None):
+                        forcing_interval_seconds, source, stream_head=None, say=None):
     """Per-card memory admission for a split tree, before anything restores.
 
     Each split grid is priced the way the single-domain door prices one
@@ -3622,11 +3646,11 @@ def _admit_devices_tree(exp, split_ids, *, forcing_intervals,
             streaming_boundaries=stream_head is not None)
         if advice:
             verdict += "\n" + advice
-    print("prepared tree: [devices] grids " + ", ".join(
+    (say or (lambda line: print(line, flush=True)))("prepared tree: [devices] grids " + ", ".join(
         f"d{g:02d}" for g in split_ids) + " split on cards "
         f"{list(exp.devices.device_ids())}"
         + ("" if fitted_shares is None else f" with shares {fitted_shares}")
-        + "\n" + verdict, flush=True)
+        + "\n" + verdict)
     overridden = False
     if refused:
         from gpuwm.core.resident_admission import memory_gate_overridden
@@ -3928,6 +3952,13 @@ def run_prepared_tree(
         raise ValueError("history_callback requires history output")
     if io_mode == "none" and inputs.experiment.simulated_radar.enabled:
         raise ValueError("simulated radar requires io_mode='history': virtual beams read durable atmospheric columns")
+    from gpuwm.da import forecast_heating
+    heating = None
+    if forecast_heating.enabled(inputs.experiment):
+        if initialization is not None:
+            raise forecast_heating.ForecastHeatingRefused(
+                "[radar_heating] needs prepared domain grids. For WRF inputs use mp_tend_radar = 1.")
+        heating = forecast_heating.tree_heating(inputs.experiment, inputs.domains)
     # Every regional route reaches this runner: compile the configuration's
     # whole recorded kernel set on every core now, while the domains are
     # restored, instead of one module at a time inside step 1 with the card
@@ -4151,6 +4182,19 @@ def run_prepared_tree(
     from gpuwm.hydro.runtime import grid_lines as _hydro_grid_lines
     for hydro_line in _hydro_grid_lines(exp):
         print(f"prepared tree: {hydro_line}", flush=True)
+    from gpuwm.boundary_fields import source_boundary_species
+    question = dict(door="this prepared domain tree", initialization_type=initialization,
+                    boundary_interval_seconds=inputs.boundary_interval_seconds, forcing_intervals=retained_intervals,
+                    boundary_species=source_boundary_species(priced_boundary) or (), urban_columns=urban_columns)
+    fitted = streaming.radiation_pieces_that_run(exp, lambda one: _starts(one, question))
+    if fitted is not exp:
+        exp, inputs = fitted, replace(inputs, experiment=fitted)
+        held = getattr(initialization, "inputs", None)
+        if getattr(held, "experiment", None) is not None:           # it builds the physics
+            initialization.inputs = replace(held, experiment=replace(
+                held.experiment, column_chunk=exp.column_chunk, column_chunk_by=exp.column_chunk_by))
+        planning_exp = prepared_single._stream_reserved_experiment(
+            exp, planning_machine, stream_head, identity=admission_identity)
     estimate = _door_estimate(
         exp, forcing_interval_seconds=inputs.boundary_interval_seconds,
         forcing_intervals=retained_intervals, lateral_boundaries=external_boundaries,
@@ -4228,10 +4272,10 @@ def run_prepared_tree(
         # The split grids are priced per card, the resident ones on the
         # first card, all before anything restores; and the split grids are
         # store-direct (never resident on one card), so they join store_ids.
-        devices_admission = _admit_devices_tree(
+        devices_admission = prepared_single._admit_split(lambda head, say: _admit_devices_tree(
             exp, split_ids, forcing_intervals=retained_intervals,
             forcing_interval_seconds=inputs.boundary_interval_seconds,
-            source=priced_boundary, stream_head=stream_head)
+            source=priced_boundary, stream_head=head, say=say), inputs)
         # The split grids run at the cut the admission priced (a fitted cut
         # when [devices] names no shares and the even cut did not fit).
         run_devices = _admitted_devices(exp.devices, devices_admission)
@@ -5944,6 +5988,9 @@ def run_prepared_tree(
         None if restart_info is None else
         restart_info.headers_by_grid_id.get(int(model.root.cfg.grid_id), {}).get("hydrometeor_ring"))
     try:
+        if heating is not None and not already_complete:
+            elapsed = None if restart_info is None else float(model.root.state.elapsed_seconds)
+            heating.attach(model, nodes, steppers, restored_seconds=elapsed)
         memory_watch.start()
         if already_complete:
             print(
@@ -6035,10 +6082,14 @@ def run_prepared_tree(
         for node in nodes.values():
             trajectory=getattr(node.state,"_trajectory",None)
             if trajectory is not None:trajectory.close()
+        if heating is not None:
+            heating.detach()
         if step_forcings is not None:
             step_forcings.detach()
         if nudging_forcings is not None:
             nudging_forcings.detach()
+    if heating is not None and not already_complete:
+        heating.require_applied()
     if step_forcings is not None and not already_complete:
         step_forcings.require_applied()
     runtime._finalizing_progress(observer, "synchronize-device")
@@ -6406,6 +6457,8 @@ def run_prepared_tree(
         report["step_timing"] = _step_timing
     if step_forcings is not None:
         report["radar_tendency"] = step_forcings.receipt()
+    if heating is not None and not already_complete:
+        report["radar_heating"] = heating.receipt()
     if nudging_forcings is not None:
         report['nudging'] = nudging_forcings.receipt()
     if split_ids:
@@ -6838,6 +6891,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_progress_arguments(parser)
     from gpuwm.simulated_radar_config import add_execution_argument
     add_execution_argument(parser)
+    from gpuwm.da.forecast_heating import add_execution_argument as add_heating
+    add_heating(parser)
     from gpuwm.core import arwen_plus
     arwen_plus.add_argument(parser)
     return parser
@@ -6965,6 +7020,9 @@ def main(argv=None, *, observer=None) -> int:
         if getattr(args, "simulated_radar_table", None) is not None:
             from gpuwm.simulated_radar_config import execution_argument
             binding["simulated_radar"] = execution_argument(args.simulated_radar_table)
+        if getattr(args, "radar_heating_table", None) is not None:
+            from gpuwm.da.forecast_heating import execution_argument as heating_argument
+            binding["radar_heating"] = heating_argument(args.radar_heating_table)
         if (args.preparation_receipt_sha256 is None) \
                 == (args.prepared_head_sha256 is None):
             raise ValueError(

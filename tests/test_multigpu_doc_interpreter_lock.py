@@ -1,7 +1,7 @@
 """docs/public/MULTIGPU.md's interpreter-lock paragraph, held against the doors and the interpreters.
 
 Up to 3.0.11 the page said "Multi-card admission and forecasts require the lock to be disabled". The doors
-never refused: ``free_threading.refuse_multi_card_under_gil`` prints one line and the split runs, slower, with
+never refused: ``free_threading.refuse_multi_card_under_gil`` prints advice and the split runs, slower, with
 the same history bytes. A reader on a standard Python believed a split would not start, and a reader who then
 exported ``PYTHON_GIL=0`` to a whole shell stopped every Python 3.13+ tool in it. The rewrite first said that
 every Python built with the lock refuses to start under ``PYTHON_GIL=0``; that is false for 3.11 and 3.12,
@@ -52,7 +52,7 @@ def test_a_split_on_a_locked_interpreter_warns_and_runs(monkeypatch, capsys):
     monkeypatch.setattr(ft, "_WARNED", set())
     assert ft.refuse_multi_card_under_gil(2, "gpuwm go") is None
     line = capsys.readouterr().err
-    assert "2-card split" in line and "runs with its rank threads taking turns" in line
+    assert "2 cards take turns" in line and len(line.splitlines()) == 2
 
 
 def test_the_python_gil_sentence_names_the_versions_it_is_true_for():

@@ -1,6 +1,7 @@
 """Owned snapshots between the child solver and its ordered publisher."""
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import errno
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Callable
 import sys
+import time
 
 import numpy as np
 
@@ -154,7 +156,12 @@ RESERVED_FRAME_BYTES = 64 << 20
 
 
 class ChildHistory:
-    """One publication, one optional waiting frame, and one checkpoint.
+    """One publication, the frames that wait behind it, and one checkpoint.
+
+    A second frame waits where two fit. More wait, in the order of the
+    forecast, as long as the computer has the room for them
+    (:func:`gpuwm.io.history_pacing.another_fits`): on a disk slower than
+    the steps every third frame held the child until a file was written.
 
     The solver enqueues downloads on its own stream before resetting
     accumulators. The worker owns the pinned views through validation and
@@ -173,6 +180,8 @@ class ChildHistory:
             self._pool = None
         self._pending = None
         self._waiting = None
+        self._behind = deque()      # the frames after the one in _waiting, oldest first
+        self._folder = None         # where the files go
         self._stage = None          # the last frame's copy from the card
         self._followed = False      # a checkpoint waits for the frame in _waiting
         self._pace = None
@@ -361,8 +370,27 @@ class ChildHistory:
         store = self._store_overlap and self._store_copy is not None
         if checkpoint or (self._price is None and not store):
             self.wait()
-        elif self._waiting is not None:
-            self._advance()
+        elif self._waiting is not None and not self._more():
+            self._give_way()
+
+    def _held(self):
+        """How many frames have not been written to their end."""
+        return (self._pending is not None) + (self._waiting is not None) + len(self._behind)
+
+    def _more(self):
+        """Whether one more frame may wait in system memory behind the two."""
+        if self._price is None or (self._pace is not None and self._pace.two_frames_only):
+            return False
+        from gpuwm.io.history_pacing import another_fits
+        from gpuwm.io.wrfout import AsyncDomainWrfoutWriter
+        return another_fits(self._held() * self._price, self._price, AsyncDomainWrfoutWriter._pending_budget_bytes())
+
+    def _give_way(self):
+        """Wait for the oldest frame, on the stepping thread, and say so once when the disk costs the run time."""
+        began = time.perf_counter()
+        self._advance()
+        if self._pace is not None and self._folder is not None:
+            self._pace.waited(time.perf_counter() - began, self._folder)
 
     def _enqueue(self, publish, landed):
         if self._pace is not None:
@@ -423,12 +451,9 @@ class ChildHistory:
         finally:
             if self._pool is not None:
                 self._pool.shutdown(wait=True)
-            if self._waiting is not None:
-                # An earlier file failed. Fence outstanding DMA and discard
-                # the successor without publishing it or calling its observer.
-                _, _, release = self._waiting
-                self._waiting = None
-                release()
+            # An earlier file failed. Fence outstanding DMA and discard
+            # the successors without publishing them or calling their observers.
+            self._drop()
             self._store_copy = None
             # On a failure the checkpoint worker can still own its DMA
             # batch. Drop our reference only. The last owner releases it.
@@ -455,7 +480,16 @@ class ChildHistory:
 
     def wait(self):
         self._advance()
+        while self._waiting is not None:
+            self._advance()
         self._land()
+
+    def _drop(self):
+        """Let go of the frames not yet handed to the writer, and tell who waits for one of them."""
+        while self._waiting is not None:
+            _, _, release = self._waiting
+            self._waiting = self._behind.popleft() if self._behind else None
+            release()
 
     def _advance(self):
         self._land()
@@ -465,7 +499,7 @@ class ChildHistory:
                 self._enqueue(publish, landed)
             finally:
                 if self._pending is not None:
-                    self._waiting = None
+                    self._waiting = self._behind.popleft() if self._behind else None
 
     def _land(self):
         if self._pending is None:
@@ -558,8 +592,8 @@ class ChildHistory:
         return self.beside_checkpoint(path, prepare_owned, frame=history)[0]
 
     def _follow_waiting(self):
-        """The outcome of the frame that waits behind an earlier file, before it is handed to the writer."""
-        publish, landed, release = self._waiting
+        """The outcome of the last frame that waits behind an earlier file, before it is handed to the writer."""
+        publish, landed, release = self._behind[-1] if self._behind else self._waiting
         outcome = Future()
 
         def published():
@@ -577,7 +611,10 @@ class ChildHistory:
                 if not outcome.done():
                     outcome.set_exception(RuntimeError("the history file before this one failed"))
 
-        self._waiting = published, landed, dropped
+        if self._behind:
+            self._behind[-1] = published, landed, dropped
+        else:
+            self._waiting = published, landed, dropped
         self._followed = True
         return outcome
 
@@ -592,13 +629,11 @@ class ChildHistory:
                 error.add_note(f"History publication also failed: {other}")
 
     def finish(self):
-        """Write every frame still held. If one fails, the one behind it is dropped, and who waits for it told."""
+        """Write every frame still held. If one fails, those behind it are dropped, and who waits for them told."""
         try:
             self.wait()
         except BaseException:
-            waiting, self._waiting = self._waiting, None
-            if waiting is not None:
-                waiting[2]()
+            self._drop()
             raise
 
     def after_history(self, publish):
@@ -610,8 +645,11 @@ class ChildHistory:
         """
         if self._waiting is not None:
             # An intermediate restart need not coincide with an output.
+            # Every frame up to its time is on the disk before it counts,
+            # so all but the last are written here.
             try:
-                self._advance()
+                while self._waiting is not None:
+                    self._advance()
             except BaseException:
                 release = getattr(publish, "release", None)
                 if release is not None:
@@ -669,14 +707,15 @@ class ChildHistory:
             publish.release = release
         return publish, deferrable
 
-    def _second_slot(self, fields):
+    def _slot(self, fields):
+        """Whether this frame may be taken beside those still held."""
         if self._price is None:
             return False
         # Keep the larger inventory across full and quick-look leads.
         self._price = max(self._price, sum(int(a.nbytes) + 512 for a in fields.values()))
-        if self._pending is None or self._waiting is not None:
-            return False
-        return self._room(self._price)
+        if self._pending is None:
+            return True
+        return self._room(self._price) if self._waiting is None else self._more()
 
     @staticmethod
     def _room(size):
@@ -686,8 +725,9 @@ class ChildHistory:
 
     def submit(self, fields, write, landed):
         self.poll()
-        if not self._second_slot(fields):
-            self.wait()
+        self._folder = getattr(getattr(write, "path", None), "parent", None)
+        while not self._slot(fields) and self._pending is not None:
+            self._give_way()
         if self._pending is None and not any(hasattr(a, "get") for a in fields.values()):
             if not self.submit_host_snapshot(fields, write, landed):
                 # No spare host copy. Consume live rows on this thread
@@ -719,7 +759,15 @@ class ChildHistory:
         # The first generation can still be reading its registered
         # destination. In that case use the ordinary private staging path.
         borrowed = self._reserve is not None and not self._using_reserve
-        stage = StagedSnapshot(reserved=self._reserve.result() if borrowed else None)
+        if self._waiting is None:
+            stage = StagedSnapshot(reserved=self._reserve.result() if borrowed else None)
+        else:
+            # A third frame and those after it lie in ordinary memory. To
+            # lock it takes as long as the copy, and locked memory is scarce.
+            from gpuwm.io.child_buffer import HostBuffer
+            borrowed = False
+            size = sum(int(a.nbytes) + 512 for a in fields.values() if hasattr(a, "get"))
+            stage = StagedSnapshot(reserved=HostBuffer.ordinary(size) if size else None)
         order = tuple(fields)
         self._stage = stage
         try:
@@ -782,11 +830,16 @@ class ChildHistory:
         # has queued the first job but before it returns its future. The
         # worker alone waits on and releases the slab in that case, and
         # shutdown can recover the same claim and acknowledge it once.
+        slot = None
         try:
             from gpuwm.io.history_pacing import once
-            self._waiting = once(publish), landed, release
-        except BaseException:
+            slot = once(publish), landed, release
             if self._waiting is None:
+                self._waiting = slot
+            else:
+                self._behind.append(slot)
+        except BaseException:
+            if slot is None or not any(held is slot for held in (self._waiting, *self._behind)):
                 release()
             raise
         if self._pending is None:

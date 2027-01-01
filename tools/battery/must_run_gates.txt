@@ -196,6 +196,7 @@ tests/test_diffusion_drivers_wrf471_parity.py  needs a CUDA device for complete 
 
 # The opt-in strict WRF arithmetic (lane/282-wrf-exact, d707721e3) is selected
 # before import; its compiler witness skips the module in every default process.
+tests/test_ensemble_strict_nests_gpu.py  needs GPUWM_WRF_EXACT=1 before import and a CUDA device. The strict suite compares each packed nest against its independent forecast.
 tests/test_wrf_exact_gpu.py  needs GPUWM_WRF_EXACT=1 set before import and a CUDA device: it compiles real NVRTC programs under the opt-in strict compiler hook, which a default process never installs, so no default leg can run it.
 
 # MYNN mixing length 2 uses committed, reproducible WRF Fortran column

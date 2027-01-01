@@ -228,7 +228,8 @@ def test_a_gdas_fetch_prints_the_prep_line_it_published(tmp_path,
     commands = [line.strip() for line in lines
                 if line.strip().startswith("gpuwm prep ")]
     assert len(commands) == 1, lines
-    assert shlex.split(commands[0]) == ["gpuwm", "prep", *document["argv"]]
+    words = shlex.split(commands[0].replace("\\", "/"))
+    assert words == ["gpuwm", "prep", *(word.replace("\\", "/") for word in document["argv"])]
     comments = " ".join(line for line in lines
                         if line.strip().startswith("#"))
     for flag in document["caller_supplies"]:

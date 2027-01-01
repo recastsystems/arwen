@@ -8,6 +8,7 @@ use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use super::{Carriers, FIELDS, N_COLUMN, N_OUT, O_CEIL, O_IR, O_LOW, Options, Output, blank_omitted, flags, ir_source, omissions, validate};
 use crate::gpu::{DeviceState, DeviceStateInputs, GpuPost};
 use crate::state::{ColumnState, StateInputs};
+use crate::tiles::Tile;
 
 pub const FIELDS_KERNEL: &str = "woof_post_d_fields_v1";
 pub const IR_KERNEL: &str = "woof_post_d_ir_v1";
@@ -38,6 +39,16 @@ pub fn compute_device(
     if dinp.shape != shape || inp.shape != shape {
         return Err("device state and carriers have different shapes".into());
     }
+    compute_packed(g, dstate, &dinp.mass, inp, c, opt)
+}
+
+// The two kernels only consume the mass carriers from DeviceStateInputs.
+// The host entry point can skip the otherwise unused staggered volumes.
+fn compute_packed(
+    g: &GpuPost, dstate: &DeviceState, mass: &CudaSlice<f32>,
+    inp: &StateInputs, c: &Carriers<'_>, opt: &Options,
+) -> Result<(Output, Timing), String> {
+    let shape = dstate.shape;
     let n = shape.ncell();
     let (fl, source) = flags(inp, c, opt);
     let s = g.stream();
@@ -59,7 +70,7 @@ pub fn compute_device(
     let nz = i32::try_from(shape.nz).map_err(|_| "too many levels".to_owned())?;
     let f = g.function(FIELDS_KERNEL).map_err(|e| e.to_string())?;
     let mut l = s.launch_builder(f);
-    l.arg(&dstate.mass).arg(&dinp.mass);
+    l.arg(&dstate.mass).arg(mass);
     for a in [&refl, &cf, &aer, &hgt] {
         match a {
             Some(a) => l.arg(a),
@@ -71,7 +82,7 @@ pub fn compute_device(
     unsafe { l.launch(cfg) }.map_err(derr("launch group D kernel"))?;
     let fi = g.function(IR_KERNEL).map_err(|e| e.to_string())?;
     let mut li = s.launch_builder(fi);
-    li.arg(&dstate.mass).arg(&dstate.interface).arg(&dinp.mass);
+    li.arg(&dstate.mass).arg(&dstate.interface).arg(mass);
     match &olr {
         Some(a) => li.arg(a),
         None => li.arg(&null),
@@ -103,16 +114,35 @@ pub fn compute_device(
     ))
 }
 
-/// Group D from host-side state: uploads the packed carriers and the
-/// state, then runs [`compute_device`].
+/// Group D from host-side state. Each column is independent.
 pub fn compute_host(g: &GpuPost, state: &ColumnState, inp: &StateInputs, c: &Carriers<'_>, opt: &Options) -> Result<Output, String> {
     validate(state, inp, c)?;
-    let dinp = g.upload_state_inputs(inp).map_err(|e| e.to_string())?;
-    let s = g.stream();
-    let dstate = DeviceState {
-        shape: state.shape,
-        mass: s.clone_htod(&state.mass).map_err(derr("upload state"))?,
-        interface: s.clone_htod(&state.interface).map_err(derr("upload interfaces"))?,
-    };
-    compute_device(g, &dstate, &dinp, inp, c, opt).map(|(o, _)| o)
+    crate::state::check_inputs(inp)?;
+    let shape = state.shape;
+    let mut metadata = None;
+    let words = 26 * shape.nz + 5 + N_OUT;
+    let planes = Tile::map(shape.ncell(), words, |t| -> Result<_, String> {
+        let up = |v: &[f32]| g.stream().clone_htod(t.pack(v).as_ref()).map_err(derr("upload state"));
+        let dstate = DeviceState {
+            shape: crate::state::Shape { nx: t.cells, ny: 1, nz: shape.nz },
+            mass: up(&state.mass)?,
+            interface: up(&state.interface)?,
+        };
+        let mass = up(&inp.mass)?;
+        let refl = c.refl.map(|v| t.pack(v));
+        let cldfra = c.cldfra.map(|v| t.pack(v));
+        let strip = Carriers {
+            refl: refl.as_deref(),
+            cldfra: cldfra.as_deref(),
+            aerosol_km: c.aerosol_km.map(|v| &v[t.range()]),
+            hgt: c.hgt.map(|v| &v[t.range()]),
+            olr: c.olr.map(|v| &v[t.range()]),
+        };
+        let (mut out, _) = compute_packed(g, &dstate, &mass, inp, &strip, opt)?;
+        let planes = std::mem::take(&mut out.planes);
+        metadata = Some(out);
+        Ok(planes)
+    })?;
+    let out = metadata.ok_or("empty state grid")?;
+    Ok(Output { nx: shape.nx, ny: shape.ny, planes, ..out })
 }

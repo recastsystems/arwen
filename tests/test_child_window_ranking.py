@@ -36,7 +36,7 @@ def test_resident_price_precedes_layout_ranking(monkeypatch):
     monkeypatch.setattr(ap, "fill_room", unexpected)
     assert plan(mapped()).mode == "resident"
     assert plan(child(699, 630, True)).mode == "resident"
-    assert plan(child(750, 630, False)).mode == "resident"
+    assert plan(child(720, 630, False)).mode == "resident"
 
 
 @pytest.mark.parametrize("nx, ny", [(750, 630), (750, 660), (800, 700), (840, 840),
@@ -46,9 +46,6 @@ def test_auto_prefetch_geometry_and_budget(nx, ny, diagnostics):
     cfg = child(nx, ny, diagnostics)
     p = plan(cfg)
     d = p.decision
-    if not diagnostics and (nx, ny) == (750, 630):
-        assert not d.stream
-        return
     assert d.stream and d.store == "host"
     assert d.nbuffers == 2 or d.detail["card_home_bytes"] > 0       # One buffer keeps the busiest fields on the card.
     # 4 substeps, the limiter's cell, and with the severe diagnostics the two cells the gust reads beyond it.

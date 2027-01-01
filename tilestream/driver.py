@@ -1739,10 +1739,10 @@ class TiledRun:
                  graph_verify_host: bool = True,
                  graph_verify_topology: bool = False,
                  on_sweep=None, global_keys=(), balance_edges=False, align_writeback=False,
-                 host_duplex=False, tile_indices=None,
+                 host_duplex=False, tile_indices=None, card_ring=None,
                  copy_back: bool = True,
                  outer_domain_step: bool = False,
-                 card_home=(), wind_farm=None, ocean=None) -> None:
+                 card_home=(), sparse_home=(), wind_farm=None, ocean=None) -> None:
         import cupy as cp
 
         # Every tile buffer and stream belongs to the construction card.
@@ -1848,9 +1848,8 @@ class TiledRun:
         # their own share of one plan from one host store; every hook,
         # observer and fold is handed the PLAN index, so the lateral tables,
         # the stability rows and the ozone windows of tile k are tile k's
-        # whichever card stepped it.  A part of the plan reads its
-        # neighbours' windows at time t, which only a whole second store
-        # keeps: a ring saves only the bands its own run overwrites.
+        # whichever card stepped it. A partial sweep needs either a shadow
+        # or the domain's shared ring and its cross-card event edges.
         plan_size = len(specs)
         if tile_indices is None:
             owned = tuple(range(plan_size))
@@ -1861,15 +1860,18 @@ class TiledRun:
                 raise TiledRunError(
                     f"tile_indices {list(owned)[:8]} must name distinct tiles "
                     f"of this {plan_size}-tile plan")
-            if len(owned) < plan_size and write_mode != "shadow":
+            if len(owned) < plan_size and write_mode != "shadow" and card_ring is None:
                 raise TiledRunError(
                     "a run that sweeps part of a plan reads the other parts' "
                     "windows at time t from the store while another card "
-                    "writes them; only write_mode='shadow' keeps time t there")
+                    "writes them; use a shared card ring or write_mode='shadow'")
             specs = [specs[i] for i in owned]
         if not copy_back and write_mode != "shadow":
             raise TiledRunError("copy_back=False defers the shadow store's copy "
                                 "home; it means nothing without write_mode='shadow'")
+        if card_ring is not None and (write_mode != "ring" or overlap != "on"
+                                      or pipeline != "prefetch" or card_ring.plan.specs != specs):
+            raise TiledRunError("a card ring requires its own ordered windows and event-chained prefetch")
         self.owned_tiles = owned
         # The plan index of each tile this run sweeps, for the hooks (a name
         # the sweep's stream loops do not rebind).
@@ -2095,26 +2097,38 @@ class TiledRun:
             # Only the event-chained path waits for prefetched readers.
             fenced = (overlap == "on" and ring_margin == "exact"
                       and not _gather.is_device_array(next(iter(ring_home.values()))))
-            ring_plan = _rings.build_ring_plan(
+            ring_plan = card_ring.plan if card_ring is not None else _rings.build_ring_plan(
                 specs, kinds, margin_mode=ring_margin,
                 prefetch_depth=depth if fenced else 0)
             kept = frozenset(card_home or ()) & ring_home.keys()
-            if kept and (overlap != "on" or ring_margin != "exact" or kept == ring_home.keys()
+            sparse = (frozenset(sparse_home) & ring_home.keys()) - kept
+            if on_sweep is not None:
+                # A callback can change the whole store between sweeps,
+                # including a formerly empty sector. Keep it authoritative.
+                kept = sparse = frozenset()
+            if (kept or sparse) and (overlap != "on" or ring_margin != "exact" or kept == ring_home.keys()
                          or _gather.is_device_array(next(iter(ring_home.values())))):
                 raise TiledRunError("only part of a store in system memory can have its home on the card, "
                                     "in a run whose copies overlap its steps")
-            if kept:
+            if kept or sparse:
                 from tilestream.card_home import CardHome, TwoRings
-                card = CardHome.make(ring_home, sorted(kept), nz=nz, ny=ny, nx=nx, cfg=cfg)
-            ring = _rings.RingArena(ring_plan, ring_home if card is None else
-                                    {name: arr for name, arr in ring_home.items() if name not in card.names},
-                                    tiles, nz=nz, names=names,
-                                    inventory_fn=inventory_fn,
-                                    allow_pageable=allow_pageable,
-                                    defer_device=(nbuffers == 1 and _gather.is_device_array(
-                                        next(iter(ring_home.values())))),
-                                    device_arena=bool(host_duplex and fenced))
-            if card is not None:
+                card = CardHome.make(ring_home, sorted(kept), nz=nz, ny=ny, nx=nx, cfg=cfg,
+                                     sparse=sorted(sparse))
+                if card is not None and card.sparse is not None:
+                    card.sparse.trim(specs, ring_plan)
+            if card_ring is not None:
+                ring = card_ring.arena(ring_home, tiles, nz=nz, names=names,
+                                       inventory_fn=inventory_fn, allow_pageable=allow_pageable)
+            else:
+                ring = _rings.RingArena(ring_plan, ring_home if card is None else
+                                        {name: arr for name, arr in ring_home.items() if name not in card.arrays},
+                                        tiles, nz=nz, names=names,
+                                        inventory_fn=inventory_fn,
+                                        allow_pageable=allow_pageable,
+                                        defer_device=(nbuffers == 1 and _gather.is_device_array(
+                                            next(iter(ring_home.values())))),
+                                        device_arena=bool(host_duplex and fenced))
+            if card is not None and card.arrays:
                 ring = TwoRings(ring, _rings.RingArena(ring_plan, card.arrays, tiles, nz=nz, names=names,
                                                        inventory_fn=inventory_fn))
         else:
@@ -2263,10 +2277,14 @@ class TiledRun:
             ev_ready = [_ev() for _ in specs]
             ev_stepped = [_ev() for _ in specs]
             ev_scatter = [_ev() for _ in specs]
+            if card_ring is not None:
+                card_ring.bind(ev_gather, ev_save, _ev)
         duplex_on = bool(host_duplex and chained and fenced and depth == 1 and nbuffers == 2 and sched is not None)
         _skip_wt = None
         if duplex_on and hasattr(take, "likely_skipped_keys"):
             _skip_wt = take.likely_skipped_keys(cfg)
+            if hasattr(take, "edge_keys"):
+                _skip_wt = _skip_wt | take.edge_keys(cfg)
         duplex_groups = ev_released = None
         if duplex_on:
             duplex_groups, ev_released = _overlap.duplex_resources(
@@ -2363,13 +2381,15 @@ class TiledRun:
                 return plan
             ops = ring.plan.patches[itile]
             interior = getattr(take, "interior_only", ())
-            if not ops and not interior:
+            edge = getattr(take, "edge_only", frozenset())
+            if not ops and not interior and not edge:
                 return plan
-            tkey = (plan, itile, interior)
+            tkey = (plan, itile, interior, edge)
             tplan = trimmed_gather_cache.get(tkey)
             if tplan is None:
                 tplan = _gather._trim_host_gather(
-                    plan, g_src, g_dst, ops, ring_fields_set, interior_only=interior)
+                    plan, g_src, g_dst, ops, ring_fields_set, interior_only=interior,
+                    edge_only=edge, edge=max(1, int(getattr(cfg, "spec_zone", 1))))
                 trimmed_gather_cache[tkey] = tplan
             return tplan
 
@@ -2516,6 +2536,8 @@ class TiledRun:
             nonlocal patched_ring
             with stream:
                 if chained:
+                    if card_ring is not None:
+                        card_ring.before_patch(itile, stream)
                     # RAW on the arena, including same-buffer neighbours.
                     for k in sched.patch_waits[itile]:
                         stream.wait_event(ev_save[k])
@@ -2528,7 +2550,7 @@ class TiledRun:
                 if k is not None:
                     stream.wait_event(ev_scatter[k])
 
-        def _gather_into(itile, tspec, *, prefetch=False, first_pass=False):
+        def _gather_into(itile, tspec, *, prefetch=False, first_pass=False, ahead=False):
             nonlocal gathered, saved_ring, patched_ring, on_card
             nonlocal geo_gathered, geo_gathers, hook_calls, newest_gather
             b = itile % nbuffers
@@ -2543,6 +2565,8 @@ class TiledRun:
             stream = streams[b] if sched is None else copy_in[b]
             with stream:
                 if sched is not None and chained:
+                    if card_ring is not None:
+                        card_ring.before_gather(itile, stream, ahead=ahead)
                     # BUFFER REUSE, the WAR the single stream ordered for
                     # free: this gather overwrites the window the previous
                     # occupant's scatter is reading from the copy-out
@@ -2553,6 +2577,10 @@ class TiledRun:
                         # One engine brings the windows up, and the step that is submitted first needs its own first.
                         stream.wait_event(ev_gather[newest_gather])
                     late = None
+                    if card_ring is not None and prev == itile:
+                        # An invalidated prefetch can still be saving its
+                        # bands from this buffer on the copy-out stream.
+                        stream.wait_event(ev_save[prev])
                     if prev is not None and prev != itile:
                         if duplex_on and last_scatter_spans[b] is not None:
                             _split_reuse = True
@@ -2663,7 +2691,7 @@ class TiledRun:
                             _ptr = int(_ka.data.ptr)
                             _cand_spans.append((_ptr, _ptr + int(_ka.nbytes), duplex_groups.get(_kn, 16)))
                         _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()),
-                               getattr(take, "interior_only", None))
+                               getattr(take, "interior_only", None), getattr(take, "edge_only", None))
                         gplan = _carrier_plan_cache.get(_ck)
                         if gplan is None:
                             gplan = _plan_copy(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
@@ -2683,7 +2711,7 @@ class TiledRun:
                         if card is not None:
                             _c_dst = card.take(_g_dst, _g_src)
                         _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()),
-                               getattr(take, "interior_only", None))
+                               getattr(take, "interior_only", None), getattr(take, "edge_only", None))
                         gplan = _carrier_plan_cache.get(_ck)
                         if gplan is None:
                             gplan = _plan_copy(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
@@ -2717,9 +2745,9 @@ class TiledRun:
                         prior, arrays = published[b]
                         if prior + 1 == self._child_step:
                             kept = frozenset(name for name, arr in arrays.items()
-                                             if _g_dst.get(name) is arr)
+                                             if _g_dst.get(name) is arr and name not in take.edge_only)
                     _ck = ("gather", itile, b, id(src), tuple(_g_dst.keys()), kept,
-                           getattr(take, "interior_only", None))
+                           getattr(take, "interior_only", None), getattr(take, "edge_only", None))
                     gplan = _carrier_plan_cache.get(_ck)
                     if gplan is None:
                         gplan = _plan_copy(_g_src, _g_dst, tspec, "gather", allow_pageable=allow_pageable, nz=nz, global_keys=global_keys)
@@ -2779,8 +2807,11 @@ class TiledRun:
                         saved_ring += ring.save(itile, tinv, cout)
                         if chained:
                             ev_save[itile].record(cout)
+                            if card_ring is not None:
+                                card_ring.saved(itile)
                     occupant[b] = itile
-                    if prefetch and fenced and sched.patch_waits[itile]:
+                    if prefetch and fenced and (sched.patch_waits[itile] or
+                                                (card_ring is not None and card_ring.patches[itile])):
                         # A full queue of halo strips can block submission
                         # of the CURRENT step. Its buffer differs from b.
                         # Retain this exact inventory until we submit the
@@ -2924,6 +2955,8 @@ class TiledRun:
                 if self._callers_copies:
                     copy_in[0].wait_event(cp.cuda.get_current_stream().record())
                 card.load(copy_in[0])
+                if card.sparse is not None:
+                    card.sparse.requested.update(gather=0, scatter=0)
             checks = None
             device_checks = (nbuffers == 1 and ring is not None and ring.arena_on_device
                              and _physics is not None
@@ -3014,6 +3047,8 @@ class TiledRun:
                 with cout:
                     if chained:
                         cout.wait_event(ev_stepped[itile])
+                        if card_ring is not None:
+                            card_ring.before_scatter(itile, cout)
                         for j in sched.scatter_waits[itile]:
                             cout.wait_event(ev_gather[j])
                     if duplex_on:
@@ -3058,6 +3093,8 @@ class TiledRun:
                             inventory_fn=inventory_fn, nz=nz, global_keys=global_keys)
                     if chained:
                         ev_scatter[itile].record(cout)
+                        if card_ring is not None:
+                            card_ring.scattered(itile, cout)
                         newest_scatter = itile
                 return splan.nbytes
 
@@ -3070,11 +3107,14 @@ class TiledRun:
                 if not (self._may_gather_ahead and duplex_on and defer_seam and depth == 1 and other is None
                         and stochastic is None and iau is None and whole_values is None):
                     return
+                if card_ring is not None and (nudging is not None or surface is not None or radar is not None
+                                              or not card_ring.prepare_prefetch(0)):
+                    return
                 self._ahead_left = _overlap.left_behind(take)
                 if hasattr(take, "early"):
                     take.early = True
                 try:
-                    _gather_into(0, specs[0])
+                    _gather_into(0, specs[0], ahead=True)
                 finally:
                     if hasattr(take, "early"):
                         take.early = False
@@ -3119,6 +3159,8 @@ class TiledRun:
                 cp.cuda.runtime.deviceSynchronize()
 
             for istep, looks_ahead, opens in _passes():
+                if card_ring is not None:
+                    card_ring.lookahead = looks_ahead
                 if looks_ahead:
                     _all_queues_empty()
                     published[:] = [None] * len(published)
@@ -3214,6 +3256,10 @@ class TiledRun:
                         ahead = None
                     elif hasattr(take, "came_up_early"):
                         take.came_up_early(tiles[ahead], _take_tile(tiles[ahead]))
+                if card_ring is not None and ahead is not None:
+                    # begin() cleared the last sweep's host submission flags.
+                    # These CUDA records were already enqueued by prefetch.
+                    card_ring.saved(ahead)
                 for i in range(min(depth, len(specs))):
                     if i != ahead:
                         _gather_into(i, specs[i])
@@ -3651,6 +3697,16 @@ class TiledRun:
                     highest_end = max(highest_end, ended)
 
             if report is not None:
+                if card is not None and card.sparse is not None:
+                    # As for ordinary plans, report logical bytes. The requested
+                    # zero sectors add no PCIe traffic (see SparseStore.trace).
+                    sparse = card.sparse
+                    gathered += sparse.requested["gather"]
+                    scattered += sparse.requested["scatter"]
+                    report["sparse_fields"] = tuple(sparse.host)
+                    report["sparse_mask_bytes"] = int(sparse.mask.nbytes)
+                    report["sparse_gather_logical_bytes"] = sparse.requested["gather"]
+                    report["sparse_scatter_logical_bytes"] = sparse.requested["scatter"]
                 if overlaps is not None:
                     report["overlapping_steps"] = overlaps
                 report["chain_compute"] = bool(chain)

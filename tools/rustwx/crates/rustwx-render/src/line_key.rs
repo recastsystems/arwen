@@ -267,7 +267,7 @@ fn numbered(k: usize, label: &str) -> String {
 
 /// `text` in lines no wider than `room`: broken at its spaces, after a hyphen or slash of a word too wide for a line,
 /// and between letters only in a piece wider still.
-fn wrap_breaking(text: &str, room: u32, size: f32, face: &KeyFace) -> Vec<String> {
+pub fn wrap_breaking(text: &str, room: u32, size: f32, face: &KeyFace) -> Vec<String> {
     let fits = |piece: &str| (face.width)(piece, size) <= room;
     // The pieces, each with whether a space comes before it (the first piece of a word).
     let mut pieces: Vec<(bool, String)> = Vec::new();

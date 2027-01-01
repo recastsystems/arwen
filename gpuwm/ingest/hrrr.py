@@ -13,7 +13,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-import sys
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, MutableMapping
@@ -104,7 +103,7 @@ def _verify_manifest(root: Path, expected_manifest_sha256: str) -> frozenset[Pat
             f"HRRR SHA256SUMS hash mismatch: expected {expected}, got {actual}")
     seen: set[Path] = set()
     payloads: list[tuple[str, Path, str]] = []
-    for line_number, raw in enumerate(manifest.read_text().splitlines(), 1):
+    for line_number, raw in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
         if not raw:
             continue
         try:
@@ -156,7 +155,7 @@ def _verify_manifest(root: Path, expected_manifest_sha256: str) -> frozenset[Pat
 def _read_gate(root: Path) -> dict[str, str]:
     gate_path = root / "gate.txt"
     values: dict[str, str] = {}
-    for line_number, raw in enumerate(gate_path.read_text().splitlines(), 1):
+    for line_number, raw in enumerate(gate_path.read_text(encoding="utf-8").splitlines(), 1):
         try:
             key, value = raw.split("\t", 1)
         except ValueError as exc:
@@ -745,7 +744,7 @@ def _no_native_projected_operator(reason: str) -> RuntimeError:
 
 
 class _ProjectedGpuPlan:
-    """WPS overlapping-parabolic interpolation on projected source indices."""
+    """Project once for the nearest, bilinear and overlapping-parabolic operators."""
 
     operator = PROJECTED_OPERATOR_CUDA
 
@@ -1410,58 +1409,6 @@ def _require_source_physical_ranges(source: Mapping[str, np.ndarray]) -> None:
         raise ValueError("source HRRR Q2 is non-finite or outside 0..0.1")
 
 
-#: Snow undershoot repairs already announced, one line per grid and field.
-_REPORTED_SNOW_UNDERSHOOT: set = set()
-
-
-def _zero_snow_undershoot(out, source, xp, *, target_name, valid_time):
-    """Put the overlapping parabola's snow undershoot at zero, counted.
-
-    Snow water and snow depth are mapped with the overlapping parabola
-    above, which is not a weighted mean: beside a patch with little snow
-    inside a snowpack (a valley floor that has nearly melted out) its
-    negative weights take the patch below zero, by up to 9/32 of the snow
-    around it.  From a source with
-    no negative value every negative result is that undershoot and
-    nothing else, so each goes to zero here, where the source that bounds
-    it is known.  A source that is negative or not finite somewhere is
-    left as mapped, for the snow admission (gpuwm/ingest/soil.py) to
-    judge.  Every non-negative value is untouched.
-    """
-    for name in ("SNOW", "SNOWH"):
-        values = np.asarray(source[name])
-        if values.size == 0 or not host_arrays.all_finite(values) \
-                or field_formula.smallest("values", values=values) < 0.0:
-            continue
-        mapped = out[name]
-        if isinstance(mapped, np.ndarray):
-            count = field_formula.count("mapped < 0", mapped=mapped)
-            if not count:
-                continue
-            lowest = field_formula.smallest("mapped", mapped=mapped)
-            out[name] = field_formula.compute("where(mapped < 0, 0.0, mapped)", mapped=mapped, dtype=np.float32)
-        else:
-            below = mapped < 0
-            count = int(xp.count_nonzero(below))
-            if not count:
-                continue
-            lowest = float(mapped.min())
-            out[name] = xp.where(below, xp.float32(0.0), mapped).astype(
-                xp.float32, copy=False)
-        key = (target_name, name)
-        if key in _REPORTED_SNOW_UNDERSHOOT:
-            continue
-        _REPORTED_SNOW_UNDERSHOOT.add(key)
-        when = (valid_time.isoformat() if hasattr(valid_time, "isoformat")
-                else str(valid_time))
-        print(
-            f"HRRR {name} on {target_name} at {when}: {count} value(s) the "
-            "overlapping parabola took below zero beside cells with little snow "
-            f"(most negative {lowest:.4g}, source maximum "
-            f"{field_formula.greatest('values', values=values):.4g}) put at 0; said once per grid",
-            file=sys.stderr)
-
-
 #: What a soil-mapping refusal or report calls its target when the caller
 #: names nothing better.  Every caller in the product names it: a strip
 #: refusal that says only "soil mapping requires ... land cells" tells a
@@ -1777,6 +1724,29 @@ def _record_soil_field_stats(report, name, source, candidate,
     }
 
 
+def _registered_snow_crop(grid, plan):
+    """Recognize a whole-cell HRRR crop despite rounding of the GRIB origin.
+
+    Matching Lambert parameters and spacing make the projected offset
+    constant. Check both ends against the grid-position tolerance. A
+    sub-metre displacement otherwise puts snow on bare ground along the
+    edge of a pack even with a non-negative interpolation stencil.
+    """
+    from gpuwm.static.grid_identity import GRID_POSITION_TOLERANCE_CELLS
+
+    source = hrrr_source_grid()
+    if any(getattr(grid, key) != getattr(source, key)
+           for key in ("dx", "dy", "stand_lon", "truelat1", "truelat2")):
+        return False
+    for pos, extent in ((plan.x_host, plan.target_shape[1]),
+                        (plan.y_host, plan.target_shape[0])):
+        origin = round(float(pos[0, 0]))
+        if max(abs(float(pos[0, 0]) - origin),
+               abs(float(pos[-1, -1]) - origin - (extent - 1))) > GRID_POSITION_TOLERANCE_CELLS:
+            return False
+    return True
+
+
 def interpolate_hrrr_to_lambert(
         snapshot: HrrrNativeSnapshot,
         grid: LambertGrid, *, target_landmask,
@@ -1795,6 +1765,8 @@ def interpolate_hrrr_to_lambert(
     arrays for initialize_real or an independently prepared boundary time.
 
     Atmospheric continuous fields use WPS's overlapping-parabolic operator.
+    Snow water and depth use METGRID.TBL's four_pt+average_4pt on land
+    and zero fill on water. Both fields use the same non-negative weights.
     Soil uses non-negative bilinear weights restricted to source land; a
     land cell with no land corner takes the nearest HRRR land cell, past
     ``surface_fallback_radius`` only where this window shows no nearer one
@@ -1908,6 +1880,7 @@ def interpolate_hrrr_to_lambert(
     # The 2 m air of inland water HRRR does not resolve is the air HRRR has
     # over that place, not the nearest HRRR water's, which is another
     # basin's (gpuwm.ingest.horiz.inland_air_reach).  None: no inland water.
+    registered_snow = _registered_snow_crop(grid, mass_plan)
     inland = inland_water_targets(target_land)
     air_reach = ((inland, INLAND_WATER_SOURCE_REACH_M / HRRR_GRID_SPACING_M)
                  if host_arrays.flagged(inland) else None)
@@ -1915,26 +1888,35 @@ def interpolate_hrrr_to_lambert(
             "PRES", "HGT", "TT",
             "SPFH", "PSFC", "SOILHGT", "SKINTEMP", "SNOW", "SNOWH",
             "T2", "Q2"):
-        out[name] = mass_plan.apply(source[name], method="parabolic")
-        operators[name] = "parabolic"
-        if name in {"T2", "Q2", "SKINTEMP", "SNOW", "SNOWH"}:
-            # Surface anchors and skin keep coastal land/water support;
-            # snow takes METGRID.TBL's land-only support and water fill.
-            # The exact projected donor split remains the original plan's.
-            snow = name in {"SNOW", "SNOWH"}
+        # METGRID.TBL gives SNOW and SNOWH four_pt even inland. With
+        # varying density the parabola can give positive water but negative
+        # depth. Independent clipping then forces a spurious density reset.
+        snow = name in {"SNOW", "SNOWH"}
+        method = "bilinear" if snow else "parabolic"
+        registered = snow and registered_snow
+        out[name] = mass_plan.apply(source[name], method="nearest" if registered else method)
+        operators[name] = method
+        if snow or name in {"T2", "Q2", "SKINTEMP"}:
             chain = _WPS_SNOW_CHAIN if snow else _WPS_FULL_CHAIN
             donor_y, donor_x = mass_plan.iy, mass_plan.ix
             fraction_y, fraction_x = mass_plan.fy, mass_plan.fx
+            if registered:
+                # Preserve the plan's land/water mask, including its fallback
+                # at a coast. A registered corner has weight exactly 0 or 1.
+                def corner(fraction):
+                    if hasattr(fraction, "get"):
+                        return fraction.round()
+                    return field_formula.compute(
+                        "where(f >= 0.5, 1.0, 0.0)", f=fraction).astype(np.float32)
+                fraction_y, fraction_x = corner(fraction_y), corner(fraction_x)
             out[name], coastal_repairs[name] = _coastal_surface_match(
                 source[name], out[name], source_land, target_land,
                 donor_y, donor_x, fraction_y, fraction_x, engine=engine,
                 native=stencil_native, workers=stencil_workers,
-                method="parabolic", chain=chain, land_only=snow,
+                method=method, chain=chain, land_only=snow,
                 closed_edges=sum(_EDGE_BITS[edge] for edge in _native_edges_of(snapshot)),
                 reach=air_reach if name in {"T2", "Q2"} else None)
-            operators[name] = "parabolic;coastal-matching:" + "+".join(chain)
-    _zero_snow_undershoot(out, source, xp, target_name=target_name,
-                          valid_time=snapshot.valid_time)
+            operators[name] = ("registered" if registered else method) + ";coastal-matching:" + "+".join(chain)
     # WPS METGRID.TBL routes hydrometeor mass through
     # ``four_pt+average_4pt`` rather than the overshooting parabolic operator.
     # Bilinear interpolation preserves both non-negativity and compact support.

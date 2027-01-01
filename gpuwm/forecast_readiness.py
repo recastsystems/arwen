@@ -102,13 +102,14 @@ def binding(cp, source):
 
 
 def _inventory(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+    # The proof uses "cupy/" on every host, including a Windows cache.
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(root.rglob("*")) if p.is_file()}
 
 
 def _load(root, key):
     try:
-        row = json.loads((root / key / "ready.json").read_text())
+        row = json.loads((root / key / "ready.json").read_text(encoding="utf-8"))
         directory = root / key / row["generation"]
         if (row["key"] != key or _digest(row["binding"]) != key
                 or Path(row["generation"]).name != row["generation"]

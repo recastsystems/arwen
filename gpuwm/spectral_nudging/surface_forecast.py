@@ -225,7 +225,7 @@ class SurfaceForecast:
         self.combined=PhysicsTendencies.zeros(state)
         self.clock=cp.asarray([state.elapsed_seconds,*self._live_tail()],dtype=cp.float64)
         self.control=cp.zeros(3,cp.int32)
-        source=Path(__file__).with_suffix(".cu").read_text()
+        source=Path(__file__).with_suffix(".cu").read_text(encoding="utf-8")
         if self.live:
             from .live_clock import SURFACE_EDITS, kernel_source
             source=kernel_source(source,SURFACE_EDITS)

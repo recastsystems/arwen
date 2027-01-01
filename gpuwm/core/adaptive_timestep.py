@@ -277,7 +277,8 @@ class AdaptiveTimestepController:
         self.started = True
         return self.last_dt
 
-    def next_dt(self, *, max_vert_cfl: float, max_horiz_cfl: float
+    def next_dt(self, *, max_vert_cfl: float, max_horiz_cfl: float,
+                jet_cfl: float = 0.0
                 ) -> Fraction:
         """One step's dt from the CFLs just measured (:152-214).
 
@@ -289,7 +290,10 @@ class AdaptiveTimestepController:
             # The step just taken was shortened to land on a time, so its
             # CFL describes a step nobody will take again.  Upstream
             # reaches back to the previous one (:154-159).
-            vert, horiz = self.last_max_vert_cfl, self.last_max_horiz_cfl
+            # The independent jet ceiling still applies. Its fresh sample
+            # was rescaled to last_dt by the clock before reaching us.
+            vert = self.last_max_vert_cfl
+            horiz = max(self.last_max_horiz_cfl, jet_cfl)
         else:
             vert, horiz = max_vert_cfl, max_horiz_cfl
 

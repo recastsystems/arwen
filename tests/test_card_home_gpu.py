@@ -24,7 +24,7 @@ def front_door(monkeypatch):
     monkeypatch.delenv("GPUWM_NUMERICS", raising=False)
 
 
-def _domains(settings, buffers, keep, monkeypatch, room=True):
+def _domains(settings, buffers, keep, monkeypatch, room=True, sparse=()):
     """The whole domain, and its tiles with the carriers ``keep`` chooses on the card."""
     from gpuwm.core import streaming
     from gpuwm.ingest.lateral_bc import attach_lateral_boundaries
@@ -46,7 +46,7 @@ def _domains(settings, buffers, keep, monkeypatch, room=True):
     def on_card(store, *args, **kwargs):
         names = [name for name in store if name not in card_home.STAYS_IN_THE_STORE
                  and name not in (kwargs.get("global_keys") or ())]
-        return tiled_run(store, *args, card_home=(*keep(names), card_home.GEOGRAPHY), **kwargs)
+        return tiled_run(store, *args, card_home=(*keep(names), card_home.GEOGRAPHY), sparse_home=sparse, **kwargs)
 
     monkeypatch.setattr(driver, "TiledRun", on_card)
     options = streaming.StreamingOptions(mode="on", tile_nx=24, tile_ny=32, nbuffers=buffers, store="host",
@@ -155,3 +155,25 @@ def test_a_card_without_room_leaves_the_carriers_in_the_store(front_door, monkey
         step(whole, cfg, refl_10cm_due=False)
         tiles(cut, cfg, refl_10cm_due=False)
     assert _other_words(whole, tiles) == []
+
+
+def test_sparse_host_maps_beside_resident_fields(front_door, monkeypatch):
+    from gpuwm.core.dycore import step
+
+    sparse = ("state/qc", "state/qr", "state/qg", "state/qh")
+    cfg, whole, cut, tiles = _domains(MYNN, 2, lambda names: ("state/qv",), monkeypatch, sparse=sparse)
+    card = tiles.tiled_run._card
+    assert set(card.sparse.host) == set(sparse)
+    assert "state/qv" in card.arrays
+    for done in range(4):
+        if done == 2:
+            # An external writer moves water into some previously dry sectors.
+            whole.qc[3, 40:44, 24:48] = cp.float32(1e-6)
+            tiles.store["state/qc"][3, 40:44, 24:48] = np.float32(1e-6)
+        step(whole, cfg, refl_10cm_due=False)
+        tiles(cut, cfg, refl_10cm_due=False)
+        if done in (1, 3):
+            assert _other_words(whole, tiles) == []
+    assert card.loads == 2
+    assert tiles.report["sparse_scatter_logical_bytes"] == len(sparse) * whole.qc.nbytes
+    assert tiles.report["sparse_gather_logical_bytes"] > tiles.report["sparse_scatter_logical_bytes"]

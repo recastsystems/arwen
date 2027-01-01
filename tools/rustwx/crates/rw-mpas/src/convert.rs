@@ -320,6 +320,7 @@ pub const WINDOW_COARSE_BAND: f64 = 1.1;
 /// [`WINDOW_COARSE_BAND`] of the coarsest sampled; equal after rounding, one
 /// value.  `None` when no sampled cell has a usable spacing.
 ///
+/// THE BREAKAGE THIS PREVENTS (2026-10-30): every view of a zoom globe
 /// was headlined by the WHOLE mesh's range, so the core picture of
 /// the recorded run read `(hex 133-6.9 km)` under a site menu entry
 /// `Core zoom · 8 → 38 km`, and the view around the core of
@@ -1672,6 +1673,7 @@ pub(crate) mod tests {
         assert_eq!(grid_label(Some("a|b"), &uniform15), None);
     }
 
+    /// Seen 2026-10-30: the site menu read `Core zoom · 8 → 38 km` over a
     /// picture headlined `(hex 133-6.9 km)`, the whole mesh's range. A view's
     /// label names the cells THAT picture samples, finest first.
     #[test]

@@ -1,9 +1,12 @@
 """Checkpoint rosters preserve the public source label independently of placement."""
 import json
+from pathlib import Path
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+
+from conftest import requires_cupy
 
 from gpuwm.ensemble.mass_launcher import branch_members, load_parents, select_cards
 from gpuwm.ensemble.wofs_recipe import provenance_label, surface_draw
@@ -193,3 +196,62 @@ def test_member_sharing_contexts_and_missing_controller(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='nvidia-cuda-mps-control'):
         with member_sharing('mps', tmp_path, ()):
             pass
+
+
+@requires_cupy
+def test_a_branch_that_loses_stability_begins_again_on_shorter_steps(tmp_path, monkeypatch):
+    """Breakage: one unstable hour cost a branch, and the set a member of every chance it draws."""
+    from dataclasses import dataclass
+
+    from gpuwm import prepared_domain_tree_forecast as tree, stability_retry
+    from gpuwm.ensemble import mass_launcher, optional_routing, production
+    from gpuwm.ensemble.runtime_context import current_capture
+    from gpuwm.prepared_single_domain_forecast import _mark_failure_clock
+    from tests.test_stability_retry import _experiment, _gate
+
+    for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):         # the worker sets both for its process
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr("gpuwm.numerics.is_strict", lambda: False)
+    monkeypatch.setattr(stability_retry.StepRetry, "_seconds_of", staticmethod(lambda path: 3600.0))
+    monkeypatch.setattr(optional_routing, "enabled_for", lambda *a, **k: False)
+    monkeypatch.setattr(production, "release_finished_member", lambda cp: None)
+
+    @dataclass(frozen=True)
+    class Inputs:
+        experiment: object
+
+    exp, runs = _experiment(), []
+    monkeypatch.setattr(mass_launcher, "_load_inputs", lambda *a: (Inputs(exp), None, SimpleNamespace(sha256="s", path="c")))
+
+    def run(inputs, *, output_directory, restart, **_):
+        capture = current_capture()
+        assert capture.steps_back
+        first = len([row for row in runs if row[0] == capture.member_id]) == 0
+        runs.append((capture.member_id, inputs.experiment.dt_exact(1), output_directory.name, str(restart),
+                     capture.callback))
+        capture.callback.frames.append({"path": str(output_directory)})
+        if capture.member_id == 0 and first:
+            error = _gate()
+            _mark_failure_clock(error, SimpleNamespace(elapsed_seconds=5000.0, step_index=3))
+            raise error
+        if capture.member_id == 1:
+            raise ValueError("not the model state")
+        return {"status": "PASS"}
+
+    monkeypatch.setattr(tree, "run_prepared_tree", run)
+    members = branch_members(parents(), 3)
+    sent, left = [], [*members, None]
+    connection = SimpleNamespace(send=sent.append, recv=lambda: left.pop(0), close=lambda: None)
+    mass_launcher._card_worker(connection, "", parents(), tmp_path, 1, 0.0)
+    rows = [row["member"] for row in sent if row["event"] == "completed"]
+    assert [row["status"] for row in rows] == ["completed", "failed", "completed"], sent[-1]
+    own = exp.dt_exact(1)
+    assert [row[:3] for row in runs] == [(0, own, "attempt-001"), (0, own / 2, "attempt-002"), (1, own, "attempt-001"),
+                                         (2, own, "attempt-001")]
+    assert runs[0][3] == runs[1][3] == str(Path(members[0]["checkpoint"])) and runs[0][4] is not runs[1][4]
+    # Only the frames of the attempt that finished are the member's.
+    assert [frame["path"] for frame in rows[0]["frames"]] == [str(tmp_path / "members/member-00000/attempt-002")]
+    assert rows[0]["step_retry"]["status"] == "RECOVERED" and "step_retry" not in rows[2]
+    ended = json.loads((tmp_path / "members/member-00000/attempt-001/receipt.json").read_text())
+    assert ended["status"] == "failed" and "steps of" in ended["goes_on"]
+    assert json.loads((tmp_path / "members/member-00000/receipt.json").read_text())["attempt"] == 2

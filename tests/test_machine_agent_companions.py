@@ -134,8 +134,22 @@ def test_two_launches_of_one_name_at_once_start_one(tmp_path):
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     (bundle / "machine_agent.py").write_bytes(Path(agent.__file__).read_bytes())
+    # Keep the missing-engine supervisor alive until both launches return.
+    # Otherwise a slower lock retry can quite correctly reuse a failed run.
+    runner = bundle / "runner.py"
+    runner.write_text("""\
+from pathlib import Path
+import sys
+import machine_agent as agent
+
+agent.__file__ = __file__  # the detached supervisor enters here too
+if sys.argv[1] == "supervise":
+    with agent._file_lock(Path(__file__).with_name("supervise.lock")):
+        pass
+raise SystemExit(agent.main())
+""", encoding="utf-8")
     workspace = tmp_path / "workspace with spaces"
-    command = [sys.executable, "-S", str(bundle / "machine_agent.py"), "launch", "--workspace", str(workspace),
+    command = [sys.executable, "-S", str(runner), "launch", "--workspace", str(workspace),
                "--python", str(tmp_path / "missing-engine"), "--run", "following"]
     env = {**os.environ, "PYTHONPATH": "", "GPUWM_NO_LOCAL_GPU": "1", "CUDA_VISIBLE_DEVICES": "-1"}
     gate = threading.Barrier(2)
@@ -155,12 +169,13 @@ def test_two_launches_of_one_name_at_once_start_one(tmp_path):
     # design).  The launch lock is held here until both launches wait on it, so they meet it one after the other.
     lock = workspace / "runs" / ".following.launch.lock"
     lock.parent.mkdir(parents=True)
-    with agent._file_lock(lock):
+    with agent._file_lock(bundle / "supervise.lock"):
+        with agent._file_lock(lock):
+            for thread in threads:
+                thread.start()
+            _until_waiting(lock, 2, threads)
         for thread in threads:
-            thread.start()
-        _until_waiting(lock, 2, threads)
-    for thread in threads:
-        thread.join(timeout=90)
+            thread.join(timeout=90)
     accepted = [label for label, answer in answers if answer["ok"]]
     assert len(answers) == 2 and len(accepted) == 1, answers
     run = workspace / "runs" / "following"

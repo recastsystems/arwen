@@ -1045,6 +1045,38 @@ def test_a_run_with_every_hour_in_the_future_still_queues_the_worker(tmp_path, m
     assert "--no-verify-visuals" in line and "not made compact" in line
 
 
+@pytest.mark.parametrize("shape", ["paired", "axes", "empty"])
+def test_reference_grid_native_box_matches_coordinate_mask(tmp_path, shape):
+    import numpy as np
+
+    lat = np.array([10, 20, 30, 40, np.nan, 60, 70], dtype=np.float32)
+    lon = np.array([180, -540, 270, -179.9999999, 42, np.nan, 721], dtype=np.float64)
+    if shape == "axes":
+        lat = lat[:, None]
+    elif shape == "empty":
+        lat, lon = lat[:0], lon[:0]
+    path = tmp_path / "reference.npz"
+    np.savez(path, lat=lat, lon=lon)
+    arm = {"kind": "npz", "path": str(path)}
+    x = (lon + 180.0) % 360.0 - 180.0
+    for box in [(170, 10, -170, 20), (180, 10, 180, 10), (270, 30, 270, 30),
+                (-91, 10, -89, 20), (-180, 40, -180, 40), (-180, 50, 179, 60),
+                (42, -90, 42, 90), (361, 70, 361, 70)]:
+        w, s, e, n = box
+        w, e = (w + 180.0) % 360.0 - 180.0, (e + 180.0) % 360.0 - 180.0
+        inside = (x >= w) & (x <= e) if w <= e else (x >= w) | (x <= e)
+        expected = bool(np.any((lat >= s) & (lat <= n) & inside))
+        assert visuals._reference_covers(arm, box) is expected
+
+
+def test_unreadable_coordinates_are_left_to_the_verifier(tmp_path):
+    import numpy as np
+
+    path = tmp_path / "bad-grid.npz"
+    np.savez(path, lat=["unknown"], lon=[0.0])
+    assert visuals._reference_covers({"kind": "npz", "path": str(path)}, (1, 2, 3, 4))
+
+
 def test_a_reference_with_no_point_over_the_domain_is_not_paired(tmp_path):
     """HRRR covers CONUS only; over Hawaii it joined every pair empty and dropped every station and radar cell."""
     import numpy as np

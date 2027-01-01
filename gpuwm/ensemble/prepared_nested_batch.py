@@ -418,6 +418,12 @@ class PreparedHybridNestedBatch:
         self._closed = True
 
 
+#: THE BREAKAGE THIS PREVENTS: in strict numerics the members of an ensemble with packed nest edges had other words than
+#: each of them run alone.
+STRICT_MEMBERS = ("strict numerics keeps each member's own nest edges and physics entries; "
+                  "with packed ones a member differs from its run alone")
+
+
 class ResidentNestedEdgeFactory:
     """An explicitly supplied qualified resident-edge component factory.
 
@@ -453,6 +459,9 @@ class ResidentNestedEdgeFactory:
         from gpuwm.core.nest import NestCoupler
         from gpuwm.core.nest_fields import edge_field_kinds
         from gpuwm.ensemble.batch_nesting import member_nest_memory_plan
+        from gpuwm.wrf_exact import ENABLED
+        if ENABLED:
+            raise BatchStateUnsupported(STRICT_MEMBERS)
         self.bindings = tuple(bindings)
         self.member_ids = tuple(binding.member_id for binding in bindings)
         self.nodes, self.fields, result = {}, {}, {}
@@ -967,6 +976,12 @@ def _replay_edge_metadata(node, edge, kind, slot):
             if candidate is not node or kind != "feedback_finalize":
                 raise ValueError("packed feedback finalize replay differs from the original child")
             if original.feedback:
+                # The packed edge has given this member its new pressure; strict numerics keeps that of its step.
+                # Without the fold the parent's file lay outside its own MSLP_MIN and MSLP_MAX under the nest.
+                from gpuwm.core import severe_diagnostics
+                parent = node.parent
+                if severe_diagnostics.active(parent.cfg.run):
+                    severe_diagnostics.after_feedback(parent.state)
                 original._prepared_feedback = None
     node.coupler = CompletedEdge()
     try:

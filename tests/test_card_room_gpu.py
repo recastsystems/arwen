@@ -119,8 +119,7 @@ def test_a_shortage_while_the_fields_are_copied_costs_none(front_door, monkeypat
     from tilestream.card_home import CardHome
     inside, load = [], CardHome.load
     # The first copy of a process tries the driver's batch call out and asks for a small buffer: here once more.
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_PROBED", False)
-    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D_FN", None)
+    monkeypatch.setattr(gather, "_BATCH_MEMCPY3D", {})
 
     def spy(self, stream):
         inside.append(1)

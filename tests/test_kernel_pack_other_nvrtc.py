@@ -105,3 +105,25 @@ def test_pack_status_says_the_install_is_served_and_by_what(monkeypatch):
     status = aot.pack_status()
     assert status["status"] == "matched" and status["served_install"]["nvrtc_package"] == "nvidia-cuda-nvrtc==13.5.79"
     assert status["identity_sha256"] == binding_digest(_pinned(13))
+
+
+@pytest.mark.parametrize("compiler", [_pinned(13), _NEWER], ids=["built", "served"])
+def test_unrecorded_cupy_is_reported_before_the_first_kernel(monkeypatch, capsys, compiler):
+    """Matching NVRTC does not prove that a later CuPy still asks for the same kernel text."""
+    monkeypatch.delenv(aot.REQUIRED_ENV, raising=False)
+    monkeypatch.delenv("GPUWM_AOT", raising=False)
+    identity = dict(compiler)
+    monkeypatch.setattr(aot, "compiler_identity", lambda: identity)
+    for version in ("14.1.0", "14.2.0", "14.3.0"):
+        identity.update(cupy=version, cupy_package=f"cupy-cuda13x=={version}")
+        assert aot.pack_status()["status"] == "matched"
+        assert aot.main(["check", "--require"]) == 0
+
+    identity.update(cupy="14.4.0", cupy_package="cupy-cuda13x==14.4.0")
+    status = aot.pack_status()
+    assert status["served_by"] and status["identity_sha256"] == binding_digest(_pinned(13))
+    assert status["status"] == "mismatched" and "CuPy 14.4.0" in status["reason"]
+    assert "14.3.0" in status["remedy"]
+    assert aot.main(["check"]) == 0
+    assert "CuPy 14.4.0" in capsys.readouterr().err
+    assert aot.main(["check", "--require"]) == 3

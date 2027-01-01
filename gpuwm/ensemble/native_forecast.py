@@ -132,8 +132,10 @@ def _receipt_value(value):
 
 def _member_failure(member, text):
     """A step failure that carries its member for the wave and the manifest."""
+    from gpuwm.stability_retry import BROKEN_ATTRIBUTE
     error = RuntimeError(text)
     error.ensemble_member_ids = (int(member),)
+    setattr(error, BROKEN_ATTRIBUTE, True)
     return error
 
 

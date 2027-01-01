@@ -61,6 +61,8 @@ SWINT_FIT = _fields("coszen_ref swddir_ref swdown_ref swint_bb swint_bx swint_gg
 RADIATION_WRITES = inv._RADIATION_OUTPUTS | _fields("coszen")
 #: Written by a radiation call and by nothing else, and read by every step.
 RADIATION_HELD = inv._RAD_HELD_2D_OUT | {"driver/radiation_tendencies/rtheta"}
+#: Made anew by a step that makes a frame, and by every step while the hourly maxima are on; the ring keeps its words.
+REFLECTIVITY = frozenset((inv.REFL_KEY,))
 #: What RUC and the lake read and no step writes (no sea-ice or ocean model, no lower-boundary update).
 RUC_FIXED = inv._STANDALONE_STATIC_OUT
 MOSAIC_FIXED = _fields("landusef soilctop")
@@ -81,6 +83,10 @@ class Suite:
     #: The same, but for the ring of cells the specified boundary leaves alone, and read by the radiation call.
     #: Up: before a step that sends them down, and before a radiation call.
     radii: frozenset = frozenset()
+    #: The same ring, and nobody but the step itself reads them.  Up: the ring.  Down: when a reader follows.
+    ringed: frozenset = frozenset()
+    #: As ``ringed`` in a step that makes them, and untouched by any other.
+    reflectivity: frozenset = frozenset()
     #: Up: never.  Down: after a radiation call.
     radiation: frozenset = frozenset()
     #: Up: always.  Down: after a radiation call.
@@ -93,6 +99,8 @@ class Suite:
     zero: frozenset = frozenset()
     #: What each driver of a buffer must have, by attribute name.
     needs: tuple = field(default=())
+    #: Accumulators whose prior values are only read at their own column.
+    interior_only: frozenset = frozenset()
 
     def moving(self, names: frozenset) -> "Suite":
         """This row for a run in which one more part of the step writes ``names``: they always travel."""
@@ -114,6 +122,8 @@ HRRR_V4 = Suite(
     written=(SOLVER_WRITES | MYNN_WRITES | MYNN_GSD41_WRITES | MYNN_SURFACE_WRITES | OPEN_WATER_WRITES | RUC_WRITES
              | SWINT_WRITES),
     radii=inv._MP_EFF_RADII,
+    ringed=inv.ACOUSTIC_EDGE,
+    reflectivity=REFLECTIVITY,
     radiation=RADIATION_WRITES,
     held=(RADIATION_HELD | SWINT_FIT) - SWINT_WRITES,
     fixed=RUC_FIXED | MOSAIC_FIXED | LAKE_FIXED,
@@ -121,7 +131,34 @@ HRRR_V4 = Suite(
     zero=CUMULUS_TENDENCIES | SHARED_ZERO,
     needs=("swint", "mynn_sfclay_sea_result"))
 
-SUITES = (HRRR_V4,)
+# GSD 4.1 takes the previous qc_bl and cldfra_bl into GET_PBLH, and el_pbl into
+# condensation. Keep those three and qke in both directions. Its radiation
+# merge, including RRTMGP, splits qc_bl by temperature and ignores qi_bl
+# (mynn_radiation._gsd41_split). The GSD predictor diagnoses qsq too.
+# REFL_10CM retains the specified edge that the NWP maximum reads each step.
+NSSL_GSD41 = Suite(
+    name="nssl-gsd41",
+    settings=dict(
+        mp_physics=(18,), nssl_ccn_on=(0,), moist=(True,), use_theta_m=(1,), km_opt=(4,), diff_opt=(1,),
+        bl_pbl_physics=(5,), bl_mynn_version=("gsd_41",), bl_mynn_closure=(2.6,), bl_mynn_cloudpdf=(2,),
+        bl_mynn_mixlength=(1,), bldt=(0.0,), scalar_pblmix=(0,),
+        sf_sfclay_physics=(5,), mynn_sfclay_variant=("gsl_wrf39",), isfflx=(1,), fractional_seaice=(0,),
+        sf_surface_physics=(3,), num_soil_layers=(9,), seaice_prognostic=(False,), sf_lake_physics=(0,),
+        lake_state_source=("auto", "forcing"), ra_physics=(4,), ra_lw_physics=(-1,), ra_sw_physics=(-1,),
+        ra_rrtmg_variant=("rte-rrtmgp",), swint_opt=(0,), cu_physics=(0,), nwp_diagnostics=(1,),
+        uh_layers=(1,), enable_severe_diagnostics=(True,), physics_order=("wrf",),
+        specified=(True,), spec_zone=(1,), nested=(False,), grid_id=(1,), nz=(49,)),
+    written=(SOLVER_WRITES | MYNN_WRITES | MYNN_GSD41_WRITES | MYNN_SURFACE_WRITES | RUC_WRITES
+             | inv._SEVERE_CURRENT),
+    radii=inv._MP_EFF_RADII,
+    radiation=RADIATION_WRITES | inv._RAD_ONLY_2D_IO,
+    held=RADIATION_HELD,
+    fixed=RUC_FIXED | {"scratch/diff1_theta_initial"},
+    idle=NOT_THERE,
+    zero=CUMULUS_TENDENCIES | SHARED_ZERO,
+    interior_only=inv._SHIN_WINDOW)
+
+SUITES = (HRRR_V4, NSSL_GSD41)
 
 _DEFAULTS: dict = {}
 
@@ -149,17 +186,23 @@ def not_for(row: Suite, cfg) -> list:
     return out
 
 
-def suite_for(cfg) -> Suite | None:
+def suite_for(cfg, *, cards=()) -> Suite | None:
     """The row ``cfg`` runs on, or None: then every carrier goes both ways, as it always did."""
     from gpuwm.core import regional_speed as speed
     from gpuwm.core.physics_inventory import physics_reuses_pbl_composition
     from gpuwm.wrf_exact import ENABLED
+    from gpuwm.core.storm_scale_fast import multirate_physics_requested
     from gpuwm.core.sea_windows import moved_by, without_updates
 
     if (ENABLED or speed.wrf_exact_requested() or not speed.fast_defaults_active() or speed._mode_now() != "fast"
             or speed._adjoint_attached() or not physics_reuses_pbl_composition(cfg)):
         return None
     row = next((row for row in SUITES if not not_for(row, without_updates(cfg))), None)
+    if row is NSSL_GSD41 and cards:
+        # This list was measured with one owner of the boundary and host store.
+        return None
+    if row is NSSL_GSD41 and multirate_physics_requested():
+        return None  # The schedule may skip microphysics while still calling the boundary layer.
     return row if row is None or not moved_by(cfg) else row.moving(moved_by(cfg))
 
 
@@ -183,6 +226,20 @@ class SuiteInventory(inv.StepInventory):
         if cfg is not self._cfg:
             self._cfg, self._row = cfg, suite_for(cfg)
         return self._row
+
+    def likely_skipped_keys(self, cfg):
+        """Balance duplex copies by the bytes normally travelling in both directions."""
+        row = self._suite(cfg)
+        if row is None:
+            return frozenset()
+        return row.zero | row.idle | row.written | row.radiation | row.radii
+
+    @staticmethod
+    def edge_keys(cfg) -> frozenset:
+        if not inv.edge_transfers():
+            return frozenset()
+        row = suite_for(cfg)
+        return frozenset() if row is None else row.ringed | row.reflectivity
 
     @contextmanager
     def sweep(self, run, cfg, control, scalars, *, refl_due=False, publish_ephemeral=True):
@@ -211,19 +268,29 @@ class SuiteInventory(inv.StepInventory):
         if not (now or after or publish_ephemeral):
             up_never |= row.radii
         self._needs_radii = not now and bool(row.radii & (up_never | self.behind))
+        edge = frozenset()
+        if inv.edge_transfers(run):
+            edge = row.ringed
+            if refl_due or inv.reflectivity_every_step(cfg):
+                edge |= row.reflectivity
+            else:
+                up_never |= row.reflectivity
+                down_never |= row.reflectivity
         kept_back = frozenset()
         if not publish_ephemeral:
-            kept_back = row.written | (frozenset() if after else row.radii)
+            kept_back = row.written | edge | (frozenset() if after else row.radii)
         if now:
             self._refuse_old_radii(run, cfg, values, scalars)
-        self.inputs, self.outputs = up_never, down_never | kept_back
+        self.inputs, self.outputs, self.edge_only = up_never, down_never | kept_back, edge
+        self.interior_only = row.interior_only
         self.radiation_count = count
         self.rad_held_out = row.radiation | row.held
         try:
             yield
             self.behind = kept_back
         finally:
-            self.inputs = self.outputs = self.rad_held_out = frozenset()
+            self.inputs = self.outputs = self.edge_only = self.rad_held_out = frozenset()
+            self.interior_only = frozenset()
             self.radiation_count = None
             self._needs_radii = False
 

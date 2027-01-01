@@ -153,10 +153,10 @@ def source_preparation(args, config, payload):
     raw = deepcopy(payload)
     module.configure_member(raw,target=target,original=config)
     raw['case_data']['geog_root'] = str(geog)
-    target.write_text(emit_experiment_toml(raw))
+    target.write_text(emit_experiment_toml(raw), encoding="utf-8")
     from gpuwm.companion_domains import _wps_text
     exp = load_experiment(target)
-    target.with_suffix('.namelist.wps').write_text(_wps_text(exp,None,target.with_suffix('.namelist.wps'),raw,len(exp.domains),original_domain_ids=[d.grid_id for d in exp.domains]))
+    target.with_suffix('.namelist.wps').write_text(_wps_text(exp,None,target.with_suffix('.namelist.wps'),raw,len(exp.domains),original_domain_ids=[d.grid_id for d in exp.domains]), encoding="utf-8")
     # Match ordinary go's request-owned cache. A changed cycle or window must
     # not collide with another request's flat [fetch].out directory.
     data = preparation_data_directory(args, payload, inputs)
@@ -169,7 +169,7 @@ def source_preparation(args, config, payload):
     finally:
         observer.close()
         events.close()
-    (root/'result.json').write_text(json.dumps(result,indent=2,default=str)+'\n')
+    (root/'result.json').write_text(json.dumps(result,indent=2,default=str)+'\n', encoding="utf-8")
     if getattr(args,'prepare_only',False):
         print(json.dumps({'status':'PREPARED',**result},default=str),flush=True)
         return 0

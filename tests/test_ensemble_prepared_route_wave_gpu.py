@@ -53,6 +53,9 @@ def _run(models, *, pack_factory=None, plans=None):
 
 
 def test_route_worker_native_edges_match_independent_stock_member_words_and_clocks():
+    from gpuwm.wrf_exact import ENABLED
+    if ENABLED:
+        pytest.skip("strict numerics packs no nest edge: tests/test_ensemble_strict_nests_gpu.py")
     import cupy as cp
     from gpuwm.core.model import execute_experiment
     from gpuwm.ensemble.prepared_nested_batch import ResidentNestedEdgeFactory, _domain_bank_plan

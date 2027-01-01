@@ -147,9 +147,10 @@ def _ring_state_fields() -> tuple[str, ...]:
     # The derivation lives beside the per-scheme row it unions, in the
     # device-free module the preflight prices from, so a card-free install
     # can read the captured family too.
-    from gpuwm.core.physics_inventory import ring_guard_state_fields
+    from gpuwm.core.physics_inventory import ring_guard_state_fields, ring_kept_fields
 
-    return ring_guard_state_fields()
+    kept = ring_kept_fields()
+    return tuple(name for name in ring_guard_state_fields() if name not in kept)
 
 
 _RING_STATE_FIELDS = _ring_state_fields()

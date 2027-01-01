@@ -180,7 +180,7 @@ class Writer:
                        checkpoint=checkpoint, products=products,
                        output_total_ms=(time.perf_counter_ns()-start)/1e6,
                        output_scope="native typed catchment histories and separate complete resident checkpoint; D2H/Rust NetCDF at finish")
-        (self.outdir/"receipt.json").write_text(json.dumps(receipt, indent=2)+"\n")
+        (self.outdir/"receipt.json").write_text(json.dumps(receipt, indent=2)+"\n", encoding="utf-8")
         return receipt
 
 

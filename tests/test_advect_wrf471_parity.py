@@ -49,15 +49,22 @@ GPU_RECEIPTS, ARCH_RECEIPTS = _receipt_index(ADVECT_ORACLE_DIR)
 RECEIPT_INDEX = json.loads((ADVECT_ORACLE_DIR / "gpu-receipts.json").read_text(encoding="ascii"))
 
 
+COMPILER_RECEIPTS = {(nvrtc, tuple(map(int, arch.split(".")))): name
+                     for nvrtc, rows in RECEIPT_INDEX.get("compilers", {}).items()
+                     for arch, name in rows.items()}
+
+
 def _receipt(name="gpu-receipt.json"):
     return json.loads((ADVECT_ORACLE_DIR / name).read_text(encoding="ascii"))
 
 
-def _receipt_for_gpu(gpu_name, compute_capability=None):
+def _receipt_for_gpu(gpu_name, compute_capability=None, nvrtc=None):
     """Use measured card or architecture words; runtime equality remains exact."""
-    name = GPU_RECEIPTS.get(gpu_name)
-    card_receipt = name is not None
     architecture = tuple(compute_capability) if compute_capability is not None else None
+    name = COMPILER_RECEIPTS.get((nvrtc, architecture))
+    card_receipt = name is None and gpu_name in GPU_RECEIPTS
+    if card_receipt:
+        name = GPU_RECEIPTS[gpu_name]
     if name is None:
         name = ARCH_RECEIPTS.get(architecture)
     assert name is not None, (
@@ -70,6 +77,8 @@ def _receipt_for_gpu(gpu_name, compute_capability=None):
         "Record the output words before replaying this measurement."
     )
     receipt = _receipt(name)
+    if (nvrtc, architecture) in COMPILER_RECEIPTS:
+        assert receipt["nvrtc"] == list(map(int, nvrtc.split(".")))
     if card_receipt:
         assert receipt["gpu"] == gpu_name, (name, receipt["gpu"], gpu_name)
     if architecture is not None:
@@ -86,20 +95,23 @@ def _device_receipt():
     the word comparison is skipped and says why; a current receipt still
     compares every word.
     """
+    from gpuwm.verify.advect_oracle import advect_nvrtc_key
     gpu, capability = advect_gpu_identity()
+    nvrtc = advect_nvrtc_key()
     if not architecture_is_certified(capability):
-        if GPU_RECEIPTS.get(gpu) is None and ARCH_RECEIPTS.get(tuple(capability)) is None:
+        name = (COMPILER_RECEIPTS.get((nvrtc, tuple(capability))) or GPU_RECEIPTS.get(gpu)
+                or ARCH_RECEIPTS.get(tuple(capability)))
+        if name is None:
             pytest.skip(f"{gpu} (sm_{capability[0]}{capability[1]}) has no advection receipt and is "
                         "not certified: byte identity is certified on Blackwell and newer only "
                         "(ruling 2026-10-04)")
-        receipt = _receipt_for_gpu(gpu, capability)
-        name = GPU_RECEIPTS.get(gpu) or ARCH_RECEIPTS[tuple(capability)]
+        receipt = _receipt_for_gpu(gpu, capability, nvrtc)
         moved = receipt_staleness(receipt, ADVECT_ORACLE_DIR, RECEIPT_MODULES)
         if moved:
             pytest.skip(uncertified_stale_report(
                 name, receipt, moved, RECEIPT_INDEX.get(UNCERTIFIED_STALE_KEY, {}).get(name)))
         return receipt
-    return _receipt_for_gpu(gpu, capability)
+    return _receipt_for_gpu(gpu, capability, nvrtc)
 
 
 def _available_receipts():
@@ -107,6 +119,8 @@ def _available_receipts():
     for gpu_name, name in GPU_RECEIPTS.items():
         if name == "gpu-receipt.json" or (ADVECT_ORACLE_DIR / name).is_file():
             yield name, _receipt_for_gpu(gpu_name)
+    for (nvrtc, architecture), name in sorted(COMPILER_RECEIPTS.items()):
+        yield name, _receipt_for_gpu(None, architecture, nvrtc)
 
 
 def test_advect_gpu_receipt_selection_rejects_unrecorded_architectures():
@@ -442,3 +456,19 @@ def test_advect_cuda_mapped_radiation_matches_compiled_wrf_default_on(control_na
         got = cp.asnumpy(state.rv_t)[:, [0, 24], :]
     assert np.count_nonzero(want) == 49 * 24 * 2
     assert_bit_exact(got, want, control_name)
+
+
+def test_open_boundary_replays_the_compiler_measurement_before_the_card_default(monkeypatch):
+    """5d86ac9f37 put the grid into flux_div_scalar. On sm_89 this changes
+    which product fuses at the open eastern edge, even on the old CUDA text.
+    The grid is fixed by the fixture. Match its compiler as well as its card.
+    """
+    card, arch = "NVIDIA GeForce RTX 4090", (8, 9)
+    monkeypatch.setattr(sys.modules[__name__], "advect_gpu_identity", lambda: (card, arch))
+    monkeypatch.setattr("gpuwm.verify.advect_oracle.advect_nvrtc_key", lambda: "13.4")
+    new = _receipt_for_gpu(card, arch, "13.4")
+    assert _device_receipt() == new
+    assert new["nvrtc"] == [13, 4]
+    assert new["words_directory"] == "gpu-words-sm89-nvrtc13.4"
+    assert not receipt_staleness(new, ADVECT_ORACLE_DIR, RECEIPT_MODULES)
+    assert _receipt_for_gpu(card, arch)["words_directory"] == "gpu-words"

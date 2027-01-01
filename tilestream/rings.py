@@ -131,9 +131,11 @@ from __future__ import annotations
 import math
 from collections import namedtuple
 from dataclasses import dataclass, field as _dc_field
+from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
 from tilestream import gather as _gather
+from tilestream.spec import balanced_edges
 
 
 __all__ = [
@@ -368,6 +370,26 @@ class RingPlan:
         return out
 
 
+def _tiles_that_may_read(reads):
+    """``rect -> tile numbers``, ascending: every tile one of whose ``reads`` (rectangles, a list a tile) can touch ``rect``.
+
+    A tile reads its neighbours only. Asking every tile about every other made the ring of 500 windows two seconds' work.
+    """
+    parts = 32
+    high = max(r.y1 for rects in reads for r in rects) // parts + 1
+    wide = max(r.x1 for rects in reads for r in rects) // parts + 1
+
+    def places(r):
+        return ((y, x) for y in range(r.y0 // high, (r.y1 - 1) // high + 1)
+                for x in range(r.x0 // wide, (r.x1 - 1) // wide + 1))
+
+    there: dict[tuple[int, int], list[int]] = {}
+    for tile, rects in enumerate(reads):
+        for place in {place for r in rects for place in places(r)}:
+            there.setdefault(place, []).append(tile)
+    return lambda rect: sorted({tile for place in places(rect) for tile in there.get(place, ())})
+
+
 def _saved_bands(specs, kinds, margin_mode, prefetch_depth):
     """What :func:`build_ring_plan` saves, before anybody patches it."""
     specs = list(specs)
@@ -392,12 +414,13 @@ def _saved_bands(specs, kinds, margin_mode, prefetch_depth):
     plane_cells = {k: 0 for k in kinds}
     needed: dict[tuple[int, str], list[Rect]] = {}
     war: list[set[int]] = [set() for _ in range(ntiles)]
+    readers = {kind: _tiles_that_may_read([[full for full, _ in reads[(j, kind)]] for j in range(ntiles)]) for kind in kinds}
 
     for k in range(ntiles):
         for kind in kinds:
             for w_full, w_tile in writes[(k, kind)]:
                 later: list[Rect] = []
-                for j in range(ntiles):
+                for j in readers[kind](w_full):
                     if j == k:
                         continue
                     hit = False
@@ -439,6 +462,23 @@ def _saved_bands(specs, kinds, margin_mode, prefetch_depth):
                         plane_offset=plane_cells[kind]))
                     plane_cells[kind] += bands[-1].cells
     return specs, kinds, reads, bands, plane_cells, needed, war
+
+
+@lru_cache(maxsize=65536)
+def _read_later(n, tiles, halo, aligned, ahead):
+    """The cells of a balanced axis that a tile more than ``ahead`` places on reads of an earlier one."""
+    edges = balanced_edges(n, tiles, halo, aligned)
+    return sum(max(0, stop - max(start, min((first for _, _, first in edges[place + ahead + 1:]), default=stop)))
+               for place, (start, stop, _) in enumerate(edges))
+
+
+def seam_cells(nx, ny, tile_nx, tile_ny, halo, aligned=False, prefetch_depth: int = 0) -> int:
+    """The mass cells later tiles of a balanced plan read of earlier ones, from its rows and columns alone: never more
+    than :func:`saved_cells` of :func:`tilestream.spec.plan_tiles` counts, in microseconds."""
+    columns, rows = -(-nx // tile_nx), -(-ny // tile_ny)
+    below = _read_later(ny, rows, halo, False, prefetch_depth // columns)
+    beside = _read_later(nx, columns, halo, aligned, prefetch_depth)
+    return below * nx + beside * (ny - below)
 
 
 def saved_cells(specs: Sequence, prefetch_depth: int = 0) -> dict[str, int]:
@@ -992,7 +1032,7 @@ class RingArena:
                  tiles: Sequence[Any], *, nz: int | None = None,
                  names=None, inventory_fn=None,
                  allow_pageable: bool = False, defer_device=False,
-                 device_arena: bool = False):
+                 device_arena: bool = False, shared_host=None):
         from tilestream.physics_inventory import StepInventory
 
         # Only the audited sweep inventory can suppress a read. Keep
@@ -1028,7 +1068,17 @@ class RingArena:
             self.saves, self.patches = [], []
             self.save_bytes = self.patch_bytes = 0
             return
-        self._alloc(home, allow_pageable, device_arena=device_arena)
+        if shared_host is None:
+            self._alloc(home, allow_pageable, device_arena=device_arena)
+        else:
+            # Only the old-time words cross devices. Per-card block lists
+            # contain CUDA pointers, alias events and mutable copy descriptors.
+            if (shared_host.arena_on_device or self.fields != shared_host.fields
+                    or plan.bands is not shared_host.plan.bands):
+                raise RingError("shared host bands require one plan and one field geometry")
+            self.arena_on_device = False
+            self.buffers = shared_host.buffers.copy()
+            self.views = shared_host.views.copy()
         self._build_lists(tile_inv[0])
 
     def prepare(self, home, tile, names):
@@ -1201,6 +1251,9 @@ class RingArena:
         # A neighbour never needs those words in its halo.
         if self._step_inventory.interior_only:
             skip |= self._step_inventory.interior_only
+        # The domain's outer cells keep their words, and the store has them.
+        if getattr(self._step_inventory, "edge_only", None):
+            skip |= self._step_inventory.edge_only
         if not skip or not blocks.groups:
             return blocks
         # Cache a small set of masks (ordinary, pre-rad, rad, output) so

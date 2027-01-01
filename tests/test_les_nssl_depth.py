@@ -53,6 +53,30 @@ def test_block_height():
     assert nssl2_fast.fall_height(129) is None
 
 
+def test_two_column_fall_uses_whole_warps_up_to_the_320_level_tier(monkeypatch):
+    from gpuwm.core import preflight
+
+    device = SimpleNamespace(backend="cuda", compile_platform=("120", "13.4.92"))
+    monkeypatch.setattr(preflight, "live_device_local_memory_profile", lambda: device)
+    monkeypatch.setattr(nssl2_fast, "enabled", lambda: True)
+    monkeypatch.delenv("GPUWM_NSSL2_DEEP_FALLOUT", raising=False)
+    assert nssl2_fast.direct_fall(300) is None
+    monkeypatch.setenv("GPUWM_NSSL2_DEEP_FALLOUT", "1")
+    for nz in range(129, 321):
+        height = nssl2_fast.direct_fall(nz)
+        assert height is not None and nz <= height < nz + 16
+        assert height % 16 == 0 and height * 2 <= 1024
+        assert nssl2_fast._fall_layout(height, None) == (2, height)
+        assert nssl2_fast.falls_in_registers(nz, device)
+    assert nssl2_fast.direct_fall(321) is None
+    for width in (4, 8):
+        with pytest.raises(ValueError):
+            nssl2_fast._fall_layout(304, width)
+    device.compile_platform = ("120", "12.9.86")
+    assert nssl2_fast.direct_fall(300) is None
+    assert not nssl2_fast.falls_in_registers(300, device)
+
+
 def test_deep_compiler_gate(monkeypatch):
     from gpuwm.core import preflight
 
@@ -168,6 +192,7 @@ def test_the_first_step_s_unit_has_no_serial_solver(height):
 @pytest.mark.parametrize("predicted", (True, False))
 @pytest.mark.parametrize("levels,seconds", [
     (65, 5/27), (72, 1.), (80, .4), (80, 15.),
+    (129, .4), (256, 15.), (300, .4), (320, 1.),
     *((nz, dt) for nz in (81, 96, 97, 100, 104, 112, 127, 128) for dt in (5/27, .4, 1., 15.)),
 ])
 def test_deep_fall_words(levels, seconds, predicted, monkeypatch):
@@ -186,6 +211,11 @@ def test_deep_fall_words(levels, seconds, predicted, monkeypatch):
     if cp.cuda.Device().compute_capability != "120":
         pytest.skip("Requires compute capability 12.0")
     unit = "nssl2_registry_fall" + ("" if predicted else "_diagnostic_ccn")
+    if levels > 128:
+        monkeypatch.setenv("GPUWM_NSSL2_DEEP_FALLOUT", "1")
+        from gpuwm.core.preflight import live_device_local_memory_profile
+        if live_device_local_memory_profile().compile_platform != ("120", "13.4.92"):
+            pytest.skip("The two-column route is limited to its tested compiler")
     height = nssl2_fast.fall_height(levels)
     tab, ready, _ = ds._velocity_gamma_table(cp.cuda.runtime.getDevice())
     cp.cuda.get_current_stream().wait_event(ready)
@@ -229,7 +259,7 @@ def test_deep_fall_words(levels, seconds, predicted, monkeypatch):
             np.testing.assert_array_equal(a, cp.asnumpy(b.view("u4")))
         result = [cp.empty_like(a) for a in original]
         args = (*fields, rho, temp, result[0], dz, result[2], result[1], tab, step, *map(np.int32, shape))
-        for width in ((4, 8) if levels > 80 else (8,)):
+        for width in ((2,) if levels > 128 else (4, 8) if levels > 80 else (8,)):
             for windowed in (False, True):
                 func = nssl2_fast.kernel(unit, "nssl2_sediment_all_parallel_64", height,
                                          fall_width=width, windowed=windowed)

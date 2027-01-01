@@ -48,9 +48,10 @@ def _bins(state, cfg):
 
 
 def _through_layers(monkeypatch, courant):
-    """Every stage's vertical flux scaled until each face has this Courant number somewhere: above 1 the fluxes sum whole layers."""
+    """Every stage's vertical flux scaled until each face has this Courant number somewhere: above 1 the fluxes sum whole layers.
+    The bins moved in groups behind the stages take the fluxes of the stage they are kept from."""
     import cupy as cp
-    from gpuwm.core import dycore
+    from gpuwm.core import dycore, fast_sbm_transport
     stage, reached = dycore.advance_scalars_stage, []
 
     def fast_air(state, cfg, ru, rv, ww, dt, **k):
@@ -61,8 +62,11 @@ def _through_layers(monkeypatch, courant):
         reached.append(bool((fastest > 0).all()))
         ww = ww.copy()
         ww[2:cfg.nz - 1] *= (courant / fastest).astype(cp.float32)[:, None, None]
+        scaled.append(ww)
         return stage(state, cfg, ru, rv, ww, dt, **k)
+    scaled, keep = [], fast_sbm_transport.Step.keep
     monkeypatch.setattr(dycore, "advance_scalars_stage", fast_air)
+    monkeypatch.setattr(fast_sbm_transport.Step, "keep", lambda step, ru, rv, ww, dt, **k: keep(step, ru, rv, scaled[-1], dt, **k))
     return reached
 
 
@@ -70,7 +74,7 @@ def _through_layers(monkeypatch, courant):
     (dict(THIRD, diff_opt=2), 8.0, None), (dict(THIRD, diff_opt=1), 60.0, None), (dict(FIFTH, diff_opt=2), 8.0, None),
     (dict(FIFTH, diff_opt=1), 60.0, None), (dict(FIFTH, diff_opt=2, zadvect_implicit=1), 8.0, None),
     (dict(THIRD, diff_opt=2, use_theta_m=1), 8.0, None), (dict(FIFTH, diff_opt=2, use_theta_m=1), 8.0, None),
-    (dict(FIFTH, diff_opt=2), 8.0, 4.0)])
+    (dict(FIFTH, diff_opt=2), 8.0, 4.0), (dict(THIRD, diff_opt=2), 8.0, 4.0)])
 def test_a_step_ends_in_the_words_of_a_launch_for_each_scalar(monkeypatch, changes, wind, courant):
     from gpuwm.core import dycore, scalar_pack, streaming
     from gpuwm.core.fast_sbm_contract import BIN_SPECIES

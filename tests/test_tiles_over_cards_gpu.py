@@ -1,7 +1,7 @@
 """One domain streamed over several cards, on the cards (tilestream.cards).
 
 Named breakage: the cards' shares of one tile plan, swept from one host store
-into one shadow, must give the one-card sweep byte for byte; a card reading a
+using a shared ring, must give the one-card sweep byte for byte; a card reading a
 neighbour's half-written tile, or a clock stepped twice, changes a carrier.
 """
 from __future__ import annotations
@@ -59,7 +59,7 @@ def test_several_cards_sweep_one_plan_bit_for_bit(devices):
                   inventory_fn=physinv.carrier_inventory, nz=nz, scalars=clock,
                   post_step_hook=recorder(seen))
         if "devices" in extra:
-            return CardsTiledRun(store, cfg, tile_nx, tile_ny, halo, 2, **kw, **extra)
+            return CardsTiledRun(store, cfg, tile_nx, tile_ny, halo, 2, host_duplex=True, **kw, **extra)
         return driver.TiledRun(store, cfg, tile_nx, tile_ny, halo, 2,
                                write_mode="shadow", **kw)
 
@@ -74,8 +74,12 @@ def test_several_cards_sweep_one_plan_bit_for_bit(devices):
             run.observer = recorder(observed)
             report = {}
             try:
-                for _ in range(nsteps):
+                for index in range(nsteps):
                     run.sweep(1, report=report)
+                    if index == 1:
+                        # An outside reset must invalidate a speculative
+                        # first window before the following sweep.
+                        run.store["state/qv"][...] *= np.float32(0.5)
                 final = {k: np.array(v) for k, v in run.store.items()}
             finally:
                 run.close()
@@ -83,12 +87,19 @@ def test_several_cards_sweep_one_plan_bit_for_bit(devices):
     one, one_clock, one_seen, one_observed, _ = runs["one"]
     many, many_clock, many_seen, many_observed, report = runs["many"]
     assert report["tiles"] == 12 and report["tiles_per_card"] == [6, 6]
+    assert report["write_mode"] == "ring" and report["overlap"] == ["on", "on"]
+    assert report["duplex"] == [True, True]
+    assert report["prefetched"] == [True, True]
+    assert report["copy_home_seconds"] == report["second_store_bytes"] == 0
+    assert 0 < report["ring_bytes"] < sum(a.nbytes for a in one.values())
     # Every hook and observer is handed the PLAN index of the tile, whichever
     # card stepped it: tile k's tables, rows and ozone are tile k's.
     every = sorted(list(range(12)) * nsteps)
     assert one_seen == many_seen == every
     assert one_observed == many_observed == every
-    differ = sorted(k for k in one if not np.array_equal(one[k], many[k], equal_nan=True))
+    assert one.keys() == many.keys()
+    differ = sorted(k for k in one if one[k].dtype != many[k].dtype or one[k].shape != many[k].shape
+                    or one[k].tobytes() != many[k].tobytes())
     assert differ == []
     assert many_clock == one_clock
     assert one_clock["call_counts"]["radiation"] > clock["call_counts"]["radiation"]

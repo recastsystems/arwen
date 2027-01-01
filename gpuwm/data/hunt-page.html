@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<style>
+:root { --page: #f4f6f8; --card: #ffffff; --ink: #131a21; --soft: #56626e; --line: #d5dce3; --mark: #b0102a; --on: #ffffff; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { :root { --page: #10151a; --card: #19212a; --ink: #e9eef3; --soft: #9aa8b5; --line: #2c3742; --mark: #ff6b7d; --on: #14090c; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1600px; margin: 0 auto; padding: 12px 16px 40px; }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-bottom: 10px; }
+h1 { font-size: 22px; margin: 0; line-height: 1.2; text-wrap: balance; }
+h2 { font-size: 18px; margin: 0 0 8px; }
+.soft { color: var(--soft); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; }
+.storms button { padding: 5px 12px; }
+button { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 7px 13px; cursor: pointer; }
+button:hover { border-color: var(--soft); }
+button[aria-pressed="true"] { background: var(--mark); border-color: var(--mark); color: var(--on); font-weight: 600; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
+/* The map has the whole height of the window, and what moves it stands beside it. */
+.look { display: grid; grid-template-columns: minmax(0, 1fr) 350px; grid-template-areas: "map ways" "map told"; grid-template-rows: auto 1fr; gap: 12px 16px; align-items: start; }
+.seen { grid-area: map; }
+.ways { grid-area: ways; }
+.side { grid-area: told; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+.shelf { margin-bottom: 10px; }
+.shelf button { padding: 5px 11px; font-size: 15px; }
+#map { display: block; width: auto; max-width: 100%; max-height: calc(100vh - 92px); min-height: 200px; margin: 0 auto; border-radius: 6px; }
+.time { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.time input { flex: 1; min-width: 80px; accent-color: var(--mark); height: 28px; }
+#slide { flex-basis: 180px; }
+#clock { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+.side { display: grid; gap: 14px; }
+.side p { margin: 0 0 8px; }
+.side img { width: 100%; border-radius: 6px; display: block; cursor: zoom-in; }
+.note { border-left: 4px solid var(--mark); padding-left: 10px; margin: 0; }
+a { color: inherit; }
+@media (max-width: 980px) { .look { grid-template-columns: minmax(0, 1fr); grid-template-areas: "ways" "map" "told"; } #map { max-height: none; width: 100%; } }
+</style>
+</head>
+<body>
+<main>
+<div class="top">
+  <h1 id="title"></h1>
+  <div class="row storms" id="storms" role="group" aria-label="Storm"></div>
+</div>
+<div class="look">
+  <div class="card ways">
+    <div class="row shelf" id="nests" role="group" aria-label="Nest"></div>
+    <div class="row shelf" id="products" role="group" aria-label="Map"></div>
+    <div class="time" id="time">
+      <button id="play" aria-pressed="false">Play</button>
+      <input id="slide" type="range" min="0" value="0" step="1" aria-label="Time">
+      <span id="clock"></span>
+    </div>
+    <div class="soft" id="film"></div>
+  </div>
+  <div class="card seen">
+    <img id="map" alt="">
+    <p id="empty" class="soft" hidden></p>
+  </div>
+  <div class="side">
+    <div class="card"><h2 id="who"></h2><div id="words"></div><p class="note" id="note"></p></div>
+    <div class="card" id="over" hidden><h2>All storms of the forecast</h2><a id="overlink"><img id="overmap" alt="Map of the forecast with the paths of its storms"></a><p class="soft" id="about"></p></div>
+  </div>
+</div>
+</main>
+<script id="facts" type="application/json">{{facts}}</script>
+<script>
+"use strict";
+const facts = JSON.parse(document.getElementById("facts").textContent);
+const $ = id => document.getElementById(id);
+const now = { storm: null, nest: null, product: null, at: 0, when: null };
+let timer = null;
+const told = { running: "This storm is still running. Its maps appear here; load the page again to see new ones.", waiting: "This storm waits for its turn.", "": "This storm got no nest of its own." };
+const kept = new Map();
+
+function picture(nest, product, time) {
+  const day = time.slice(0, 10);
+  return `${nest.folder}/${product.id}/${day}/${day.replaceAll("-", "")}_${time.slice(11, 19).replaceAll(":", "")}.png`;
+}
+function buttons(place, items, chosen, name, press) {
+  place.replaceChildren(...items.map(item => {
+    const b = document.createElement("button");
+    b.textContent = name(item);
+    b.setAttribute("aria-pressed", item === chosen);
+    b.onclick = () => press(item);
+    return b;
+  }));
+}
+function clock(time) {
+  const d = new Date(time);
+  const utc = time.slice(11, 16) + (time.slice(17, 19) === "00" ? "" : ":" + time.slice(17, 19)) + " UTC";
+  return `${utc}, ${d.toLocaleDateString("en-US", { day: "numeric", month: "short", timeZone: "UTC" })}`;
+}
+// Pictures just before and after stay loaded, so that the slider never shows a gap.
+function load(url) {
+  let image = kept.get(url);
+  if (!image) { image = new Image(); image.src = url; } else { kept.delete(url); }
+  kept.set(url, image);
+  while (kept.size > 90) kept.delete(kept.keys().next().value);
+  return image;
+}
+function show() {
+  const { nest, product } = now;
+  const there = Boolean(nest && product);
+  $("map").hidden = !there; $("empty").hidden = there;
+  $("time").style.display = there && product.at.length > 1 ? "flex" : "none";
+  $("film").replaceChildren();
+  if (!there) { $("empty").textContent = now.storm ? told[now.storm.running] : "Nothing is here yet. Load the page again when the first storm runs."; return; }
+  now.at = Math.min(Math.max(now.at, 0), product.at.length - 1);
+  now.when = product.at[now.at];
+  const url = picture(nest, product, now.when), image = load(url), at = now.at;
+  const put = () => { if (now.at === at && now.product === product) { $("map").src = url; $("map").alt = `${product.name}, ${clock(now.when)}`; } };
+  if (image.complete) put(); else image.onload = put;
+  for (let k = 1; k <= 4; k++) for (const j of [at + k, at - k]) if (product.at[j]) load(picture(nest, product, product.at[j]));
+  $("slide").max = product.at.length - 1; $("slide").value = at; $("clock").textContent = clock(now.when);
+  $("slide").setAttribute("aria-valuetext", clock(now.when));
+  if (product.film) { const a = document.createElement("a"); a.href = product.film; a.textContent = "The same as a film (GIF)"; $("film").append(a); }
+}
+function near(product, when) {
+  if (!when) return Math.floor(product.at.length / 2);
+  const t = Date.parse(when);
+  return product.at.reduce((best, x, k) => Math.abs(Date.parse(x) - t) < Math.abs(Date.parse(product.at[best]) - t) ? k : best, 0);
+}
+function choose(product) {
+  const steady = now.product && !now.product.swath ? now.when : now.last;
+  if (now.product && !now.product.swath) now.last = now.when;
+  now.product = product;
+  now.at = product ? near(product, product.swath ? null : steady) : 0;
+  buttons($("products"), now.nest ? now.nest.products : [], product, p => p.name, choose);
+  show();
+}
+function nest(n) {
+  const id = now.product && now.product.id;
+  now.nest = n;
+  buttons($("nests"), now.storm.nests, n, x => `${x.spacing} nest`, nest);
+  choose(n ? n.products.find(p => p.id === id) || n.products[0] : null);
+}
+function storm(s) {
+  stop();
+  now.storm = s; now.when = now.last = s.peak; now.product = null;
+  buttons($("storms"), facts.storms.filter(x => x.nests.length || x.running), s, x => x.id + (x.running ? ` (${x.running})` : ""), storm);
+  $("who").textContent = s.words ? `${s.id}: ${s.words}` : s.id;
+  $("words").replaceChildren(...(s.text || told[s.running]).split("\n").filter(line => line && !line.startsWith("Maps: ")).map(line => { const p = document.createElement("p"); p.textContent = line; return p; }));
+  nest(s.nests[0] || null);
+}
+function stop() { clearInterval(timer); timer = null; $("play").textContent = "Play"; $("play").setAttribute("aria-pressed", "false"); }
+function step(by) { const n = now.product ? now.product.at.length : 0; if (n) { now.at = (now.at + by + n) % n; show(); } }
+$("play").onclick = () => {
+  if (timer) return stop();
+  $("play").textContent = "Stop"; $("play").setAttribute("aria-pressed", "true");
+  timer = setInterval(() => { const n = now.product.at[(now.at + 1) % now.product.at.length]; if (load(picture(now.nest, now.product, n)).complete) step(1); }, 160);
+};
+$("slide").oninput = event => { stop(); now.at = Number(event.target.value); show(); };
+document.addEventListener("keydown", event => {
+  if (event.target.tagName === "INPUT") return;
+  if (event.key === "ArrowRight") { stop(); step(1); event.preventDefault(); }
+  if (event.key === "ArrowLeft") { stop(); step(-1); event.preventDefault(); }
+});
+$("title").textContent = facts.title;
+const others = facts.storms.filter(x => !x.nests.length && !x.running);
+const more = facts.more ? [`${facts.more} weaker, shorter or badly placed one${facts.more > 1 ? "s" : ""}`] : [];
+const also = [...others.map(x => x.id + (x.words ? ` (${x.words})` : "")), ...more];
+$("about").textContent = also.length ? `Also found, without a nest of their own: ${also.join(", ")}` : "";
+$("note").textContent = facts.note;
+if (facts.overview) { $("over").hidden = false; $("overmap").src = facts.overview; $("overlink").href = facts.overview; }
+const first = facts.storms.find(x => x.nests.length) || facts.storms[0];
+if (first) storm(first);
+</script>
+</body>
+</html>

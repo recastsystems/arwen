@@ -37,10 +37,14 @@ def test_a_run_builds_the_missing_table(small_pin, monkeypatch):
     root = rcon.table_root()
     assert [path.name for path in root.iterdir() if path.suffix != ".lock"
             and not path.name.startswith(".gpuwm")] == [rcon.TABLE_FILENAME]
-    # A file that holds other bytes is kept and named, never built over.
-    (root / rcon.TABLE_FILENAME).write_bytes(bytes(len(small_pin)))
+    # The builder installs by replacement. Mirror it so this same-length substitution
+    # gets a new inode even on a filesystem that records both writes in one clock tick.
+    other = root / "replacement"
+    other.write_bytes(bytes(len(small_pin)))
+    other.replace(root / rcon.TABLE_FILENAME)
     with pytest.raises(TableAssetError, match="other bytes"):
         rcon_tables.ensure_rcon_tables()
+    assert (root / rcon.TABLE_FILENAME).read_bytes() == bytes(len(small_pin))
 
 
 def test_a_machine_that_cannot_build_it_is_told_what_it_lacks(small_pin, monkeypatch):
@@ -49,6 +53,47 @@ def test_a_machine_that_cannot_build_it_is_told_what_it_lacks(small_pin, monkeyp
     with pytest.raises(MissingTableAssets, match="this machine needs GNU Fortran") as refusal:
         tables.ensure({"mp_physics": 29})
     assert "gpuwm fetch-tables --schemes rcon" in str(refusal.value)
+
+
+@pytest.fixture
+def windows_with_wsl(monkeypatch):
+    """WSL is installed with the build tools on its default distribution only."""
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    from gpuwm import thompson_density_tables as builder
+
+    monkeypatch.delenv("GPUWM_OFFLINE", raising=False)
+    monkeypatch.delenv("GPUWM_THOMPSON_FORK_WSL_DISTRO", raising=False)
+    monkeypatch.setattr(builder, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(builder, "shutil", SimpleNamespace(which=lambda name: name))
+
+    def probe(cmd, **kwargs):
+        assert cmd[0] == "wsl.exe"
+        return subprocess.CompletedProcess(cmd, int("-d" in cmd))
+
+    def convert(cmd, **kwargs):
+        if "-d" in cmd:
+            raise subprocess.CalledProcessError(1, cmd)
+        return "/mnt/build/" + Path(cmd[-1]).name + "\n"
+
+    monkeypatch.setattr(builder, "subprocess", SimpleNamespace(
+        run=probe, check_output=convert, SubprocessError=subprocess.SubprocessError, DEVNULL=subprocess.DEVNULL))
+    return builder
+
+
+def test_rcon_build_uses_a_working_default_wsl_distribution(windows_with_wsl, tmp_path):
+    command = windows_with_wsl.linux_build_command(tmp_path / "build.sh", tmp_path, 2, "RCON")
+    assert command == ["wsl.exe", "--", "bash", "/mnt/build/build.sh", "/mnt/build/" + tmp_path.name, "2"]
+
+
+def test_missing_selected_wsl_distribution_stops_before_fetch(small_pin, windows_with_wsl, monkeypatch):
+    monkeypatch.setenv("GPUWM_THOMPSON_FORK_WSL_DISTRO", "absent")
+    monkeypatch.setattr(rcon_tables, "ensure_rcon_tables", lambda: pytest.fail("started a build"))
+    with pytest.raises(MissingTableAssets, match="absent") as refusal:
+        tables.ensure({"mp_physics": 29})
+    assert "gpuwm fetch-tables --schemes rcon" in str(refusal.value)
+    assert "gfortran" in str(refusal.value)
 
 
 def test_the_shares_join_into_one_stream(tmp_path):

@@ -161,6 +161,8 @@ MP28_ACCUMULATOR_REWORK = "lane/cut286-mp28-g3 (2.8.6)"
 # Compiler request strings: batch007-compiled-pin-preview-review.json.
 # Numerical qualification remains in the lane and integration gates.
 BASELINE_PINNED: dict[str, str] = {
+    # The long adaptive step checks the local sum of wind components (test_wrf_cfl_histogram.py).
+    "jet_cfl": "5676154b3c224a840404365f45bcb70ab06ae2fb79a72d6ba41056a179cb03ef",
     # Packs a history frame on the card (io/history_deflate.py): every chunk of it is unpacked with zlib
     # and compared in tests/test_history_deflate_gpu.py.  It computes no forecast value.
     "history_deflate": "a16ee389824e35b76a79fe0bbabfd7f616b1cfc574f28d396c25c673afe62593",
@@ -171,7 +173,9 @@ BASELINE_PINNED: dict[str, str] = {
     "radar_receiver": "fc152f97a9821c72e499c3b03b6ac3e92a381334b220081f174c654c8a161671",
     # RE-PINNED 2026-12-30: the walk for rotation also gives the 0-1 km layer, and severe_helicity_maxima folds every maximum
     # in one launch; every word as before (tests/test_severe_kernel.py, and nests of 333, 167 and 111 m).
-    "severe_diagnostics": "62ffc54930b3c8c488cb180d1ba201a5813e632e5ebae25dc23ed161a805f13d",
+    # RE-PINNED 2026-12-31: severe_sea_level_pressure folds the extremes of sea-level pressure in a launch of its own; the
+    # three entries before it as they were (tests/test_severe_kernel.py, test_severe_kernel_card.py).
+    "severe_diagnostics": "1ee2b00891896030d11e2ac3132133f95b9d065eb57493dc0e898ad5517ef97d",
     # The GFS v17 group's translation units (experimental, opt-in suite gfs_v17; 3.0.8): each graded
     # against NOAA's Fortran, built unchanged, by the gfs_v17 end-to-end harness and its own tests.
     "gfs_mp_post": '1c4fca6c237414865680ebba1e369c4f07cc55ec7e70169954056babaca93cdc',
@@ -229,6 +233,8 @@ BASELINE_PINNED: dict[str, str] = {
     # byte-identical history at every block width measured.  3.0.20: the column
     # stands under one condition, so no address is shared by a group of columns.
     "fast_sbm": "fabe9edcba46bab4deadc946629aecafd37e3a1b8e189932150e0faaaebd56a9",
+    # The spectral bins' transport in groups (tests/test_fast_sbm_transport.py).
+    "fast_sbm_transport": "9f2a0437f4b4b41f1769d08fdc8f23e6c15a7c1ddc99412ce474eda972688663",
     # Generated classic generation; full output-word oracles cover its numerics.
     "thompson_column": "340467a1fb2e50b9b6b8341aeb5aac98a19d0a1abf3afb43d16f4746fcd37be8",
     # Full WRF 4.8 canopy entry, with independent corrected-water selectors.
@@ -1241,7 +1247,7 @@ BASELINE_PINNED: dict[str, str] = {
     # ieva_solve_s can solve a scalar its explicit update has already moved (tests/test_ieva_flux_form.py,
     # tests/test_dycore_fast_kernels_gpu.py); ``flux = 0`` is unchanged.
     "ieva":
-        "d08ddcfc9c3b678d34cd6483daba997fac98618e4bf3eee37a7c43f4bd10b8a6",
+        "66a2a4b5492a47b0476578c9b95fd891a0c331066013ac05314a32ce365532b6",
     # Lane 281-namelist-gaps: WRF v4.7.1 slope_rad / topo_shading
     # (module_radiation_driver.F toposhad/topo_rad_adj), held bit for bit
     # to WRF's Fortran by tests/test_topo_radiation.py on a card.
@@ -1715,7 +1721,11 @@ PINNED_HEADERS = {
     # (tests/test_ruc_ground_cover.py); absent, the unit is the one pinned before.  Previously d25729e8.
     # GPUWM_RUC_HAIL_MELT, gated dense-ice balance and step-independent snow limit.
     # Original file f0ee7311. The disabled translation unit is unchanged.
-    "ruc_fused_sfctmp.cuh": "2938e32972a26f1ade79c388fba55a6c0d2b2e2169c76e55b33e628f1082642a",
+    # GPUWM_RUC_SNOW_PARTS (a fast ArWen door), where the open part of a cell with patchy snow starts from its own vapour
+    # (tests/test_ruc_snow_parts.py); absent, the unit is the one pinned before.  Previously 2938e329.
+    # GPUWM_RUC_SNOW_MELT_SHARE too: the melt of the covered part goes to the ground as it is, the pack has lost only its share
+    # (tests/test_ruc_snow_melt_share.py); absent, the unit is the one pinned before.  Previously 83003990.
+    "ruc_fused_sfctmp.cuh": "e98a85fb6352da8207a0799fe3e4c2921b76e178cbfde61f8c16cb2adc1058d9",
     # 2.8.4: mosaic mixtures and irrigation match WRF column words; mixed
     # 5,917-column calls match the resident reference for all selector pairs.
     # Prevent omitting irrigation or bypassing a lake when its model is off.
@@ -1844,7 +1854,9 @@ PINNED_HEADERS = {
     'uwshcu_cam.cuh': '919657834432f286ee4966dd7626bc9e11d5318397fbf3887b65899aa4d0b962',
     # 3.0.20: a cloud-base root below mu by a rounding no longer stops a default run
     # (tests/test_uwshcu_cloud_base_root.py); the strict comparison is unchanged. Was 4fe7902a.
-    'uwshcu_column.cuh': '8f0eac6be579a08c69d0ea62fb73591742b431dad9c1bb39d1470b816ea066d4',
+    # After 3.1.4: the binary32 form writes the plume's equations without the terms in 1/D that cancel
+    # (the same test); the strict program is unchanged. Was 8f0eac6b.
+    'uwshcu_column.cuh': '7a715cac0c7168fcc939f443ceea20fa5b39917a08e5f24e0d3fb09f2f7e0742',
     'wrf471_log10f.cuh': '3002e8e4f3d30f16e34193bb048c3dec8e97df9d7c0be452cc8a1251c6be9f90',
     # r290 exact-chain intake: source identity, numerical gates separate.
     # 24 Dec 2026: WB14 and WB15 as in thompson_column_generated.cuh, and the ground gets the cloud water of a lowest layer
@@ -1903,9 +1915,14 @@ COMPOSED_HEADERS = {
     # The scheme in parts, one thread a cell, outside strict numerics: the words of the walk over columns (tests/test_fast_sbm_cells.py).
     "fast_sbm_cells.cuh": "30a6a5fa122a0e3f4c419343ea8a3b3a5c70aa616cd433f9a03113893a783937",
     # Growth and nucleation in rounds, outside strict numerics (kernels/fast_sbm_cells.cuh takes them in).
-    "fast_sbm_condense.cuh": "26478fb8c11e2eeb542acc475d6f4e767255500c50d5a16184bbbc69d4bf3aac",
+    # Places for the 32-bit forms stand in it; with GPUWM_BINARY64=fast_sbm the program's text is the one before them.
+    "fast_sbm_condense.cuh": "29e9a4dede362cfdccf622a871b2b9ba515fea57a7ee6efe5147d64a9b95dd43",
+    # Collisions, condensation and activation in 32 bit, a default run's (tests/test_fast_sbm_short.py).
+    "fast_sbm_coll_short.cuh": "d20dd8ee332a17c85e334c326cbdfa440a89fc7f1fc96636481d250cc048c7c9",
+    "fast_sbm_cond_short.cuh": "221ceb44c9a4545877bab10622248e518e818927cb478d7a2ff88c8ceaa1d9de",
+    "fast_sbm_nucl_short.cuh": "458e1f146922c93ce24fff1abcd7e21d39943be5bc705d0c9d8e9066910e2dbb",
     "fast_sbm_condense_fast.cuh": "4c7a9c8a28656729731b779e15ea62ec2525004a981e378a959244e604c3b83a",
-    "fast_sbm_nucl_fast.cuh": "a137ea2742de8063e85cf73a0e25b12a8b4b71196a6570e2bb80c46ac3e909df",
+    "fast_sbm_nucl_fast.cuh": "a2af6838662ebef30148590af1c00d56ff08760e2fe41b47599d10d42ba402fc",
     "fast_sbm_coll.cuh": "25bd6fb8721722cab1b2b08a6706e8725e80ab3b14c86a4095e0466a43b2526a",
     "fast_sbm_column.cuh": "57884373b33a166c5d99c62f92bf8a4f7d380bef84bd1d7627c48abcaf19c998",
     "fast_sbm_common.cuh": "40b390032f6fcace433ccdd5d2043a4fabf63e4682b9faf31f6acf0ddb55d5a2",

@@ -266,3 +266,18 @@ def test_the_display_twin_is_computed_but_never_drawn_here(tmp_path):
     spec = metrics.SynopticMapSpec(products=("mslp_10m_winds",))
     assert spec.products == ("mslp_10m_winds",)
     assert not hasattr(spec, "mslp_t2_filename")
+
+
+def test_the_grid_spacing_that_changes_the_maps_start_is_one_number():
+    """THE BREAKAGE THIS PREVENTS: the ensemble's map and the live frame of a grid start from one pressure and the single
+    run's map of the same grid from the other, 0.2 to 0.5 hPa apart on average and up to 18 hPa in a storm."""
+    import re
+    from pathlib import Path
+    from gpuwm.ensemble.severe import COLUMN_WEIGHT_FROM_GRID_M, starts_from_lowest_level
+    rust = Path(__file__).resolve().parents[1] / "tools/rustwx/vendor/crates-io/wrf-core/src/ground.rs"
+    if not rust.is_file():
+        pytest.skip("the renderer's source is not in this tree")
+    said = re.findall(r"pub const COLUMN_WEIGHT_FROM_GRID_M: f64 = ([0-9_.]+);", rust.read_text(encoding="utf-8"))
+    assert [float(value.replace("_", "")) for value in said] == [COLUMN_WEIGHT_FROM_GRID_M]
+    assert all(map(starts_from_lowest_level, (1.0, 111.0, 1000.0, 1999.0)))
+    assert not any(map(starts_from_lowest_level, (None, float("nan"), 0.0, 0.25, 2000.0, 3000.0, 12000.0)))

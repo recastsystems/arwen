@@ -1150,3 +1150,71 @@ def test_a_resume_that_changed_the_policy_is_refused(
     with pytest.raises(restart.RestartMismatchError,
                        match="surface_radiation_policy"):
         restart.restore_restart(swapped, resumed, cfg)
+
+
+@pytest.mark.parametrize("land,layer,exact,kind", [
+    (3, 2, False, "water"), (2, 2, False, "water"),
+    (3, 2, True, "water"), (2, 2, True, "water"),
+    (3, 5, False, "water"), (3, 2, False, "mixed"),
+    (2, 2, False, "mixed"), (1, 2, False, "water"),
+    (3, 2, False, "profile"), (3, 2, False, "ice"),
+])
+def test_surface_driver_retains_myj_water_temperatures(
+        monkeypatch, land, layer, exact, kind):
+    """Two sea columns from a 3 km replay, either side of MYJ's film change.
+
+    Run the actual surface call order. The two land schemes overwrite the
+    same arrays at different stages. Only T2 and TH2 over open water should
+    survive those writes from the Eta layer.
+    """
+    from dataclasses import replace
+
+    carriers = CarrierContract()
+    physics, state, cfg, driver, _ = _hand_built_compute_driver(
+        monkeypatch, carriers=carriers)
+    monkeypatch.setattr(physics, "WRF_EXACT", exact)
+    cfg = replace(cfg, sf_sfclay_physics=layer, bl_pbl_physics=layer,
+                  sf_surface_physics=land, fractional_seaice=kind == "mixed",
+                  ruc_2m_diagnostic="log_profile" if kind == "profile" else "flux")
+    f = driver.fields
+    for name in ("glw", "gsw", "swdown"):
+        f[name] = np.full_like(f["t2"], 300)
+        carriers.declare(name, source=CARRIER_SOURCE_DECLARED_CONSTANT)
+    f["xland"][:] = [1, 2] if kind == "mixed" else [2, 2]
+    f["xice"] = np.zeros_like(f["t2"])
+    if kind == "mixed":
+        f["xice"][0, 1] = .02
+    if kind == "ice":
+        f["xice"][0] = [.49, .5]
+    if kind == "profile":
+        atmosphere = physics._prepare_atmosphere(state)
+        atmosphere["temperature"] = np.array([[[289, 291]]], np.float32)
+    shelter = np.array([[284.32733, 284.29956]], np.float32)
+    theta = np.array([[282.54837, 282.52335]], np.float32)
+    flux = np.array([[286.70465, 285.31946] if land == 3
+                     else [286.62799, 285.21820]], np.float32)
+
+    def surface(*args):
+        f["t2"][:] = shelter
+        f["th2"][:] = theta
+        if layer == 2:
+            f["tshltr"] = theta.copy()
+
+    def invert(*args, **kwargs):
+        f["t2"][:] = flux
+        f["th2"][:] = flux - np.float32(1.8)
+        f["q2"][:] = np.float32(.005)
+
+    driver._run_slab = lambda *_: None
+    driver._run_myj_sfclay = driver._run_sfclay = surface
+    driver._run_myj_pbl = driver._run_mynn_pbl = lambda *_: None
+    driver._refresh_surface_diagnostics = driver._run_ruc = invert
+    driver.compute(state, cfg)
+    retain = np.full_like(shelter, layer == 2 and not exact, dtype=bool)
+    if kind == "mixed":
+        retain[:] = False
+    elif kind in ("profile", "ice"):
+        retain[0, 1] = False
+    np.testing.assert_array_equal(f["t2"], np.where(retain, shelter, flux))
+    np.testing.assert_array_equal(f["th2"], np.where(retain, theta, flux - np.float32(1.8)))
+    np.testing.assert_array_equal(f["q2"], np.full_like(flux, .005))

@@ -328,7 +328,7 @@ def ensure_thompson_fork_tables(root=None, *, source_dir=None) -> Path:
                             "sha256": asset.sha256} for asset in FORK_TABLE_ASSETS],
             }
             if owned_work is not None:
-                receipt["source_build"] = json.loads((owned_work / "source-build-receipt.json").read_text())
+                receipt["source_build"] = json.loads((owned_work / "source-build-receipt.json").read_text(encoding="utf-8"))
             fetch_guard.atomic_write_text(
                 root / "fork-table-acquisition.json", json.dumps(receipt, indent=2) + "\n")
             _VERIFIED_ROOTS[key] = _signature(root)

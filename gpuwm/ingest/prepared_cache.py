@@ -1083,6 +1083,8 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # forecast SERVES the ring (lateral_bc._held_resident_interval), never
     # while the tables are prepared: one prepared boundary serves any value.
     "run.lbc_hydrometeor_envelope_km",
+    # Only the running forecast knows the storm at a child's birth.
+    "run.nest_storm_start",
     # The RUC snow energy closure is read by forecast physics only (its
     # start-pack consistency runs at the forecast's cold start).
     "run.ruc_snow_closure",

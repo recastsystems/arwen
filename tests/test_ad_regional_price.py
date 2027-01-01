@@ -99,8 +99,8 @@ def test_the_host_load_counts_the_host_s_processors_not_the_job_s(monkeypatch):
     import os
     from gpuwm.ad.regional import warm
     monkeypatch.setattr(os, "cpu_count", lambda: 16)
-    monkeypatch.setattr(os, "sysconf", lambda name: 96 if name == "SC_NPROCESSORS_ONLN" else 0)
-    monkeypatch.setattr(os, "getloadavg", lambda: (224.0, 200.0, 190.0))
+    monkeypatch.setattr(os, "sysconf", lambda name: 96 if name == "SC_NPROCESSORS_ONLN" else 0, raising=False)
+    monkeypatch.setattr(os, "getloadavg", lambda: (224.0, 200.0, 190.0), raising=False)
     monkeypatch.setattr(warm, "cpu_share", lambda seconds=0.25: 1.0)
     assert warm.host_load() == (224.0, 96, 1.0)
 
@@ -112,3 +112,12 @@ def test_the_compile_line_says_what_compiling_took_and_nothing_when_cached():
     assert "18 derivative kernel units (15 new" in line and "98 s" in line and "299 s" in line
     assert "16 at a time" in line
     assert door.compile_line({**warmed, "compiled": 0}) is None
+
+
+def test_a_system_without_a_load_average_counts_as_idle(monkeypatch):
+    """Breakage it prevents: a compile of the derivative kernels stopped on Windows, whose ``os`` has no getloadavg."""
+    import os
+    from gpuwm.ad.regional import warm
+    monkeypatch.delattr(os, "getloadavg", raising=False)
+    monkeypatch.setattr(warm, "cpu_share", lambda seconds=0.25: 1.0)
+    assert warm.host_load()[0] == 0.0

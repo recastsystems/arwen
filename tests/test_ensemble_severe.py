@@ -63,7 +63,7 @@ def _frame(ny=7, nx=9, nz=40):
     return frame, SimpleNamespace(height=height, z=there + hgt[None], agl=agl, t=temp, p=pressure, q=qv, u=ug, v=vg, ps=ps, hgt=hgt)
 
 
-def _run(cupy, rows, *, words=None, shift=(0.0, 0.0), latitude=35.0, grid=None):
+def _run(cupy, rows, *, words=None, shift=(0.0, 0.0), latitude=35.0, grid=None, spacing_m=None):
     from gpuwm.ensemble.batch_storage import BatchStorage
     shape = rows["HGT"].shape
     storage = BatchStorage(severe.memory_plan(shape), 1, array_module=cupy, available_bytes=1 << 30)
@@ -72,7 +72,7 @@ def _run(cupy, rows, *, words=None, shift=(0.0, 0.0), latitude=35.0, grid=None):
         arrays["severe:band"] = arrays["severe:band"][:words]
     return {name: cupy.asnumpy(plane) for name, plane in
             severe.diagnose(rows, latitude=np.full(shape, latitude, np.float32), grid=grid, workspace=arrays,
-                            array_module=cupy, shift=shift).items()}
+                            array_module=cupy, shift=shift, spacing_m=spacing_m).items()}
 
 
 def test_the_kernels_are_the_post_processors_word_for_word():
@@ -205,6 +205,11 @@ def test_the_bands_and_a_resident_member_give_the_same_words():
         np.testing.assert_allclose(resident[name], whole[name], rtol=2e-4, atol=2e-3)
 
 
+def _ground(p, t, q, above):
+    """The pressure (Pa) at the ground from the lowest level's, ``above`` metres up: rw-mpas mslp.rs ground_pressure_pa."""
+    return p * np.exp(9.80665 * above / (287.04 * (t * (1.0 + 0.608 * q) + 0.5 * 0.0065 * above)))
+
+
 def _shuell(ps, zs, t, q, z):
     """Sea-level pressure (hPa) as NCEP's post-processor reduces it (Shuell): ground and sea-level virtual temperature at
     6.5 K/km from the lowest level, the sea-level one held to 290.66 K under a warm column."""
@@ -232,9 +237,29 @@ def test_sea_level_pressure_over_cold_high_ground_is_the_single_runs():
     frame["PHB"] = (frame["PHB"] + 9.80665 * lift).astype(np.float32)
     frame["HGT"] = (truth.hgt + lift).astype(np.float32)
     frame["QVAPOR"] = frame["QVAPOR"] * np.float32(0.1)
-    got = _run(cupy, severe.member_inputs(state=None, fields=frame, streamed=True)[0])["mslp"]
-    want = _shuell(ps, truth.hgt + lift, truth.t[0] + cold, frame["QVAPOR"][0], truth.z[0] + lift)
-    assert np.abs(got - want).max() < 0.03, np.abs(got - want).max()
+    lowest = truth.t[0] + cold, frame["QVAPOR"][0]
+    reduce = lambda ground: _shuell(ground, truth.hgt + lift, *lowest, truth.z[0] + lift)
+    foot = _ground(frame["P"][0] + frame["PB"][0], *lowest, truth.z[0] - truth.hgt)
+    # A storm's column weighs more or less than the pressure at its foot. A grid finer than 2 km takes the pressure, any
+    # other the weight, as the single run's map does.
+    # THE BREAKAGE THIS PREVENTS: the map of a storm on a 111 m grid was up to 4.7 hPa off, from the weight.
+    weight = ps + np.float32(600.0) * (np.arange(ps.size).reshape(ps.shape) % 3 - 1)
+    # Its parcels start at the same pressure: a fine grid's are an ordinary grid's of the same frame with PSFC at the foot.
+    frame["PSFC"] = foot.astype(np.float32)
+    at_foot = _run(cupy, severe.member_inputs(state=None, fields=frame, streamed=True)[0], spacing_m=3000.0)
+    moved = 0.0
+    for psfc in (ps, weight):
+        frame["PSFC"] = psfc
+        rows = severe.member_inputs(state=None, fields=frame, streamed=True)[0]
+        for spacing, start in ((None, psfc), (3000.0, psfc), (2000.0, psfc), (1999.0, foot), (111.0, foot)):
+            got = _run(cupy, rows, spacing_m=spacing)
+            assert np.abs(got["mslp"] - reduce(start)).max() < 0.03, (spacing, np.abs(got["mslp"] - reduce(start)).max())
+            for name in ("sbcape", "mlcape", "mucape", "stp_fixed"):
+                if start is foot:
+                    np.testing.assert_allclose(got[name], at_foot[name], rtol=1e-3, atol=0.05, err_msg=f"{name} at {spacing} m")
+                else:
+                    moved = max(moved, float(np.nanmax(np.abs(got[name] - at_foot[name]))))
+    assert moved > 1.0, "PSFC and the foot give one CAPE here, so nothing was tried"
 
 
 #: Three grids and, on each, the single run's sea-level pressure (hPa) at five cells, from rustwx-calc
@@ -306,6 +331,14 @@ def test_a_members_pressure_is_smoothed_after_its_bands_and_nothing_else_changes
         made = collector._member_severe(state=None, fields=frame, streamed=True, latitude=latitude, longitude=longitude,
                                         geometry="here", device=0)
         np.testing.assert_array_equal(cupy.asnumpy(made["mslp"]), drawn["mslp"])
+    # And the domain's own spacing: a fine nest starts from its lowest level, the 3 km domain beside it does not.
+    frame["PSFC"] = frame["PSFC"] + np.float32(700.0)
+    rows, collector.grid_spacings = severe.member_inputs(state=None, fields=frame, streamed=True)[0], {1: 3000.0, 2: 1000.0}
+    for grid_id, spacing in ((1, 3000.0), (2, 1000.0)):
+        made = collector._member_severe(state=None, fields=frame, streamed=True, latitude=latitude, longitude=longitude,
+                                        geometry="here", device=0, grid_id=grid_id)
+        np.testing.assert_array_equal(cupy.asnumpy(made["mslp"]), _run(cupy, rows, grid=grid, spacing_m=spacing)["mslp"])
+        assert (np.abs(cupy.asnumpy(made["mslp"]) - drawn["mslp"]).max() > 5.0) == (grid_id == 1)
     for name in set(severe.FIELDS) - {"mslp"}:
         np.testing.assert_array_equal(drawn[name], raw[name], err_msg=name)
 
@@ -335,3 +368,9 @@ def test_a_southern_storm_reads_as_its_mirror_image_north_of_the_equator():
         np.testing.assert_array_equal(south[name], north[name], err_msg=name)
     # The member's own rows are as they were.
     assert np.array_equal(mirrored["V10"], -frame["V10"])
+
+
+def test_the_severe_program_leaves_the_flush_option_to_cupy():
+    """RawModule adds -ftz=true itself; NVRTC 12.8 refuses a program that names the option twice."""
+    from gpuwm.ensemble import severe
+    assert not [option for option in severe.KERNEL_OPTIONS if "ftz" in option]

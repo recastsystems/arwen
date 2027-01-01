@@ -35,6 +35,7 @@ from gpuwm.core.shinhong import (
     repair_shinhong_passenger_outputs,
 )
 from gpuwm.verify.shinhong_ref import EPSQ2L, np_shinhong_column
+from conftest import requires_cupy
 
 F = np.float32
 
@@ -110,6 +111,7 @@ def test_the_floor_is_wrfs_own_cold_start_value():
 # The repair policy, on NumPy arrays (no device).
 # ---------------------------------------------------------------------------
 
+@requires_cupy
 def test_repair_replaces_only_non_finite_passenger_values():
     tke = np.array([[0.2, np.nan], [np.inf, 0.31]], F)
     el = np.array([[np.nan, 5.0], [7.5, 12.0]], F)
@@ -124,6 +126,7 @@ def test_repair_replaces_only_non_finite_passenger_values():
     assert out["tke"].dtype == F and out["el"].dtype == F
 
 
+@requires_cupy
 def test_repair_is_the_identity_on_finite_passengers():
     tke = np.array([0.2, 0.31], F)
     el = np.array([5.0, 7.5], F)

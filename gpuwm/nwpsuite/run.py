@@ -76,7 +76,7 @@ def load_plan(path, bindings=None):
     if not plan.get("admitted"):
         raise ValueError("suite_not_admitted: " + json.dumps(plan.get("refusals", [])))
     if plan.get("schema") == "gpuwm.suite.plan.v1":
-        deployment = json.loads(Path(bindings).read_text()) if bindings else None
+        deployment = json.loads(Path(bindings).read_text(encoding="utf-8")) if bindings else None
         # Without a deployment document every row binds from the suite alone
         # (derived-config rows prepare themselves); a row that cannot is named.
         from .bindings import bind_plan
@@ -148,7 +148,7 @@ class SuiteRunner:
             self.ledger.append("configuration", suite_hash=plan["suite_hash"], plan_hash=digest, plan=str(path))
         elif config.get("plan_hash", config["suite_hash"]) != digest:
             # Resume uses the pinned old plan. apply is the only configuration change.
-            self.plan = json.loads(Path(config["plan"]).read_text())
+            self.plan = json.loads(Path(config["plan"]).read_text(encoding="utf-8"))
 
     def record(self, row, cycle, phase, **fields):
         entry = self.ledger.append("phase", row=row["id"], cycle=cycle,
@@ -175,7 +175,7 @@ class SuiteRunner:
     def _apply_boundary_locked(self, state):
         pending = self.root / "pending-plan.json"
         if pending.exists() and not any(x.get("phase") not in TERMINAL for x in state["jobs"].values()):
-            self.plan = json.loads(pending.read_text())
+            self.plan = json.loads(pending.read_text(encoding="utf-8"))
             digest = self.plan.get("plan_hash", self.plan["suite_hash"])
             target = self.root / "plans" / (digest + ".json")
             write_receipt_atomically(target, self.plan)
@@ -214,7 +214,7 @@ class SuiteRunner:
         if path.exists():
             # Recover the already committed token without rereading prepared data
             # or checking that an active door's output is still empty.
-            command = json.loads(path.read_text())["argv"]
+            command = json.loads(path.read_text(encoding="utf-8"))["argv"]
             self._start_worker(row, cycle, folder, command)
             return
         from .bindings import materialize
@@ -293,7 +293,7 @@ class SuiteRunner:
                     folder = Path(current["work"])
                     result_path = folder / "result.json"
                     if result_path.exists():
-                        result = json.loads(result_path.read_text())
+                        result = json.loads(result_path.read_text(encoding="utf-8"))
                         self.record(row, cycle, "receipted", result=result)
                         self._consume(row, cycle, current, result)
                         # Publish the recoverable result before making launch
@@ -304,7 +304,7 @@ class SuiteRunner:
                                     register(self.root, item["path"], "receipts", row=row["id"], cycle=cycle)
                             self._artifacts(row, cycle, folder)
                     else:
-                        info = json.loads((folder / "worker.json").read_text()) if (folder / "worker.json").exists() else {}
+                        info = json.loads((folder / "worker.json").read_text(encoding="utf-8")) if (folder / "worker.json").exists() else {}
                         alive = proc_identity.alive(info.get("worker")) or proc_identity.alive(current.get("worker"))
                         if not alive:
                             self._launch_checked(row, cycle, current)
@@ -398,7 +398,7 @@ class SuiteRunner:
     def _health(self):
         """Box-config probes report facts; recovery remains policy data."""
         path = self.root / "box-health.json"
-        prior = json.loads(path.read_text()) if path.exists() else {}
+        prior = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         health = {}
         for box in self.plan.get("boxes", []):
             command = box.get("health_argv")
@@ -493,7 +493,7 @@ def apply_plan(root, plan):
 def _apply_plan_locked(root, plan):
     ledger = SuiteLedger(root)
     old = ledger.state()["configuration"]
-    previous = json.loads(Path(old["plan"]).read_text()) if old else {"rows": []}
+    previous = json.loads(Path(old["plan"]).read_text(encoding="utf-8")) if old else {"rows": []}
     before = {r["id"]: r for r in previous["rows"]}
     after = {r["id"]: r for r in plan["rows"]}
     diff = {"added": sorted(after.keys() - before.keys()), "removed": sorted(before.keys() - after.keys()),

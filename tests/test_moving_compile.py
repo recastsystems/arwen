@@ -348,6 +348,7 @@ def test_compile_in_input_pool_only_once_after_gate(monkeypatch, compiler):
     monkeypatch.setattr(build_spill, "available_host_bytes", lambda: 6 << 30)
     monkeypatch.setattr(device_cache, "_install_prebuilt_images", lambda: events.append("images"))
     monkeypatch.setattr(warm, "_loaders", lambda cfg, arch: [((compile_module, ("test",)),)])
+    monkeypatch.delenv("CUPY_CACHE_IN_MEMORY", raising=False)       # the probe of another test sets it for its process
     outer = aot._child_compile.get()
     with warm.compile_scope(True):
         with child_inputs.input_reads():

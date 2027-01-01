@@ -43,7 +43,7 @@ def render(source, heights, label):
         notes.extend(comment)
         skipped.extend(omitted)
     (source / 'render-receipt.json').write_text(json.dumps(
-        dict(pictures=pictures, notes=notes, skipped=skipped), indent=2) + '\n')
+        dict(pictures=pictures, notes=notes, skipped=skipped), indent=2) + '\n', encoding="utf-8")
     if not pictures:
         raise ValueError('storm diagnostic renderer produced no pictures: ' + '; '.join(notes))
     return pictures
@@ -60,7 +60,7 @@ def main(args):
         raise ValueError('storm-diagnostics needs this release\'s rw_netcdf; ' + netcdf_remedy())
     if args.jobs < 1:
         raise ValueError('--jobs must be positive')
-    files = [str(Path(line).resolve()) for line in args.input_list.read_text().splitlines() if line.strip()]
+    files = [str(Path(line).resolve()) for line in args.input_list.read_text(encoding="utf-8").splitlines() if line.strip()]
     from gpuwm import rustwx
     result = subprocess.run([str(binary), 'storm-diagnostics', str(args.out.resolve()),
                              args.heights, str(args.gravity), str(args.jobs), *files],

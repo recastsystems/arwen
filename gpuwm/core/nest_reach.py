@@ -153,9 +153,10 @@ def _adaptive(exp) -> bool:
     return bool(getattr(exp.root.run, "use_adaptive_time_step", False))
 
 
-def _dormant(dc) -> bool:
-    """A nest whose placement is chosen when it fires, not declared."""
-    return getattr(dc, "spawn", None) is not None
+def placed_at_birth(dc) -> bool:
+    """A time trigger opens at the declared location. Field triggers choose a new one."""
+    spawn = getattr(dc, "spawn", None)
+    return spawn is not None and getattr(spawn, "trigger", None) != "time"
 
 
 def follow_source(exp, grid_id: int) -> dict | None:
@@ -238,7 +239,7 @@ def mover_reach(exp, grid_id: int) -> MoverReach | None:
     ground = _contained_mover(exp) == gid
     run_seconds = float(exp.run_seconds)
     parent_dx = float(by_id[int(dc.parent_id)].run.dx)
-    if _dormant(dc):
+    if placed_at_birth(dc):
         return MoverReach(gid, None, None, None, None, ground, {
             "bounded_by": None,
             "reason": (f"d{gid:02d} is dormant: its placement is chosen "
@@ -406,7 +407,7 @@ def reach_clamp_for(exp, grid_id: int) -> ReachClamp | None:
 
     ``None`` for an itinerary (its rows ARE the track, and a scripted move
     is never second-guessed), for a containment slide (bounded by its own
-    settings), and for a dormant nest (its placement is chosen when it
+    settings), and for a field-triggered nest (its placement is chosen when it
     fires, so there is no declared start to measure from).
     """
     source = follow_source(exp, grid_id)
@@ -414,7 +415,7 @@ def reach_clamp_for(exp, grid_id: int) -> ReachClamp | None:
         return None
     by_id = _by_id(exp)
     dc = by_id[int(grid_id)]
-    if _dormant(dc):
+    if placed_at_birth(dc):
         return None
     tracker = source["tracker"]
     per = int(tracker.max_shift_cells)

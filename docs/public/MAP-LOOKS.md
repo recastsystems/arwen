@@ -30,6 +30,8 @@ What a map gets:
 
 These keep the ordinary style: a product whose scale you set with `--scale`, `--range` or `--ladder`, every map of a command
 with `--overlays`, and sheets of ensemble members and other pictures made of several maps. Precipitation type becomes one
-map of kinds; cloud cover by level three maps side by side.
+map of kinds; cloud cover by level three maps side by side. An overlay file that has `"in_look": true` and nothing but lines
+and labels is drawn in the look: the lines under the names of the towns, the labels among them.
 
-`--size WxH` sets another size. The other looks are `atlas`, `relief`, `radar-screen`, `tv`, `phone` and `cells`.
+`--size WxH` sets another size. `RUSTWX_LOOK_WIDTH=1100` sets the width alone, and the page stays as high as the region asks
+for; `RUSTWX_LOOK_RUN="Storm S1"` puts a name of your own where the model's name stands. The other looks are `atlas`, `relief`, `radar-screen`, `tv`, `phone` and `cells`.

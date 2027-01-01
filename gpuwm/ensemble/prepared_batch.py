@@ -15,7 +15,7 @@ import numpy as np
 from gpuwm.core.device_inventory import state_array_shapes
 from gpuwm.ensemble.batch_state import (
     BatchedDomainState, BatchStateUnsupported, PreparedHostMember,
-    SHARED_STATE_CANDIDATES, _exact_key,
+    SHARED_STATE_CANDIDATES, _exact_key, ordinary_step_diagnostics,
 )
 from gpuwm.ensemble.suite_capabilities import plan_suite
 
@@ -134,6 +134,13 @@ def native_prepared_eligibility(inputs, node=None, *, members=2, restart=None, k
         reasons.append("open or nested boundary graphs keep their original stage producers")
     if cfg.zadvect_implicit or cfg.nwp_diagnostics or cfg.tke_budget:
         reasons.append("implicit transport or optional diagnostics keep their original complete stage graph")
+    left_out = ordinary_step_diagnostics(cfg)
+    from gpuwm.core import hail
+    if hail.integrates(cfg):
+        # On by itself at 4 km and finer. The packed step has no stone model: hail size stayed 0 without a word.
+        left_out += ("hailcast_opt",)
+    if left_out:
+        reasons.append(f"{', '.join(left_out)}: only the ordinary step makes these fields; the packed step would leave them at 0")
     if getattr(cfg, "hmix_k_diag", False):
         reasons.append("XKMH/XKHH output reads original dycore mixing scratch; its native diagnostic binding is not qualified")
     if cfg.time_step_sound < 2 or cfg.time_step_sound % 2:

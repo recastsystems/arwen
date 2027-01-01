@@ -48,7 +48,7 @@ def rehearse(plan, root, *, start, days, cycles_limit=None):
             for score_file in expand(row.get("score_files", []), context):
                 path = Path(score_file)
                 if entry.get("phase") == "completed" and path.exists():
-                    scores.append(dict(cycle=cycle, score=json.loads(path.read_text())))
+                    scores.append(dict(cycle=cycle, score=json.loads(path.read_text(encoding="utf-8"))))
         baseline[definition["id"]] = scores
     # A run without score coverage is not an acceptance baseline.
     from .bindings import is_due

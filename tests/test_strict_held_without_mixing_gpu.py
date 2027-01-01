@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from conftest import requires_gpu
+from conftest import requires_gpu, without_switches
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -57,7 +57,7 @@ assert float(state.rth_t[5, 5, 5]) == 5.0 and held is not None and float(held["q
 
 @requires_gpu
 def test_strict_run_without_mixing_keeps_physics_and_relaxation():
-    env = {name: value for name, value in os.environ.items() if not name.startswith(("GPUWM_", "ARWEN_"))}
+    env = without_switches()
     env = {**env, "GPUWM_WRF_EXACT": "1", "GPUWM_NUMERICS": "strict", "GPUWM_FAST_DEFAULTS": "0", "ARWEN_PLUS": "0",
            "PYTHONPATH": os.pathsep.join([str(ROOT), os.environ.get("PYTHONPATH", "")])}
     run = subprocess.run([sys.executable, "-c", PROBE], cwd=ROOT, env=env, capture_output=True, text=True, timeout=500)

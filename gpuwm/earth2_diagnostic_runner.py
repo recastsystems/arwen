@@ -12,7 +12,7 @@ import time
 
 
 def main(request_path):
-    request = json.loads(Path(request_path).read_text())
+    request = json.loads(Path(request_path).read_text(encoding="utf-8"))
     row = request["row"]
     # Load the same policy without requiring gpuwm in the E2S environment.
     import importlib.util
@@ -102,7 +102,7 @@ def main(request_path):
         output_bytes=Path(request["output"]).stat().st_size,
         valid_times=[str(t) for t in times], frames=len(times), wall_seconds=time.monotonic()-start,
         peak_vram_mib=torch.cuda.max_memory_allocated(device)/2**20 if device.type == "cuda" else 0)
-    Path(request["output"]).with_suffix(".receipt.json").write_text(json.dumps(report, indent=2)+"\n")
+    Path(request["output"]).with_suffix(".receipt.json").write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
 
 
 def _ask_no_other_computer() -> None:

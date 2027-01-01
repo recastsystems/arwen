@@ -198,6 +198,41 @@ def _whole_index(dataset: str, tiles: Tiles) -> str:
     return text
 
 
+@dataclass
+class _TileBounds:
+    """The ground to check for missing tiles. No interpolation stencils or fetch margin are needed."""
+
+    grid: object
+
+    @functools.cached_property
+    def full(self):
+        from gpuwm.static.build import _sampling_corners
+        return _sampling_corners(self.grid)
+
+    @functools.cached_property
+    def rim(self):
+        from gpuwm.static.build import HALO, _sampling_corners, _wps32_for
+        from gpuwm.static.lambert import LambertGrid
+        from gpuwm.static.projection import MercatorGrid
+
+        grid = self.grid
+        if isinstance(grid, MercatorGrid):       # x and y are independent
+            return _sampling_corners(grid, rim=True)
+        if not isinstance(grid, LambertGrid) or grid._translation_reference is not None:
+            return self.full
+        # On one side of the pole, latitude is monotone along each column and longitude along
+        # each row. Check the pole of each transform. The longitude gradient in radians is
+        # 1 / (cone * radius). Limit its span to one radian so a wrap cannot hide an extremum.
+        twin = _wps32_for(grid)
+        if grid.dx < 1000.0:
+            twin.adopt_public_pole(grid)
+        near = max(grid.hemi * (0.5 - HALO), grid.hemi * (grid.e_sn + HALO - 0.5))
+        span = grid.e_we + grid.e_sn - 2 + 4 * HALO
+        if twin.polej <= near or (grid.polej - near) * grid.cone <= span:
+            return self.full
+        return _sampling_corners(grid, twin=twin, rim=True)
+
+
 def tiles_under(dataset: str, tiles: Tiles, corners, *, margin_cells: int | None = None) -> list[str]:
     """The archive members of ``dataset`` that domains with ``corners`` (lat, lon arrays) read.
 
@@ -217,13 +252,23 @@ def tiles_under(dataset: str, tiles: Tiles, corners, *, margin_cells: int | None
     wraps = abs(abs(index.dx) * nx - 360.0) <= 360.0 * 2.0e-6
     frame = SimpleNamespace(index=index, wraps_x=wraps, nx_global=nx)
     wanted = set()
-    for lat, lon in corners:
-        x, y = GeogDataset.latlon_to_xy(frame, lat, lon)
+    for points in corners:
+        if isinstance(points, _TileBounds):
+            lat, lon = points.rim if wraps and index.dx > 0 and margin_cells == 0 else points.full
+            x, y = GeogDataset.latlon_to_xy(frame, lat, lon)
+            # A rounded source spacing can place the seam just off its nominal longitude.
+            # Keep the full selection at either cut, including a cut at the reference column.
+            if lat.ndim == 1 and (x.max() - x.min() > nx / 2 or x.min() - 1 <= index.known_x <= x.max() + 1):
+                x, y = GeogDataset.latlon_to_xy(frame, *points.full)
+        else:
+            x, y = GeogDataset.latlon_to_xy(frame, *points)
         if wraps and float(x.max() - x.min()) > nx / 2.0:
             x = np.where(x < nx / 2.0, x + nx, x)
-        spacing = max((float(np.abs(np.diff(v, axis=k)).max()) for v in (np.asarray(x), np.asarray(y))
-                       for k in range(v.ndim) if v.shape[k] > 1), default=0.0)
-        margin = max(MARGIN_CELLS, int(np.ceil(spacing)) + 4) if margin_cells is None else margin_cells
+        margin = margin_cells
+        if margin is None:
+            spacing = max((float(np.abs(np.diff(v, axis=k)).max()) for v in (np.asarray(x), np.asarray(y))
+                           for k in range(v.ndim) if v.shape[k] > 1), default=0.0)
+            margin = max(MARGIN_CELLS, int(np.ceil(spacing)) + 4)
         columns = np.arange(int(np.floor(x.min())) - margin, int(np.ceil(x.max())) + margin + 1)
         columns = (columns - 1) % nx + 1 if wraps else columns[(columns >= 1) & (columns <= nx)]
         low = max(1, int(np.floor(y.min())) - margin)
@@ -241,12 +286,11 @@ def tiles_under(dataset: str, tiles: Tiles, corners, *, margin_cells: int | None
 
 def _footprints(config_path: Path):
     """What ``fetch-geog --config`` names, with the ground each dataset is read over."""
-    from gpuwm.static.build import _DomainSampler
+    from gpuwm.static.build import _sampling_corners
     plan = geog_assets.geography_for_run(config_path, footprints=True)
     corners = {}
     for domain, grid in plan["grids"].items():
-        sampler = _DomainSampler(grid)
-        corners[domain] = (sampler.lat_c, sampler.lon_c)
+        corners[domain] = _sampling_corners(grid)
     return plan, corners
 
 
@@ -275,7 +319,7 @@ def needs(config_path: Path) -> list[Need]:
 
 def child_needs(selection, grid) -> list[Need]:
     """What a downscaled child reads: every dataset of its ``GeogSelection``, over its own ground."""
-    from gpuwm.static.build import _DEFAULT_GEOG_DIRS, _DomainSampler
+    from gpuwm.static.build import _DEFAULT_GEOG_DIRS, _sampling_corners
     from gpuwm.static.orographic import GWDO_480_TOPO_DATASET, orographic_paths
     read = {getattr(selection, role) for role in _DEFAULT_GEOG_DIRS}
     if selection.orographic:
@@ -286,8 +330,8 @@ def child_needs(selection, grid) -> list[Need]:
     if selection.lake_depth:
         read.add("lake_depth")
     geog_assets.archive_names_for_paths(read)   # a dataset without a published archive is named here
-    sampler = _DomainSampler(grid)
-    return _needs({dataset: [(sampler.lat_c, sampler.lon_c)] for dataset in sorted(read)})
+    corners = _sampling_corners(grid)
+    return _needs({dataset: [corners] for dataset in sorted(read)})
 
 
 def _needs(reading, binding=()) -> list[Need]:
@@ -360,7 +404,7 @@ def lacking_tiles(tree: Path, dataset: str) -> list[str]:
     keys = ("dx", "dy", "known_x", "known_y", "known_lat", "known_lon", "wordsize", "tile_x", "tile_y", "tile_bdr",
             "nz")
     try:
-        text = (folder / "index").read_text()
+        text = (folder / "index").read_text(encoding="utf-8")
         ours, theirs = parse_index_text(tiles.index_text[f"{dataset}/index"]), parse_index_text(text)
         declared = _index_keys(text)
         if (str(declared.get("sparse", declared.get("is_sparse", "no"))).lower() in ("1", "true", "t", "yes", "y", "on")
@@ -401,7 +445,8 @@ def run_lacks(root: Path, config_path: Path) -> dict[str, list[str]]:
     lacking = {dataset: tiles for dataset in plan["paths"] if (tiles := lacking_tiles(root, dataset))}
     if not lacking:
         return {}    # a whole tree costs one listing of each folder
-    plan, corners = _footprints(Path(config_path))
+    plan = geog_assets.geography_for_run(Path(config_path), footprints=True)
+    corners = {domain: _TileBounds(grid) for domain, grid in plan["grids"].items()}
     out = {}
     for dataset, tiles in lacking.items():
         published = table(_archive_of(dataset).filename)
@@ -494,6 +539,12 @@ def stage_for_run(root: Path, config_path: Path, *, progress=print, opener=urlop
     return _stage(tree, needs(config_path), "run", progress, opener)
 
 
+def child_tree(root: Path, selection, grid) -> Path | None:
+    """The tree :func:`stage_for_child` returns when it has every tile of this child already, else None; fetches nothing."""
+    tree = Path(root) / FOLDER
+    return None if any(_absent(need, tree) for need in child_needs(selection, grid)) else tree
+
+
 def stage_for_child(root: Path, selection, grid, *, progress=print, opener=urlopen) -> Path:
     """Fetch the tiles a downscaled child lacks and return the tree it reads."""
     tree = Path(root) / FOLDER
@@ -554,5 +605,5 @@ def _fetch_need(need: Need, absent, work: Path, tree: Path, progress, opener) ->
         (work / dataset / "index").write_text(_whole_index(dataset, need.tiles), encoding="utf-8", newline="\n")
 
 
-__all__ = ["FOLDER", "MARGIN_CELLS", "child_needs", "child_note", "download_bytes", "fetch_members", "fetch_note",
+__all__ = ["FOLDER", "MARGIN_CELLS", "child_needs", "child_note", "child_tree", "download_bytes", "fetch_members", "fetch_note",
            "lacks_tiles", "needs", "run_tree", "stage_for_child", "stage_for_run", "table", "tiles_under"]

@@ -10,7 +10,7 @@ def intensity_chart(root, *, experiment_label):
     import matplotlib.dates as dates
     import matplotlib.pyplot as plt
     root = Path(root)
-    data = json.loads((root/'intensity-tracks.json').read_text())
+    data = json.loads((root/'intensity-tracks.json').read_text(encoding="utf-8"))
     members = data['members']
     parse = lambda t: datetime.fromisoformat(t.replace('Z', '+00:00'))
     times = [parse(f['valid_time']) for f in members[0]['fixes']]

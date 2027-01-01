@@ -33,10 +33,10 @@ def _native(name: str, variable: str) -> Path:
 
 
 def _call(command, *, log: Path, timeout=1800):
-    with log.open("w") as stream:
+    with log.open("w", encoding="utf-8") as stream:
         done = subprocess.run([str(x) for x in command], stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
     if done.returncode:
-        said = "\n".join(log.read_text(errors="replace").strip().splitlines()[-12:])
+        said = "\n".join(log.read_text(errors="replace", encoding="utf-8").strip().splitlines()[-12:])
         raise RuntimeError(f"{Path(command[0]).name} {command[1]} stopped:\n{said}\n(whole log: {log})")
 
 
@@ -147,8 +147,8 @@ def solve(parameters: dict, arrays: dict, raw: Path) -> dict:
 
         frame()
         next_gauge = 0.
-        with (raw / "gauges.csv").open("w", newline="\n") as series, \
-                (raw / "diagnostics.csv").open("w", newline="\n") as diagnostics:
+        with (raw / "gauges.csv").open("w", newline="\n", encoding="utf-8") as series, \
+                (raw / "diagnostics.csv").open("w", newline="\n", encoding="utf-8") as diagnostics:
             series.write(",".join(["seconds"] + [f"gauge_{i}" for i in range(ng)]) + "\n")
             diagnostics.write("seconds,volume_m3,boundary_outflow_m3,roundoff_added_m3,mass_balance_error_m3,"
                               "max_eta_m,max_speed_ms,min_depth_m,wet_land_cells,steps\n")
@@ -212,7 +212,7 @@ def solve(parameters: dict, arrays: dict, raw: Path) -> dict:
         max_eta.get().tofile(raw / "max-surge.f32")
         max_depth.get().tofile(raw / "max-inundation.f32")
         gpu = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())["name"]
-    (raw / "frames.json").write_text(json.dumps(frames) + "\n")
+    (raw / "frames.json").write_text(json.dumps(frames) + "\n", encoding="utf-8")
     receipt = dict(
         schema="gpuwm.surge-native.v1", solver="MUSCL hydrostatic HLL SSPRK2",
         gpu=gpu.decode() if isinstance(gpu, bytes) else str(gpu), allocated_device_bytes=allocated[0],
@@ -223,7 +223,7 @@ def solve(parameters: dict, arrays: dict, raw: Path) -> dict:
         worst_negative_depth_m=float(host["worst_negative"][0]), peak_wet_land_cells=peak["wet_land"],
         cuda_graphs=False, parallelism="GPU, one stream, 64 explicit steps between host reads; output every "
                                        "600 simulated seconds")
-    (raw / "native-receipt.json").write_text(json.dumps(receipt) + "\n")
+    (raw / "native-receipt.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
     return receipt
 
 
@@ -236,7 +236,7 @@ def run(config: Path, out: Path, *, render: bool = True) -> dict:
     # bathymetry or forcing from an earlier grid or cycle.
     prepared = prepare(config, out / "prepared")
     prep_end = time.monotonic()
-    meta = json.loads(prepared.read_text())
+    meta = json.loads(prepared.read_text(encoding="utf-8"))
     identity = hashlib.sha256(prepared.read_bytes()).hexdigest()[:16]
     import numpy as np  # binary views only; all field processing is native
     arrays = {k: np.memmap(prepared.parent / meta[k], dtype=dtype, mode="r")
@@ -247,7 +247,7 @@ def run(config: Path, out: Path, *, render: bool = True) -> dict:
     raw.mkdir(exist_ok=True)
     solver = dict(cuda_source_sha256=hashlib.sha256(
         (Path(__file__).parent / "kernels" / "surge.cu").read_bytes()).hexdigest())
-    (raw / "solver.json").write_text(json.dumps(solver, indent=2) + "\n")
+    (raw / "solver.json").write_text(json.dumps(solver, indent=2) + "\n", encoding="utf-8")
     solve(meta["parameters"], arrays, raw)
     solve_end = time.monotonic()
     bridge = _native("rw_bathy", "GPUWM_RW_BATHY")
@@ -255,7 +255,7 @@ def run(config: Path, out: Path, *, render: bool = True) -> dict:
     finish_end = time.monotonic()
     images = _render(out, raw, identity, render)
     render_end = time.monotonic()
-    receipt = json.loads((out / "native-receipt.json").read_text())
+    receipt = json.loads((out / "native-receipt.json").read_text(encoding="utf-8"))
     receipt.update(**solver, schema="gpuwm.surge-run.v1", config=str(Path(config).resolve()),
                    prepared_contract=meta, images=images,
                    stages=[dict(name=n, wall_seconds=b-a, parallelism=parallelism)
@@ -265,7 +265,7 @@ def run(config: Path, out: Path, *, render: bool = True) -> dict:
                                ("netcdf_and_gauges", solve_end, finish_end, "Rust Rayon"),
                                ("render", finish_end, render_end, "rw_wrfbatch Rayon")]],
                    wall_seconds=render_end-started)
-    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 
 def _render(out: Path, raw: Path, identity: str, enabled: bool) -> list[str]:
@@ -279,7 +279,7 @@ def _render(out: Path, raw: Path, identity: str, enabled: bool) -> list[str]:
             paths, failures, skipped = rustwx.run_renderer(
                 renderer, out / "surge.nc", store_root=out / "render-store" / identity / field,
                 out_dir=out / "maps",
-                products=f"var:wrf_{field}", frames="all" if field == "water_level" else str(len(json.loads((raw / "frames.json").read_text())) - 1),
+                products=f"var:wrf_{field}", frames="all" if field == "water_level" else str(len(json.loads((raw / "frames.json").read_text(encoding="utf-8"))) - 1),
                 source_label="GPU nonlinear shallow water", layout_scale=1.6)
             # The generic importer reports unavailable atmospheric volumes
             # even when all requested surface planes rendered successfully.
@@ -309,8 +309,8 @@ def finish(config: Path, out: Path, *, render: bool = True) -> dict:
     started = time.monotonic()
     out = Path(out).resolve()
     prepared = out / "prepared" / "prepared.json"
-    meta = json.loads(prepared.read_text())
-    checked = json.loads(prepare(config, out / "checked-inputs").read_text())
+    meta = json.loads(prepared.read_text(encoding="utf-8"))
+    checked = json.loads(prepare(config, out / "checked-inputs").read_text(encoding="utf-8"))
     keys = ("parameters", "grid", "epoch_start", "bathymetry", "atmosphere", "tides_enabled", "gauges")
     if any(meta[key] != checked[key] for key in keys):
         raise ValueError("completed native output belongs to different inputs or controls; run this request afresh")
@@ -320,9 +320,9 @@ def finish(config: Path, out: Path, *, render: bool = True) -> dict:
         if (prepared.parent / meta[key]).read_bytes() != (out / "checked-inputs" / checked[key]).read_bytes():
             raise ValueError(f"completed native output belongs to different {key}; run this request afresh")
     raw = out / "raw"
-    native = json.loads((raw / "native-receipt.json").read_text())
+    native = json.loads((raw / "native-receipt.json").read_text(encoding="utf-8"))
     if (raw / "solver.json").is_file():
-        native.update(json.loads((raw / "solver.json").read_text()))
+        native.update(json.loads((raw / "solver.json").read_text(encoding="utf-8")))
     if native["duration_seconds"] != meta["parameters"]["duration"]:
         raise ValueError("native run is incomplete; postprocessing cannot replace the missing integration")
     bridge = _native("rw_bathy", "GPUWM_RW_BATHY")
@@ -339,7 +339,7 @@ def finish(config: Path, out: Path, *, render: bool = True) -> dict:
                           dict(name="render", wall_seconds=ended-finished, parallelism="rw_wrfbatch Rayon")],
                   postprocessing_wall_seconds=ended-started,
                   wall_seconds=meta["wall_seconds"]+native["native_wall_seconds"]+ended-started)
-    (out / "receipt.json").write_text(json.dumps(native, indent=2) + "\n")
+    (out / "receipt.json").write_text(json.dumps(native, indent=2) + "\n", encoding="utf-8")
     return native
 
 

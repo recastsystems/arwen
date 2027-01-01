@@ -13,6 +13,44 @@ from gpuwm.offline_child_warm import _seed_strip, _strip_mask
 import numpy_references as references
 
 
+@pytest.mark.parametrize("upload", (False, True))
+def test_warm_start_copies_only_the_shared_rows_with_the_native_library(monkeypatch, upload):
+    import sys
+    from gpuwm.ingest import host_arrays
+    from gpuwm.offline_child_warm import _stamp
+
+    cfg = SimpleNamespace(nx=39, ny=30, grid_id=2, spec_zone=1)
+    plan = carry._plan(cfg, (3, -2))
+    source = np.arange(36 * 30 * 39, dtype="u4").reshape(36, 30, 39).view("f4")
+    source.view("u4")[..., 3, 7:9] = [0x80000000, 0x7fc00012]
+    actual = np.full_like(source, -1.)
+    expected = actual.copy()
+    expected[:, 2:, :-3] = source[:, :-2, 3:]
+    calls = []
+    operation = "crop_fields" if upload else "carry_window"
+    native = getattr(host_arrays, operation)
+
+    def record(*args, **kwargs):
+        calls.append(operation)
+        return native(*args, **kwargs)
+
+    class Device:
+        __cuda_array_interface__ = {}
+
+        def __setitem__(self, index, chunk):
+            assert chunk.shape == (36, 28, 36) and chunk.flags.c_contiguous
+            actual[index] = chunk
+
+    monkeypatch.setattr(host_arrays, operation, record)
+    if upload:
+        monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(asarray=np.asarray))
+    target = Device() if upload else actual
+    assert _stamp(target, source, plan) == 28 * 36
+    assert _stamp(target, source, carry._plan(cfg, (40, 0))) == 0
+    assert calls == [operation]
+    assert actual.tobytes() == expected.tobytes()
+
+
 def test_ties_choose_lowest_flat_index_in_surface_class():
     inside = np.zeros((5, 7), dtype=bool)
     inside[1, 3] = inside[2, 2] = inside[2, 4] = inside[3, 3] = True

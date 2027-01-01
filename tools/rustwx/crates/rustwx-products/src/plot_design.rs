@@ -547,6 +547,11 @@ pub const NAMED_ONLY_ROWS: &[&str] = &[
     "250mb_height_wind_speed",
     "500mb_cyclonic_vorticity_height_winds",
     "2m_temperature_mslp_isobars",
+    "lowest_level_vorticity",
+    "lowest_level_wind",
+    "nest_sea_level_pressure",
+    "nest_reflectivity",
+    "nest_2m_temperature",
 ];
 
 /// The experimental rows (3.0.15, opt-in): the single run's winter maps by precipitation type, the 24 h snowfalls and
@@ -629,8 +634,17 @@ const GLOBE_ISOBARS: RowContours = RowContours {
 const HEIGHTS_500: RowContours =
     RowContours { slug: "", levels: (444.0, 648.0, 6.0), major_every: Some(2), smooth_km: 15.0, high_ground: None };
 
+/// The outline of a storm on the maps of its own nest: 40 dBZ, over what the map is about.
+const STORM_OUTLINE: RowContours = RowContours { slug: "", levels: (40.0, 40.0, 10.0), major_every: None, smooth_km: 0.5, high_ground: None };
+
 /// The rows that draw their contours their own way: each names its recipe row.
 pub const ROW_CONTOURS: &[RowContours] = &[
+    RowContours { slug: "lowest_level_vorticity", ..STORM_OUTLINE },
+    RowContours { slug: "lowest_level_wind", ..STORM_OUTLINE },
+    RowContours { slug: "nest_sea_level_pressure", ..STORM_OUTLINE },
+    RowContours { slug: "nest_2m_temperature", ..STORM_OUTLINE },
+    // The 75 m2/s2 of a run of kilometres lies around every eddy of one of hundreds of metres.
+    RowContours { slug: "nest_reflectivity", levels: (500.0, 2000.0, 1500.0), major_every: None, smooth_km: 0.7, high_ground: None },
     RowContours { slug: "mslp_10m_wind_speed", ..GLOBE_ISOBARS },
     RowContours { slug: "2m_temperature_mslp_isobars", ..GLOBE_ISOBARS },
     RowContours { slug: "500mb_height_wind_speed", ..HEIGHTS_500 },
@@ -657,7 +671,11 @@ pub fn row_contour_layer(
     grid: &rustwx_core::LatLonGrid,
     terrain: Option<&[f32]>,
 ) -> Option<rustwx_render::ContourLayer> {
-    let mut layer = operational_contour_layer_for_values(selector, values)?;
+    // The storm a nest follows may turn either way: its map takes the helicity with its sign, draws it as 2-5 km
+    // helicity is drawn everywhere, and outlines the rotation whichever way it goes.
+    let either_way = selector == FieldSelector::surface(CanonicalField::StormUh25);
+    let drawn_as = if either_way { FieldSelector::height_layer_agl(CanonicalField::UpdraftHelicity, 2000, 5000) } else { selector };
+    let mut layer = operational_contour_layer_for_values(drawn_as, values)?;
     let (nx, ny) = (grid.shape.nx, grid.shape.ny);
     let (lat, lon) = (&grid.lat_deg, &grid.lon_deg);
     layer.levels = range_step(row.levels.0, row.levels.1, row.levels.2);
@@ -700,6 +718,9 @@ pub fn row_contour_layer(
         }
         _ => fine,
     };
+    if either_way {
+        layer.data.iter_mut().for_each(|v| *v = v.abs());
+    }
     Some(layer)
 }
 
@@ -817,7 +838,7 @@ pub fn operational_fill_scale_for_recipe_in(
     }
 
     if recipe.slug == "10m_wind_gusts"
-        || matches!(filled_selector.field, CanonicalField::StormGust | CanonicalField::StormGustMax)
+        || matches!(filled_selector.field, CanonicalField::StormGust | CanonicalField::StormGustMax | CanonicalField::LowestLevelWind)
     {
         return ColorScale::Discrete(strong_wind_scale());
     }
@@ -925,6 +946,18 @@ pub fn operational_fill_scale_for_recipe_in(
         RenderStyle::WeatherWindGust | RenderStyle::WeatherWinds => {
             wind_speed_scale_for_selector(filled_selector)
         }
+        // Hundredths of 1/s: 1 is a mesocyclone, a tornado-like vortex in a 100 m nest has 10 to 50.
+        RenderStyle::WeatherRotation => DiscreteColorScale {
+            levels: vec![-20.0, -10.0, -5.0, -3.0, -2.0, -1.0, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0],
+            colors: vec![
+                Color::rgba(8, 48, 107, 255), Color::rgba(33, 113, 181, 255), Color::rgba(107, 174, 214, 255),
+                Color::rgba(158, 202, 225, 255), Color::rgba(198, 219, 239, 255), Color::rgba(245, 245, 245, 255),
+                Color::rgba(254, 224, 182, 255), Color::rgba(253, 184, 99, 255), Color::rgba(244, 109, 67, 255),
+                Color::rgba(215, 48, 39, 255), Color::rgba(128, 0, 38, 255), Color::rgba(200, 40, 190, 255),
+            ],
+            extend: ExtendMode::Both,
+            mask_below: None,
+        },
         // One signed m/s scale for both heights and every frame. Blue is
         // descent, near-zero is neutral, orange/red is ascent.
         RenderStyle::WeatherVerticalVelocity => DiscreteColorScale {
@@ -1212,6 +1245,7 @@ pub(crate) fn snow_is_measured_in_centimetres(style: RenderStyle) -> bool {
 pub const UH_FILL_ENV: &str = "RUSTWX_UH_FILL";
 
 /// The translucent shading under an updraft-helicity overlay's contours
+/// (since 2026-11-05: shading inside the UH contours, the way most sites
 /// draw UH tracks over reflectivity).  The ladder starts at the layer's
 /// lowest contour, so the shading sits inside the outline, and darkens in
 /// two more steps; the black outlines still draw on top.  2-5 km: 75, 150
@@ -1296,7 +1330,8 @@ fn uh_fill_style_from(value: Option<&str>) -> UhFillStyle {
 /// threshold the operational ensembles chart).
 pub const UH_TRACK_FLOOR: f64 = 25.0;
 
-/// have gotten with the shaded uh"): a 2-5 km UH maximum over 1 h, 3 h or the
+/// The UH tracks (since 2026-11-10, the companion of the shaded UH overlays
+/// above): a 2-5 km UH maximum over 1 h, 3 h or the
 /// whole run (`uh_2to5km_1h_max`, `uh_2to5km_3h_max`, `uh_2to5km_run_max`)
 /// keeps the UH colour ramp, drops the haze below [`UH_TRACK_FLOOR`] and is
 /// outlined in black at 75 m2/s2, the line the shaded 2-5 km overlays draw
@@ -3683,6 +3718,22 @@ mod tests {
             let fill = rustwx_models::plot_recipe(row.slug).expect("a recipe row");
             assert_eq!(fill.slug, row.slug);
         }
+    }
+
+    #[test]
+    fn a_nest_outlines_the_rotation_of_a_storm_that_turns_the_other_way() {
+        let (nx, ny) = (40usize, 40usize);
+        let lat: Vec<f32> = (0..nx * ny).map(|k| 35.0 + (k / nx) as f32 * 0.001).collect();
+        let lon: Vec<f32> = (0..nx * ny).map(|k| -98.0 + (k % nx) as f32 * 0.0012).collect();
+        let grid = rustwx_core::LatLonGrid { shape: rustwx_core::GridShape { nx, ny }, lat_deg: lat.into(), lon_deg: lon.into() };
+        let turning = |sign: f32| -> Vec<f32> { (0..nx * ny).map(|k| if (k / nx).abs_diff(20) < 12 && (k % nx).abs_diff(20) < 12 { 900.0 * sign } else { 0.0 }).collect() };
+        let recipe = rustwx_models::plot_recipe("nest_reflectivity").unwrap();
+        let selector = recipe.contours.as_ref().unwrap().selector.unwrap();
+        let row = row_contours("nest_reflectivity").unwrap();
+        let one = |sign| row_contour_layer(row, selector, &turning(sign), &grid, None).unwrap();
+        assert!(one(1.0).data[20 * nx + 20] > 500.0);
+        assert_eq!(one(1.0).data, one(-1.0).data);
+        assert!(!one(1.0).labels);
     }
 
     /// The globe chart rows' contour levels: isobars 900-1084 hPa every 4 hPa, each labelled; 500 hPa every 6 dam with the

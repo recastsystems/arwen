@@ -311,7 +311,7 @@ DYCORE_EXPERIMENTAL_ENVS = ("GPUWM_OPEN_PD_FCT",)
 
 #: Defect fixes on by default in fast numerics at ArWen's doors whose name set to ``0`` keeps the
 #: scheme's old arithmetic (gpuwm.core.mynn_surface.zolri_solve_enabled,
-#: gpuwm.core.ruc_tier.canopy_drip_closed, ground_cover, snow_books, soil_books, drainage_counted and
+#: gpuwm.core.ruc_tier.canopy_drip_closed, ground_cover, snow_books, snow_parts, snow_melt_share, soil_books, drainage_counted and
 #: leaf_transpiration, ground_vapour and level_heat,
 #: gpuwm.core.thompson_closed), and the
 #: gfs_v17 suite's land heat and land water corrections (gpuwm.core.noahmp_gfs.land_heat, land_water), radiation layers above a
@@ -323,7 +323,7 @@ DYCORE_EXPERIMENTAL_ENVS = ("GPUWM_OPEN_PD_FCT",)
 #: A run that sets one to 0 records it, and one that sets the layers' number.
 LID_LAYERS_ENV = "GPUWM_GFS_V17_RAD_LID_LAYERS"
 FIXES_ON_BY_DEFAULT_ENVS = ("GPUWM_MYNN_ZOLRI_SOLVE", "GPUWM_RUC_CANOPY_DRIP", "GPUWM_RUC_GROUND_COVER",
-                            "GPUWM_RUC_SNOW_BOOKS", "GPUWM_RUC_SOIL_BOOKS", "GPUWM_RUC_DRAINAGE",
+                            "GPUWM_RUC_SNOW_BOOKS", "GPUWM_RUC_SNOW_PARTS", "GPUWM_RUC_SNOW_MELT_SHARE", "GPUWM_RUC_SOIL_BOOKS", "GPUWM_RUC_DRAINAGE",
                             "GPUWM_RUC_LEAF_TRANSPIRATION", "GPUWM_RUC_GROUND_VAPOUR", "GPUWM_RUC_LEVEL_HEAT",
                             "GPUWM_THOMPSON_CLOSED", "GPUWM_GFS_V17_LAND_HEAT", "GPUWM_GFS_V17_LAND_WATER", LID_LAYERS_ENV,
                             "GPUWM_GFS_V17_SEA_DROPLETS", "GPUWM_GFS_V17_SAMF_WATER", "GPUWM_PBL_LAND_HEAT", "GPUWM_PBL_COLUMN_WATER",
@@ -541,6 +541,8 @@ def door(environ=None) -> None:
         if not strict_requested():
             arwen_plus.activate()
     arwen_plus.refuse_conflicts(environ)
+    from gpuwm import fp32
+    fp32.kept(environ)                       # a name it does not know is refused before anything is fetched
     if strict_requested(environ):
         refused = refused_under_strict(environ)
         if refused:

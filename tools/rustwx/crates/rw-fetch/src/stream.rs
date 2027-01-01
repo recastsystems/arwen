@@ -247,6 +247,7 @@ where F: FnOnce(&mut Publisher) -> Result<f64, crate::net::TransferFault> {
         Err(error) => {
             let _ = fs::remove_file(&partial);
             Err(match error {
+                TransferFault::NoRanges(text) => TransferFault::NoRanges(format!("{}: {text}", path.display())),
                 TransferFault::Network(text) => TransferFault::Network(format!("{}: {text}", path.display())),
                 TransferFault::Refused(text) => TransferFault::Refused(format!("{}: {text}", path.display())),
             })

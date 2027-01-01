@@ -1250,6 +1250,8 @@ enum Layout {
     Flat,
 }
 
+type Bounds = (f64, f64, f64, f64);
+
 struct Args {
     store_root: PathBuf,
     out_dir: PathBuf,
@@ -1263,6 +1265,8 @@ struct Args {
     cycle: Option<(String, u8)>,
     layout: Layout,
     flat_dir: Option<PathBuf>,
+    /// Requested map frame for every panel. Sampling and statistics stay on the run grid.
+    bounds: Option<Bounds>,
     width: u32,
     height: u32,
     source_label: String,
@@ -1294,7 +1298,7 @@ fn usage() -> &'static str {
     "usage: rw_compare --store-root DIR --out-dir DIR --reference NAME[,NAME...] \
 [--products LIST|all] [--difference auto|on|off] \
 [--reference-file FILE.grib2 | --reference-dir DIR] [--reference-cache DIR] [--offline] \
-[--cycle YYYYMMDDHH] [--layout nested|flat] [--flat-dir DIR] [--width N] [--height N] \
+[--cycle YYYYMMDDHH] [--layout nested|flat] [--flat-dir DIR] [--bounds W,E,S,N] [--width N] [--height N] \
 [--source-label TEXT] [--run-label TEXT] [--theme NAME|FILE] [--strip [--strip-shape auto|row|column]] \
 [--context WRFOUT ...] WRFOUT [WRFOUT ...]\n       \
 rw_compare --fetch-reference --store-root DIR --reference NAME --cycle YYYYMMDDHH --forecast-hour N\n       \
@@ -1329,6 +1333,23 @@ fn parse_cycle(text: &str) -> Result<(String, u8), String> {
     Ok((digits[..8].to_string(), hour))
 }
 
+fn parse_bounds(text: &str) -> Result<Bounds, String> {
+    let invalid = || format!("--bounds {text:?} needs four finite degrees W,E,S,N");
+    let mut parts = text.split(',');
+    let mut degree = || {
+        parts.next().and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|d| d.is_finite()).ok_or_else(invalid)
+    };
+    let (west, east, south, north) = (degree()?, degree()?, degree()?, degree()?);
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    if west == east || (east - west).abs() > 360.0 || south < -90.0 || south >= north || north > 90.0 {
+        return Err(format!("--bounds {text:?} needs a nonzero span up to 360 degrees and -90 <= S < N <= 90"));
+    }
+    Ok((west, east, south, north))
+}
+
 fn parse_args() -> Result<Invocation, String> {
     let mut store_root = None;
     let mut out_dir = None;
@@ -1345,6 +1366,7 @@ fn parse_args() -> Result<Invocation, String> {
     let mut cycle = None;
     let mut layout = Layout::Nested;
     let mut flat_dir = None;
+    let mut bounds = None;
     let (mut width, mut height) = (None, None);
     let mut source_label = "WOOF".to_string();
     let mut run_label = "WOOF".to_string();
@@ -1370,6 +1392,7 @@ fn parse_args() -> Result<Invocation, String> {
             "--help" | "-h" => return Ok(Invocation::Help),
             "--abi" => return Ok(Invocation::Abi),
             "--list-products" => return Ok(Invocation::ListProducts),
+            "--bounds" => bounds = Some(parse_bounds(&value("--bounds")?)?),
             "--store-root" => store_root = Some(PathBuf::from(value("--store-root")?)),
             "--out-dir" => out_dir = Some(PathBuf::from(value("--out-dir")?)),
             "--reference" => reference = Some(value("--reference")?),
@@ -1476,6 +1499,9 @@ fn parse_args() -> Result<Invocation, String> {
         return Err(
             "--order, --sheet-name and --panel-grid arrange an N-panel sheet; give --panel".into(),
         );
+    }
+    if fetch_reference && bounds.is_some() {
+        return Err("--bounds needs a map to draw. Omit --bounds with --fetch-reference".into());
     }
     let panel_mode = !panels.is_empty();
     // A strip is one scale, one bar and one canvas planned from the domain:
@@ -1594,6 +1620,7 @@ fn parse_args() -> Result<Invocation, String> {
         cycle,
         layout,
         flat_dir,
+        bounds,
         width,
         height,
         source_label,
@@ -1654,6 +1681,7 @@ pub(crate) fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Invocation::ListProducts) => {
+            println!("OPTION\t--bounds\tW,E,S,N");
             for spec in reference_specs() {
                 println!("REFERENCE\t{}\t{}", spec.name, spec.label);
                 for product in product_specs().iter().filter(|product| reference_serves(&spec, product)) {
@@ -2658,6 +2686,7 @@ fn station_marks(
 
 /// Everything the panels of one sheet are drawn from.
 struct PanelSet<'a> {
+    bounds: Option<Bounds>,
     /// The run grid: latitude, longitude, projection, rows, columns.  BOTH
     /// field panels and the difference are drawn on it, which is what
     /// makes their projection and extent one.
@@ -2783,6 +2812,7 @@ fn comparison_product_key(theme: &rustwx_render::RenderTheme, slug: &str, panel:
 /// scratch directory the panel PNGs pass through.
 #[derive(Clone, Copy)]
 struct PanelFrame<'a> {
+    bounds: Option<Bounds>,
     geometry: (
         &'a [f32],
         &'a [f32],
@@ -2817,13 +2847,18 @@ fn draw_one_panel(
     overlays: Option<&MapOverlays>,
     coverage: CoverageDraw<'_>,
 ) -> Result<rustwx_render::RgbaImage, String> {
-    let path = with_panel_request(
+    with_panel_request(
         frame, theme, name, text, values, scale, tick, legend, contour_levels, overlays, coverage,
-        render_panel_with_unobserved,
-    )?;
-    Ok(image::open(&path)
-        .map_err(|error| format!("read back {}: {error}", path.display()))?
-        .to_rgba8())
+        |request, unobserved| {
+            if let Some(bounds) = frame.bounds {
+                return rw_wrfbatch::panel::bounded_sheet_panel(request, unobserved, bounds);
+            }
+            let path = render_panel_with_unobserved(request, unobserved)?;
+            Ok(image::open(&path)
+                .map_err(|error| format!("read back {}: {error}", path.display()))?
+                .to_rgba8())
+        },
+    )
 }
 
 /// The panel request every comparison map is drawn from, handed to `draw`
@@ -2845,6 +2880,9 @@ fn with_panel_request<T>(
     draw: impl FnOnce(PanelRequest<'_>, Option<&[bool]>) -> Result<T, String>,
 ) -> Result<T, String> {
     let (lat, lon, projection, ny, nx) = frame.geometry;
+    if frame.bounds.is_some() && rustwx_core::is_cartesian_projection(projection) {
+        return Err("--bounds names degrees and needs a geographic grid".into());
+    }
     let style = frame.style;
     let mut contours = if contour_levels.is_empty() {
         Vec::new()
@@ -2914,6 +2952,7 @@ fn draw_panels(set: PanelSet<'_>) -> Result<Vec<rustwx_render::RgbaImage>, Strin
     let style = set.style;
     let theme = rustwx_render::active_theme();
     let frame = PanelFrame {
+        bounds: set.bounds,
         geometry: set.geometry,
         width: set.width,
         height: set.height,
@@ -3056,6 +3095,7 @@ fn write_sheet(
     let observation_metadata = observed.as_ref().map(|(_, _, metadata)| metadata.clone());
     let observed_coverage = observed.as_ref().map(|(_, values, _)| coverage::mask_from_nan(values));
     let panels = draw_panels(PanelSet {
+        bounds: args.bounds,
         geometry,
         width: args.width,
         height: args.height,
@@ -3236,6 +3276,9 @@ fn write_sheet(
         })),
         "sheet": out_path,
     });
+    if let Some(bounds) = args.bounds {
+        sidecar["bounds"] = serde_json::json!(bounds);
+    }
     if let Some(theme) = &args.theme {
         sidecar["presentation"] = serde_json::json!({ "theme": theme,
             "run_title": args.run_label, "run_source_subtitle": args.run_source_subtitle });
@@ -3518,35 +3561,53 @@ fn resolve_references(
                     return Err(format!("snowfall comparison window {start}..{} differs from analysis period {:?} s; set GPUWM_SNOW_SINCE to the exact matching saved baseline", times.valid, product.accumulation_seconds));
                 }
             }
-            let field = comparison_observations::load(
+            let centre = (ny / 2) * nx + nx / 2;
+            let region = lat.get(centre).zip(lon.get(centre))
+                .map_or(reference.region.as_str(), |(&lat, &lon)| reference.region_at(lat, lon));
+            // The loader uses file stamps, including at midnight and when checking
+            // an explicit GRIB. Only retrospective comparisons estimate echo time.
+            let field = comparison_observations::load_in_region(
                 reference,
+                region,
                 spec.name,
-                times.valid,
+                times.valid + product.age(),
                 args.reference_dir.as_deref(),
                 &cache,
                 args.reference_file.as_deref(),
                 args.offline,
             )?;
-            let actual = field.valid.format("%Y-%m-%d %H:%M:%SZ").to_string();
+            let observed = field.valid - product.age();
+            let actual = observed.format("%Y-%m-%d %H:%M:%SZ").to_string();
             let period = product
                 .accumulation_seconds
                 .map(|seconds| format!(" | {} h ending", seconds / 3600))
                 .unwrap_or_default();
             // The source file name stays in the receipt ("file", "origin");
             // in the subtitle an MRMS GRIB name overflowed a 1200 px panel.
-            let reference_kind = if product.raster.is_some() { "Analysis" } else { "Observed" };
+            let reference_kind = if product.estimated_age_seconds > 0 {
+                "Est. observed"
+            } else if product.raster.is_some() {
+                "Analysis"
+            } else {
+                "Observed"
+            };
             let subtitle = format!("{reference_kind} {actual}{period} | {}", product.message);
+            let file_clock = if product.estimated_age_seconds > 0 {
+                format!("\t{}\t{}", field.valid.to_rfc3339(), product.estimated_age_seconds)
+            } else {
+                String::new()
+            };
             println!(
-                "SOURCE\t{}\tobserved\t{}\t{}\t{}",
+                "SOURCE\t{}\tobserved\t{}\t{}\t{}{file_clock}",
                 reference.name,
-                field.valid.to_rfc3339(),
+                observed.to_rfc3339(),
                 spec.name,
                 field.origin
             );
-            let receipt = serde_json::json!({
+            let mut receipt = serde_json::json!({
                 "name": name, "label": reference.label, "kind": "observation",
-                "valid": field.valid.to_rfc3339(), "target_valid": times.valid.to_rfc3339(),
-                "offset_seconds": field.valid.timestamp() - times.valid.timestamp(),
+                "valid": observed.to_rfc3339(), "target_valid": times.valid.to_rfc3339(),
+                "offset_seconds": observed.timestamp() - times.valid.timestamp(),
                 "accumulation_seconds": product.accumulation_seconds,
                 "interval_start": product.accumulation_seconds.map(|seconds| (field.valid - chrono::Duration::seconds(i64::from(seconds))).to_rfc3339()),
                 "file": field.file_name, "origin": field.origin, "candidate": field.candidate,
@@ -3555,6 +3616,10 @@ fn resolve_references(
                 "no_coverage_source_cells": field.unobserved.iter().filter(|cell| **cell).count(),
                 "no_coverage_values": product.unobserved_values,
             });
+            if product.estimated_age_seconds > 0 {
+                receipt["file_valid"] = serde_json::json!(field.valid.to_rfc3339());
+                receipt["estimated_age_seconds"] = serde_json::json!(product.estimated_age_seconds);
+            }
             observed_coverage = Some(field.unobserved);
             (
                 reference.label.clone(),
@@ -3702,6 +3767,7 @@ fn render_reference_sheet(
             None
         };
         let mut images = draw_panels(PanelSet {
+            bounds: args.bounds,
             geometry: (lat, lon, projection, ny, nx),
             width: args.width,
             height: args.height,
@@ -3833,6 +3899,9 @@ fn render_reference_sheet(
             "run_count":run_overlays.as_ref().and_then(|marks|marks.value_layers.first()).map(|layer|layer.points.len()),
             "error_scale":run_overlays.as_ref().and_then(|marks|marks.value_layers.first()).and_then(|layer|layer.scale.as_ref()),
         })) });
+    if let Some(bounds) = args.bounds {
+        receipt["bounds"] = serde_json::json!(bounds);
+    }
     if let Some(theme) = &args.theme {
         receipt["presentation"] = serde_json::json!({ "theme": theme,
             "run_title": args.run_label, "run_source_subtitle": args.run_source_subtitle });
@@ -4744,6 +4813,51 @@ mod tests {
     }
 
     #[test]
+    fn alaska_radar_uses_its_own_mosaic_even_with_a_conus_cache_hit() {
+        let scratch = Scratch::new("regional-mrms");
+        let cache = scratch.0.join("reference-cache").join("noaa-mrms-pds");
+        let candidate = "MergedReflectivityQCComposite_00.50";
+        // Same names and valid time. Deliberately unreadable messages let
+        // us see exactly which files the offline decoder was offered.
+        for region in ["CONUS", "ALASKA"] {
+            let folder = cache.join(region).join(candidate).join("20261222");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("MRMS_{candidate}_20261222-180000.grib2")), b"invalid").unwrap();
+            std::fs::write(folder.join(format!("MRMS_{candidate}_20261222-180410.grib2")), b"invalid").unwrap();
+        }
+        let args = Args {
+            store_root: scratch.0.clone(), out_dir: scratch.0.clone(),
+            reference: "mrms".into(), products: vec!["refc".into()],
+            difference: DifferenceMode::Auto, reference_file: None,
+            reference_dir: None, reference_cache: None, offline: true,
+            cycle: None, layout: Layout::Nested, flat_dir: None, bounds: None, width: 480, height: 360,
+            source_label: String::new(), run_label: String::new(), run_source_subtitle: String::new(),
+            theme: None, context: vec![], inputs: vec![], fetch_reference: false,
+            forecast_hour: None, observations: None, stations: None, station_mode: String::new(),
+            panels: vec![], order: None, sheet_name: None, panel_grid: None, strip: None,
+        };
+        let spec = product_specs().into_iter().find(|spec| spec.name == "refc").unwrap();
+        let valid = at("2026-12-22T18:00:00Z");
+        let times = SheetTimes {run_init: valid, run_lead_seconds: 0, reference_cycle: valid, reference_lead: 0, valid};
+        let (ny, nx) = (320, 360);
+        let run = RunField {
+            variable: "refc".into(), units: "dBZ".into(), values: vec![0.; ny * nx],
+            selector_json: serde_json::to_value(FieldSelector::entire_atmosphere(CanonicalField::CompositeReflectivity)).unwrap(),
+        };
+        for (latitude, longitude, wanted, other) in [
+            (61.2, -149.9, "ALASKA", "CONUS"), (61.2, 210.1, "ALASKA", "CONUS"),
+            (41.6, -93.6, "CONUS", "ALASKA"),
+        ] {
+            let lat = vec![latitude; ny * nx];
+            let lon = vec![longitude; ny * nx];
+            let error = resolve_references(&args, &["mrms".into()], &[], &spec, times,
+                (&lat, &lon, None, ny, nx), ModelId::WrfGdex, &run).err().expect("invalid GRIB");
+            assert!(error.contains(wanted) && !error.contains(other), "{error}");
+            assert!(error.contains("20261222-180410") && !error.contains("20261222-180000"), "{error}");
+        }
+    }
+
+    #[test]
     fn a_flat_gallery_alias_of_the_output_keeps_the_completed_sheet() {
         let scratch = Scratch::new("self-copy");
         let alias_directory = scratch.0.join("alias");
@@ -4880,6 +4994,7 @@ mod tests {
             )
         });
         draw_panels(PanelSet {
+            bounds: None,
             geometry: (&lat, &lon, None, ny, nx),
             width: 480,
             height: 360,
@@ -4972,6 +5087,7 @@ mod tests {
         let text = || PanelText {title: "panel".into(), left: "left".into(), right: "right".into()};
         let pair = panels_of(&scratch.0.join("pair"), &style, &native, &native, false);
         let observed = draw_panels(PanelSet {
+            bounds: None,
             geometry: (&lat, &lon, None, ny, nx), width: 480, height: 360,
             slug: "test", style: &style, scratch: &scratch.0.join("triple"),
             run: text(), run_values: convert(), reference: text(), reference_values: convert(),
@@ -5016,6 +5132,7 @@ mod tests {
             .collect();
         let text = || PanelText {title: "panel".into(), left: "left".into(), right: "right".into()};
         let draw = |name: &str, coverage: Option<&[bool]>| draw_panels(PanelSet {
+            bounds: None,
             geometry: (&lat, &lon, None, ny, nx), width: 480, height: 360,
             slug: "test", style: &style, scratch: &scratch.0.join(name),
             run: text(), run_values: convert(), reference: text(), reference_values: convert(),
@@ -5101,6 +5218,7 @@ mod tests {
         assert_eq!(receipt["canonical_quantity"], "precipitation_accumulation");
         let title = || PanelText {title:"forecast".into(), left:"time".into(), right:String::new()};
         let panels = draw_panels(PanelSet {
+            bounds: None,
             geometry, width:480, height:360, slug:"hourly_accumulation", style:&style,
             scratch:&scratch.0.join("panels"), run:title(), run_values:vec![1.0;4],
             reference:title(), reference_values:vec![1.0;4], run_overlays:None,

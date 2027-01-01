@@ -1679,7 +1679,7 @@ def _history_series_identity(path: Path
     digest, lat min, lat max, lon min, lon max)``; it and the extent say
     whether two places share ground (:func:`_places_share_ground`).
     """
-    from gpuwm.io import ncdata as netCDF4
+    from gpuwm.io import ncdata as netCDF4, npfiles
 
     path = Path(path).resolve()
     try:
@@ -1703,10 +1703,10 @@ def _history_series_identity(path: Path
                  if name not in _PLACEMENT_ATTRIBUTES},
                 sort_keys=True, allow_nan=False).encode("utf-8"))
             nest.update(repr(sorted(dimensions)).encode("utf-8"))
-            digest = hashlib.sha256(json.dumps(metadata, sort_keys=True,
-                                               allow_nan=False).encode("utf-8"))
+            digest = npfiles.Sha256()
+            digest.update(json.dumps(metadata, sort_keys=True, allow_nan=False).encode("utf-8"))
             digest.update(repr(sorted(dimensions)).encode("utf-8"))
-            ground = hashlib.sha256()
+            ground = npfiles.Sha256()
             coordinates = {}
             from gpuwm.ingest import host_arrays
             plane = _model_plane_coordinates(dataset)
@@ -1731,7 +1731,7 @@ def _history_series_identity(path: Path
                 for hashed in (digest, ground):
                     hashed.update(name.encode("ascii"))
                     hashed.update(str(first.dtype).encode("ascii"))
-                    hashed.update(np.ascontiguousarray(first))
+                    hashed.update(first)
                 coordinates["XLAT" if name in ("XLAT", "PLANE_NORTH_KM") else "XLONG"] = first
             stamps =tuple(datetime.datetime.strptime(str(stamp), "%Y-%m-%d_%H:%M:%S")
                            for stamp in netCDF4.chartostring(dataset.variables["Times"][:]))

@@ -73,8 +73,8 @@ def kernel_source(strict=None):
     root = Path(__file__).resolve().parents[1] / "core" / "kernels"
     prefix = ""
     if strict:
-        prefix = (root / "glibc_flt32.cuh").read_text() + "\n#define GPUWM_NEXTGEN_RESERVOIR_STRICT 1\n"
-    return prefix + (root / "nextgen_reservoirs.cuh").read_text() + "\n" + (root / "nextgen_reservoirs.cu").read_text()
+        prefix = (root / "glibc_flt32.cuh").read_text(encoding="utf-8") + "\n#define GPUWM_NEXTGEN_RESERVOIR_STRICT 1\n"
+    return prefix + (root / "nextgen_reservoirs.cuh").read_text(encoding="utf-8") + "\n" + (root / "nextgen_reservoirs.cu").read_text(encoding="utf-8")
 
 
 def compilation_receipt(module, *, strict=None):

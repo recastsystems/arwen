@@ -131,6 +131,9 @@ class KernelText:
         self.text = "\n".join([self.name, *self.parts])
         self.inputs = [item.split()[-1] for item in given.get("in_params", "").split(",") if item.strip()]
 
+    def __call__(self, *arguments, **keywords):
+        """A function that builds its kernel and launches it at once (gpuwm.core.refl._morrison_dry_binary32): only the text counts here."""
+
     def made(self, source) -> bool:
         """Whether CuPy built ``source`` from this kernel: its entry is named for it and holds our code."""
         return bool(re.search(rf"\bvoid\s+{re.escape(self.name)}\s*\(", source)) and all(
@@ -760,6 +763,8 @@ def candidates():
             yield ["call", "core.kernels", "entry_source", unit, entry]
     yield ["call", "core.shinhong", "_shinhong481"]
     yield ["call", "core.shinhong_storm", "kernel", "wrf_481"]
+    for version in ("wrf_481", "wrf_480"):
+        yield ["call", "core.shinhong_storm", "one_pass_kernel", version]
     yield ["call", "ingest.lateral_bc", "_held_mass_heat_kernel"]
     for unit in _core("wrf_later").UNITS:       # the units as a later WRF release has them
         yield ["call", "core.wrf_later", "module", unit]
@@ -796,6 +801,7 @@ def candidates():
     yield ["call", "core.arwen_plus_advection", "_kernels", 0]
     for flag in (False, True):
         yield ["call", "core.arwen_plus_advection", "_mapped_momentum", 0, flag]
+        yield ["call", "core.arwen_plus_advection", "_mapped_momentum", 0, flag, 5]
         for grid in (*GRIDS, *NESTS):
             for phi in ((), (True,), (True, True)):
                 yield ["call", "core.arwen_plus_rk3_slow", "_moist_unit", 0, list(grid), flag, *phi]
@@ -880,6 +886,7 @@ def candidates():
     for path in sorted((ROOT / "gpuwm" / "ensemble").glob("*.py")):
         for name in sorted(set(re.findall(r"RawModule\(code=([A-Z_]+)\b", path.read_text(encoding="utf-8")))):
             yield ["constant", f"ensemble.{path.stem}", name]
+    yield ["constant", "ensemble.surface_recipe", "_SOURCE"]
     for unit in ("ice_accretion", "precip_type", "history_deflate"):
         yield ["file", unit]
     for part in ("columns", "radii", "fused"):
@@ -972,7 +979,9 @@ def elementwise_kernels():
                  ("core.physics", "_moist_prep_kernel"): [[list(names), base] for names in (
                      ("qv",), ("qv", "qc", "qr"), ("qv", "qc", "qr", "qi", "qs"), ("qv", "qc", "qr", "qi", "qs", "qg"),
                      ("qv", "qc", "qr", "qi", "qs", "qg", "qh")) for base in (False, True)], ("core.mynn_pbl_gpu", "_nonpositive"): [[]],
-                 ("core.mynn_pbl_gpu", "_nonfinite"): [[]], ("core.mynn_pbl_gpu", "_nonzero"): [[]]}
+                 ("core.mynn_pbl_gpu", "_nonfinite"): [[]], ("core.mynn_pbl_gpu", "_nonzero"): [[]],
+                 ("core.refl", "_morrison_dry_binary32"): [[*[None] * 10, [0, 0, 0], [0, 0, 0]]],
+                 ("ingest.real", "_invalid_amount"): [[]], ("ingest.real", "_receipt_counts"): [[]]}
     for (module, function), arguments in factories.items():
         for given in arguments:
             kernel = _factory(module, function, *given)

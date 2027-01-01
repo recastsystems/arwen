@@ -248,6 +248,7 @@ def test_exactly_the_ratified_templates_select_ruc_and_no_route_overrides_it():
                                 # column, offered beside the Thompson MYNN RUC
                                 # suite (3bc3e70a95).
                                 "tempo-mynn-mynn-ruc-rte-rrtmgp-v1",
+                                "nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1",
                                 *THOMPSON_MYNN_RUC_TEMPLATE_IDS]), (
         f"the RUC templates are {selecting}, which is not the ratified set.  "
         "An UNLISTED RUC row is the breakage: RUC's ingest produces nine "

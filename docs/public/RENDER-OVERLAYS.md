@@ -172,6 +172,9 @@ longitude in degrees.
 }
 ```
 
+`"in_look": true` beside them draws the lines and labels also in another look (`--look next`). It takes no points, rings or
+tables; without it a command with overlays draws the ordinary style.
+
 ### `lines`
 
 | Key | Default | Meaning |

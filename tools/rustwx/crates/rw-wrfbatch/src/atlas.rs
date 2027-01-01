@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use rustwx_atlas::data::{self, Data};
 use rustwx_atlas::door::{Door, wish};
 use rustwx_atlas::hold::{Hold, Shelf};
-use rustwx_atlas::draw::{Arrows, Cells, Field, Lines, Marks, Panel, Pool};
+use rustwx_atlas::draw::{Arrows, Cells, Field, Lines, Marks, Name, Panel, Pool, Trace};
 use rustwx_atlas::look::{self, Look, Scale};
 use rustwx_atlas::manner::{self, Manner};
 use rustwx_atlas::page::{self, Plan, Words};
@@ -29,13 +29,14 @@ pub const HELP: &str = "rw_wrfbatch --style NAME: every map in the style you cho
   stations     --points FILE puts the observations on the map, crossed out where refused; on a change, their distance from the first guess (--misfit analysis: from the analysis)
   the table    --fields FILE lists every variable of a file, the row that draws it, and a ready row for each that has none
                --field-table FILE takes the rows from that file (or only new ones); no rebuild. Without it: RUSTWX_FIELD_TABLE, fields.json beside the program, the copy built in
-  whole run    --when \"BIG|SMALL\" writes these two lines in place of the clock
+  whole run    --when \"BIG|SMALL\" writes these two lines in place of the clock; --since TIME: the clock says from when to when
+  a film       --film OUT.gif --pictures LIST.txt [--width N] [--tenths N]: the pictures of the list, one a line, as one film
   where        --bounds W,E,S,N | --center LAT,LON --miles N | --globe LAT,LON | --world [LON]
   words        --title TEXT --model TEXT --init TIME --kind TEXT --note TEXT
-  look         --ground light|dark --view smooth|cells --colors plain|safe (safe: no red against green) --bar LOW,HIGH --words (plain words under the bar, for a phone)
-  over it      --lines \"VAR,STEP,EVERY\" --wind U,V --radar NAME --circle LON,LAT,MILES --track LON,LAT/LON,LAT --station LON,LAT,TEXT
+  look         --terrain NAME (heights in metres in the same file: the hills of the map) --ground light|dark --view smooth|cells --colors plain|safe (safe: no red against green) --bar LOW,HIGH --words (plain words under the bar, for a phone)
+  over it      --lines \"VAR,STEP,EVERY\" --wind U,V --radar NAME --circle LON,LAT,MILES --track LON,LAT/LON,LAT --station LON,LAT,TEXT --overlays FILE.json (its lines and labels)
   loop         --times FROM/TO/MINUTES (with {time} and {nearest} in file names); frames 0000.png on in --out-dir
-  output       --out FILE.png | --out-dir DIR --width N --height N --ground-pack DIR
+  output       --out FILE.png | --out-dir DIR --width N --height N|auto (auto: as high as the map needs) --ground-pack DIR
 Other doors (model files, the product list) take --style NAME [--ground light|dark] [--view cells] [--colors safe] with their own options.";
 
 #[derive(Clone, Default)]
@@ -45,7 +46,7 @@ struct Args {
     panels: Vec<Source>, valid: Option<DateTime<Utc>>, bounds: Option<[f64; 4]>, center: Option<(f64, f64)>, miles: f64, globe: Option<(f64, f64)>, world: Option<f64>,
     title: Option<String>, model: String, init: Option<DateTime<Utc>>, kind: String, note: String, dark: Option<bool>, cells: Option<bool>, bar: Option<(f32, f32)>, words: bool, when: Option<(String, String)>,
     lines: Option<(String, f32, i64)>, wind: Option<(String, String)>, radar: Option<String>, circle: Option<(f64, f64, f64)>, track: Vec<(f64, f64)>, stations: Vec<(f64, f64, String)>,
-    times: Vec<DateTime<Utc>>, out: Option<PathBuf>, out_dir: PathBuf, width: usize, height: usize, pack: Option<PathBuf>, rest: Vec<String>, manner: Manner, list: Option<PathBuf>, misfit_after: bool, safe: bool,
+    times: Vec<DateTime<Utc>>, out: Option<PathBuf>, out_dir: PathBuf, width: usize, height: usize, pack: Option<PathBuf>, rest: Vec<String>, manner: Manner, list: Option<PathBuf>, misfit_after: bool, safe: bool, over: (Vec<Trace>, Vec<Name>), since: Option<DateTime<Utc>>, shaped: bool, terrain: String,
 }
 fn numbers(v: &str, n: usize) -> Result<Vec<f64>, String> {
     let q: Vec<f64> = v.split(',').map(|p| p.trim().parse::<f64>().map_err(|_| format!("{v:?}: {p:?} is not a number"))).collect::<Result<_, _>>()?;
@@ -81,6 +82,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--from" => plain.from = Some(moment(&v)?),
             "--max-from" => plain.max_from = Some(moment(&v)?),
             "--valid" => a.valid = Some(moment(&v)?),
+            "--since" => a.since = Some(moment(&v)?),
             "--bounds" => { let q = numbers(&v, 4)?; a.bounds = Some([q[0], q[1], q[2], q[3]]) }
             "--center" => { let q = numbers(&v, 2)?; a.center = Some((q[0], q[1])) }
             "--miles" => a.miles = numbers(&v, 1)?[0],
@@ -96,6 +98,7 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
             "--when" => { let p = v.split_once('|').ok_or("--when takes BIG|SMALL")?; a.when = Some((p.0.trim().into(), p.1.trim().into())) }
             "--wind" => { let p = two(&v, &k)?; a.wind = Some((p.0.into(), p.1.into())) }
             "--radar" => a.radar = Some(v),
+            "--overlays" => a.over = over(&rustwx_products::geographic_overlays::MapOverlays::load(Path::new(&v)).map_err(|e| e.to_string())?),
             "--circle" => { let q = numbers(&v, 3)?; a.circle = Some((q[0], q[1], q[2])) }
             "--track" => for p in v.split('/') { let q = numbers(p, 2)?; a.track.push((q[0], q[1])) },
             "--station" => { let p: Vec<&str> = v.splitn(3, ',').collect(); if p.len() != 3 { return Err("--station takes LON,LAT,TEXT".into()) } a.stations.push((numbers(p[0], 1)?[0], numbers(p[1], 1)?[0], p[2].into())) }
@@ -107,7 +110,8 @@ fn parse(argv: Vec<String>) -> Result<Args, String> {
                 while t <= end { a.times.push(t); t += Duration::minutes(step as i64) }
             }
             "--out" => a.out = Some(v.into()), "--out-dir" => a.out_dir = v.into(), "--ground-pack" => a.pack = Some(v.into()),
-            "--width" => a.width = numbers(&v, 1)?[0] as usize, "--height" => a.height = numbers(&v, 1)?[0] as usize,
+            "--terrain" => a.terrain = v,
+            "--width" => a.width = numbers(&v, 1)?[0] as usize, "--height" => { a.shaped = v == "auto"; if !a.shaped { a.height = numbers(&v, 1)?[0] as usize } }
             _ => { a.rest.push(k); a.rest.push(v) }
         }
     }
@@ -127,7 +131,7 @@ fn safe(v: &str) -> Result<bool, String> { match v { "safe" => Ok(true), "plain"
 fn view(v: &str) -> Result<bool, String> { match v { "cells" => Ok(true), "smooth" => Ok(false), _ => Err(format!("--view is smooth or cells, not {v}")) } }
 
 enum Place { Field(fields::Place), Scan(data::Polar) }
-struct Read { place: Place, values: Vec<f32>, look: Look, title: String, time: Option<DateTime<Utc>>, init: Option<DateTime<Utc>>, wind: Option<(Vec<f32>, Vec<f32>)>, lines: Option<Vec<f32>>, dots: Vec<(f64, f64, f32, bool)>, note: String, source: String, said: Vec<String> }
+struct Read { place: Place, values: Vec<f32>, look: Look, title: String, time: Option<DateTime<Utc>>, init: Option<DateTime<Utc>>, wind: Option<(Vec<f32>, Vec<f32>)>, lines: Option<Vec<f32>>, ground: Option<Vec<f32>>, dots: Vec<(f64, f64, f32, bool)>, note: String, source: String, said: Vec<String> }
 
 /// The file of a loop's moment: `{time}` is its own stamp, `{nearest}` the stamp nearest to it in that folder, not more than ten minutes away.
 fn at_time(file: &str, t: Option<DateTime<Utc>>) -> Result<String, String> {
@@ -155,7 +159,7 @@ fn read(s: &Source, a: &Args, valid: Option<DateTime<Utc>>) -> Result<Read, Stri
         let (row, name) = match l.field { data::Field::Echo => ("base_reflectivity", "Reflectivity"), data::Field::Velocity => ("velocity", "Radial Velocity"), data::Field::DropShape => ("zdr", "Differential Reflectivity"), data::Field::Alike => ("correlation", "Correlation Coefficient"), data::Field::RainRate => ("kdp", "Specific Differential Phase"), data::Field::Hail => return Err("a scan has no hail size".into()) };
         let look = look::look(row)?;
         let title = Look { title: name.into(), ..look.clone() }.named(&format!("{tilt}°"), &[]);
-        return Ok(Read { place: Place::Scan(p), values: Vec::new(), look, title, time, init: None, wind: None, lines: None, dots: Vec::new(), note: String::new(), source: String::new(), said: Vec::new() });
+        return Ok(Read { place: Place::Scan(p), values: Vec::new(), look, title, time, init: None, wind: None, lines: None, ground: None, dots: Vec::new(), note: String::new(), source: String::new(), said: Vec::new() });
     }
     let t = table()?;
     let book = Book::open(path, &s.mesh, valid)?;
@@ -170,6 +174,7 @@ fn read(s: &Source, a: &Args, valid: Option<DateTime<Utc>>) -> Result<Read, Stri
     };
     let wind = match &a.wind { Some((u, v)) => Some((part(u)?, part(v)?)), None => None };
     let lines = match &a.lines { Some((n, ..)) => Some(part(n)?), None => None };
+    let ground = if a.terrain.is_empty() { None } else { Some(part(&a.terrain)?) };
     let mut said = vec![got.said.clone()];
     let (mut dots, mut note) = (Vec::new(), String::new());
     if let Some(s) = fields::same_everywhere(&got.values, &got.look) { said.push(format!("  {s}: was {} filled in this run?", got.look.products[0])); note = s }
@@ -178,7 +183,7 @@ fn read(s: &Source, a: &Args, valid: Option<DateTime<Utc>>) -> Result<Read, Stri
         dots = list.into_iter().map(|p| (p.lon, p.lat, p.value, p.used)).collect();
         (note, _) = (words, said.push(counts));
     }
-    Ok(Read { source: book.source(), time: book.time, init: book.init, place: Place::Field(got.place), values: got.values, look: got.look, title: got.title, wind, lines, dots, note, said })
+    Ok(Read { source: book.source(), time: book.time, init: book.init, place: Place::Field(got.place), values: got.values, look: got.look, title: got.title, wind, lines, ground, dots, note, said })
 }
 fn extent(p: &Place) -> [f64; 4] {
     match p {
@@ -211,7 +216,12 @@ fn picture(a: &Args, door: &Door, held: &Held, valid: Option<DateTime<Utc>>, out
     names.dedup();
     if names.len() > 1 { for (c, r) in captions.iter_mut().zip(&reads) { if c.is_empty() { *c = r.title.clone() } } }
     let title = a.title.clone().unwrap_or_else(|| names.join(", "));
-    let plan = Plan::sized(a.width, a.height, reads.len(), captions.iter().any(|c| !c.is_empty()), shared, a.words, a.manner.size)?;
+    let aspect = {
+        let b = match (a.bounds, a.center) { (Some(b), _) => b, (None, Some(_)) => [0.0, 1.0, 0.0, 1.0], _ => extent(&reads[0].place) };
+        (b[3] - b[2]) / ((b[1] - b[0]) * ((b[2] + b[3]) * 0.5).to_radians().cos().max(0.05))
+    };
+    let plan = if a.shaped && a.globe.is_none() && a.world.is_none() && aspect.is_finite() && aspect > 0.0 { Plan::row(a.width, aspect, reads.len(), a.words, a.manner.size)? }
+        else { Plan::sized(a.width, a.height, reads.len(), captions.iter().any(|c| !c.is_empty()), shared, a.words, a.manner.size)? };
     let [_, _, w, h] = plan.maps[0];
     let (proj, bounds) = if let Some((lat0, lon0)) = a.globe { (Projection::Globe { lat0, lon0 }, [-180.0, 180.0, -90.0, 90.0]) }
         else if let Some(lon0) = a.world { (Projection::EqualEarth { lon0 }, [lon0 - 180.0, lon0 + 180.0, -90.0, 90.0]) }
@@ -223,6 +233,10 @@ fn picture(a: &Args, door: &Door, held: &Held, valid: Option<DateTime<Utc>>, out
             };
             (Projection::for_bounds(b), b)
         };
+    // The run's own hills, as under its maps.
+    for r in &mut reads {
+        if let (Some(metres), Place::Field(fields::Place::Rows { nx, ny, lat, lon })) = (r.ground.take(), &r.place) { rustwx_render::atlas_hook::Painter::terrain(door, *nx, *ny, lat, lon, metres) }
+    }
     let scenes: Vec<Arc<Scene>> = plan.maps.iter().zip(&reads).map(|(m, r)| door.scene(proj, bounds, m[2].min(w), m[3].min(h), plan.u, dark, wish(&r.look))).collect::<Result<_, _>>()?;
     let t2 = Instant::now();
     let scales: Vec<Scale> = reads.iter().map(|r| Scale::new(&r.look)).collect::<Result<_, _>>()?;
@@ -236,7 +250,7 @@ fn picture(a: &Args, door: &Door, held: &Held, valid: Option<DateTime<Utc>>, out
     for (k, r) in reads.iter().enumerate() {
         let marks = Marks {
             radar: match (&r.place, &a.radar) { (Place::Scan(p), n) => Some((p.lon, p.lat, n.clone().unwrap_or_else(|| p.id.clone()))), _ => None },
-            circle: a.circle, track: a.track.clone(), stations: a.stations.clone(), dots: r.dots.clone(),
+            circle: a.circle, track: a.track.clone(), stations: a.stations.clone(), dots: r.dots.clone(), traces: a.over.0.clone(), names: a.over.1.clone(),
         };
         let field = match (&r.place, &grids[k], &placed[k]) {
             (Place::Scan(p), ..) => Field::Scan(p),
@@ -254,7 +268,7 @@ fn picture(a: &Args, door: &Door, held: &Held, valid: Option<DateTime<Utc>>, out
     // Model, start and forecast hour; a file's own source where no model is named.
     let run = run_line(if a.model.is_empty() && reads.len() == 1 { &reads[0].source } else { &a.model }, a.init.or(reads[0].init), when, &a.kind);
     let note = std::iter::once(a.note.clone()).chain(reads.iter().map(|r| r.note.clone()).take(1)).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(". ");
-    let words = Words { title, run, valid: when.timestamp(), note, captions, bar: a.bar, when: a.when.clone() };
+    let words = Words { title, run, valid: when.timestamp(), note, captions, bar: a.bar, when: a.when.clone(), since: a.since.map(|t| t.timestamp()) };
     let sc: Vec<&Scene> = scenes.iter().map(|s| &**s).collect();
     let (img, seen) = page::compose(&plan, &words, &sc, &panels);
     let t3 = Instant::now();
@@ -296,7 +310,8 @@ fn run() -> Result<(), String> {
     let t = table()?;
     if let Some(f) = &a.list { return fields::list(t, f, a.panels.first().map_or("", |p| &p.mesh)) }
     let held = Held::default();
-    let door = Door::new(rustwx_atlas::Assets::find(a.pack.clone())?, a.manner, a.dark, a.cells);
+    let mut door = Door::new(rustwx_atlas::Assets::find(a.pack.clone())?, a.manner, a.dark, a.cells);
+    of_a_storm(&mut door);
     if a.times.is_empty() {
         let out = a.out.clone().unwrap_or_else(|| a.out_dir.join("atlas.png"));
         return picture(&a, &door, &held, a.valid, &out, false);
@@ -314,6 +329,7 @@ fn run() -> Result<(), String> {
 pub fn door() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |k: &str| args.iter().any(|a| a == k);
+    if asked().is_some() && has("--film") { return Some(film(&args)) }
     // The ensemble door has a --fields of its own.
     if args.first().is_some_and(|a| a == "--fields") || has("--fields") && has("--field-table") { return Some(main()) }
     if let Some(name) = word(&args).filter(|n| n.0 != "present" && manner::manner(&n.0).is_none()) {
@@ -330,6 +346,16 @@ fn word(args: &[String]) -> Option<(String, String)> {
     let v = args.iter().skip_while(|a| *a != "--look" && *a != "--style").nth(1)?;
     let (name, only) = v.split_once(':').unwrap_or((v, ""));
     Some((name.to_owned(), only.to_owned()))
+}
+fn film(args: &[String]) -> ExitCode {
+    let after = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1].as_str());
+    let made = || -> Result<(usize, u64), String> {
+        let (out, list) = after("--film").zip(after("--pictures")).ok_or("--film OUT.gif needs --pictures LIST.txt")?;
+        let pictures: Vec<String> = std::fs::read_to_string(list).map_err(|e| format!("{list}: {e}"))?.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let whole = |k: &str, or: u32| after(k).map_or(Ok(or), |v| v.parse().map_err(|_| format!("{k} takes a whole number, not {v}")));
+        crate::film::write(Path::new(out), &pictures, whole("--width", 0)?, whole("--tenths", 2)?.clamp(1, 100) as u16)
+    };
+    match made() { Ok((n, b)) => { println!("FILM {n} pictures {b} bytes"); ExitCode::SUCCESS } Err(e) => { eprintln!("{e}"); ExitCode::from(2) } }
 }
 pub fn main() -> ExitCode {
     match run() { Ok(()) => ExitCode::SUCCESS, Err(e) => { eprintln!("{e}"); ExitCode::from(2) } }
@@ -366,6 +392,14 @@ pub fn again() -> Option<ExitCode> {
     };
     Some(start().unwrap_or_else(|e| { eprintln!("{e}"); ExitCode::from(2) }))
 }
+/// Maps of a hunt have the storm's name in place of the model's, the towns this program knows and words for where they are.
+fn of_a_storm(door: &mut Door) {
+    door.run = std::env::var("RUSTWX_LOOK_RUN").ok().filter(|n| !n.trim().is_empty());
+    if door.run.is_some() {
+        door.towns = rw_storms::sum::words::all().map(|(name, lat, lon, people)| rustwx_render::relief::pack::Place { lon, lat, people, zone: String::new(), name: name.to_owned() }).collect();
+        door.whereabouts = Some(rw_storms::sum::words::place);
+    }
+}
 /// Put the style behind the save path when the environment names it.
 pub fn install() -> Result<(), String> {
     let manner = match std::env::var("RUSTWX_STYLE").as_deref() {
@@ -374,7 +408,14 @@ pub fn install() -> Result<(), String> {
     };
     let dark = std::env::var("RUSTWX_ATLAS_GROUND").ok().map(|v| ground(&v)).transpose()?;
     let cells = std::env::var("RUSTWX_ATLAS_VIEW").ok().map(|v| view(&v)).transpose()?;
+    // A page of another width than the style's own, its height still from the region; small pages with larger letters.
+    let mut manner = manner;
+    if let Some(w) = std::env::var("RUSTWX_LOOK_WIDTH").ok().and_then(|w| w.parse::<usize>().ok()).filter(|w| (400..=8192).contains(w)) {
+        manner.page = (w, w * manner.page.1 / manner.page.0);
+        if w < 1400 { manner.size *= 1.2 }
+    }
     let mut door = Door::new(rustwx_atlas::Assets::find(None)?, manner, dark, cells);
+    of_a_storm(&mut door);
     door.only = std::env::var("RUSTWX_LOOK_ONLY").unwrap_or_default().split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect();
     // The quick set has names of its own for the products of the look.
     let quick = std::env::args().nth(1).is_some_and(|a| a == "--quick") || std::env::current_exe().is_ok_and(|p| p.file_stem().is_some_and(|n| n == "rw_quick"));
@@ -384,6 +425,9 @@ pub fn install() -> Result<(), String> {
     door.safe = std::env::var("RUSTWX_ATLAS_COLORS").ok().map(|v| safe(&v)).transpose()?.unwrap_or(false);
     door.hold = Hold::on(Box::new(RunShelf(std::env::var_os(plot_design::SCALE_HOLD_ENV).filter(|v| !v.is_empty()).map(PathBuf::from))));
     (door.plain, door.none) = own_scales(&std::env::args().skip(1).collect::<Vec<_>>(), |n| std::env::var(n).unwrap_or_default());
+    if let Some(o) = drawn_in_the_look(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        (door.traces, door.names) = over(&o);
+    }
     if door.none { eprintln!("look: overlays are drawn on the ordinary maps; all maps of this command keep the ordinary style") }
     else if !door.plain.is_empty() { eprintln!("look: with a scale of your own the ordinary style is kept for {}", door.plain.join(", ")) }
     rustwx_render::atlas_hook::install(Box::new(door))
@@ -409,8 +453,19 @@ fn own_scales(args: &[String], env: impl Fn(&str) -> String) -> (Vec<String>, bo
     for n in ["RUSTWX_RANGES", "RUSTWX_LADDERS", plot_design::SCALES_ENV] { set.extend(env(n).split(';').map(str::to_owned)) }
     let mut names: Vec<String> = set.iter().filter_map(|s| s.split_once('=')).map(|s| s.0.trim().replace("var:", "var_")).filter(|s| !s.is_empty()).collect();
     names.sort(); names.dedup();
-    let all = names.iter().any(|n| n == "all") || !after("--overlays").is_empty();
+    let all = names.iter().any(|n| n == "all") || (!after("--overlays").is_empty() && drawn_in_the_look(args).is_none());
     (names, all)
+}
+/// Lines and labels of an overlay file as marks of a map.
+fn over(o: &rustwx_products::geographic_overlays::MapOverlays) -> (Vec<Trace>, Vec<Name>) {
+    let paint = |c: &str| { let c = rustwx_products::geographic_overlays::parse_color(c); [f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0] };
+    (o.lines.iter().map(|l| Trace { points: l.points.iter().map(|p| (p.1, p.0)).collect(), closed: l.closed, width: l.width as f32, color: paint(&l.color) }).collect(),
+        o.labels.iter().map(|l| Name { lon: l.lon, lat: l.lat, text: l.text.clone(), size: l.size.unwrap_or(1.0) as f32, color: paint(l.color.as_deref().unwrap_or("#101418")) }).collect())
+}
+/// The overlays of this command where they ask to be drawn in the look and hold only what it can draw.
+fn drawn_in_the_look(args: &[String]) -> Option<rustwx_products::geographic_overlays::MapOverlays> {
+    let file = args.windows(2).find(|w| w[0] == "--overlays").map(|w| w[1].clone()).or_else(|| args.iter().find_map(|a| a.strip_prefix("--overlays=").map(str::to_owned)))?;
+    rustwx_products::geographic_overlays::MapOverlays::load(Path::new(&file)).ok().filter(|o| o.for_a_look())
 }
 #[cfg(test)]
 mod tests {

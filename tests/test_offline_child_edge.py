@@ -111,6 +111,32 @@ def test_wet_and_dry_receipt_and_warning(capsys):
         assert actual.intervals[0].fields["qnn"] is b.intervals[0].fields["qnn"]
 
 
+@pytest.mark.parametrize("strict,exact,choice,limited", [
+    (False, False, "model", True), (True, False, "model", False),
+    (False, True, "model", False), (False, False, "forcing", False),
+])
+def test_child_advects_condensate_without_losing_parent_fields(monkeypatch, strict, exact, choice, limited):
+    from gpuwm import numerics, wrf_exact
+    from gpuwm.offline_child import serve_child_edge
+
+    cfg = _cfg(mp=900)
+    cfg.lbc_outflow = choice
+    monkeypatch.setattr(wrf_exact, "ENABLED", exact)
+    monkeypatch.setattr(numerics, "is_strict", lambda: strict)
+    water = "qr nr qi ni qc nc qg ng volg qs"
+    raw = _edge(water + " qv nwfa nifa", 900)
+    served, report = serve_child_edge(raw, cfg, 900)
+    expected = frozenset(water.split()) if limited else frozenset()
+    assert frozenset(report.get("advection_only", ())) == expected
+    assert served.advected_condensate == expected
+    assert not raw.advected_condensate
+    assert served.intervals[0] is raw.intervals[0]
+    # A streamed archive computes its receipt when it builds its tables.
+    ready, _ = serve_child_edge(raw, cfg, 900, prepared_report={"near_zero": []})
+    assert ready.advected_condensate == expected
+    assert ready.intervals is raw.intervals
+
+
 def test_hourly_2250_matches_existing_ring_byte_for_byte():
     from gpuwm.offline_child import serve_child_edge
 

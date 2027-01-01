@@ -93,7 +93,16 @@ pub struct Marks {
     pub stations: Vec<(f64, f64, String)>,
     /// Observations: longitude, latitude, value in the unit of the map, and whether it was used.
     pub dots: Vec<(f64, f64, f32, bool)>,
+    /// Lines given from outside, such as the path of a storm or the frame of a nest, and names on the map.
+    pub traces: Vec<Trace>,
+    pub names: Vec<Name>,
 }
+/// A line through longitude and latitude, `width` pixels wide on a page of 1050.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trace { pub points: Vec<(f64, f64)>, pub closed: bool, pub width: f32, pub color: Rgb }
+/// A name with its middle at longitude and latitude, `size` times as large as a town's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Name { pub lon: f64, pub lat: f64, pub text: String, pub size: f32, pub color: Rgb }
 pub struct Panel<'a> {
     pub field: Field<'a>,
     pub look: &'a Look,
@@ -259,13 +268,15 @@ fn contour(scene: &Scene, l: &Lines, rgb: &mut [Rgb], labels: &mut Vec<Label>, u
             let faint = if step > 0.0 { smooth(2.4 * u, 4.6 * u, step / g) } else { 1.0 };
             if faint <= 0.0 { continue }
             let half = l.width * u * if heavy && l.every > 1 { 0.75 } else { 0.5 };
-            if d > half + 2.4 * u { continue }
-            let r = (half + 2.0 * u).ceil() as usize;
+            if d > half + if l.width > 3.0 { 3.2 } else { 2.4 } * u { continue }
+            let r = (half + if l.width > 3.0 { 2.8 } else { 2.0 } * u).ceil() as usize;
             let (x0, x1, y0, y1) = (x.saturating_sub(r), (x + r).min(w - 1), y.saturating_sub(r), (y + r).min(h - 1));
             let (mut below, mut above) = (false, false);
             for (a, b) in [(x0, y), (x1, y), (x, y0), (x, y1), (x0, y0), (x1, y1), (x0, y1), (x1, y0)] { let t = v[b * w + a]; below |= t < level; above |= t >= level }
             if !(below && above) { continue }
-            let case = (half + 1.5 * u + 0.5 - d).clamp(0.0, 1.0) * 0.38 * faint;
+            // A line of more than 3 pixels wants a white edge that shows.
+            let (edge, most) = if l.width > 3.0 { (2.2, 0.95) } else { (1.5, 0.38) };
+            let case = (half + edge * u + 0.5 - d).clamp(0.0, 1.0) * most * faint;
             row[x] = mix(row[x], scene.theme.halo, case);
             row[x] = mix(row[x], l.color, (half + 0.5 - d).clamp(0.0, 1.0) * faint);
         }
@@ -385,6 +396,25 @@ pub fn write(img: &mut RgbaImage, ox: usize, oy: usize, scene: &Scene, panel: &P
         stroke(img, &l, 5.0 * u, t.halo, 0.6);
         stroke(img, &l, 2.0 * u, t.ink, 0.9);
         for p in &track { letters::spot(img, fx + p.0, fy + p.1, 2.4 * u, 1.4 * u, t.ink, t.halo) }
+    }
+    for t_ in &panel.marks.traces {
+        // A line that leaves the map is cut where it leaves.
+        let mut parts: Vec<Vec<(f32, f32)>> = vec![Vec::new()];
+        let first = t_.points.first().copied().filter(|_| t_.closed);
+        for p in t_.points.iter().copied().chain(first) {
+            match scene.view.place(p.0, p.1) { Some(q) => { let n = parts.len() - 1; parts[n].push((q.0 as f32, q.1 as f32)) } None => parts.push(Vec::new()) }
+        }
+        parts.retain(|p| p.len() > 1);
+        stroke(img, &parts, (t_.width + 2.6) * u, t.halo, 0.75);
+        stroke(img, &parts, t_.width * u, t_.color, 1.0);
+    }
+    for n in &panel.marks.names {
+        let Some((x, y)) = scene.px(n.lon, n.lat) else { continue };
+        let px = 21.0 * u * n.size;
+        let (w, h) = (letters::width(&n.text, px, true), px);
+        let (x, y) = ((x - w * 0.5).clamp(4.0 * u, (scene.view.w as f32 - w - 4.0 * u).max(4.0 * u)), (y - h * 0.5).clamp(4.0 * u, (scene.view.h as f32 - h - 4.0 * u).max(4.0 * u)));
+        letters::put(img, &n.text, fx + x, fy + y, px, true, n.color, halo(3.2 * n.size));
+        room.taken.push(Box2 { x: x - 3.0 * u, y: y - 3.0 * u, w: w + 6.0 * u, h: h + 8.0 * u });
     }
     if let Some((lon, lat, miles)) = panel.marks.circle {
         if let Some((x, y)) = scene.px(lon, lat) {

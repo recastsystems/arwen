@@ -206,16 +206,29 @@ pub unsafe extern "C" fn gpuwm_wps_intermediate_read(
     .unwrap_or(ERR_PANIC)
 }
 
-/// One target point of the global-capable bilinear operator.
-///
-/// Statement order is deliberate and essential: it mirrors the NumPy
-/// expression the aerosol reference was oracled with, term by term, so the
-/// two agree to the last bit rather than "closely".
+/// The source grid and target coordinates are shared by every month
+/// and vertical level of a field. The second row is one stride away.
+struct CyclicDonors {
+    left: usize,
+    right: usize,
+    weights: [f64; 4],
+}
+
+impl CyclicDonors {
+    #[inline]
+    fn apply(&self, plane: &[f32], stride: usize) -> f32 {
+        // Keep the oracle's summation order with a single round to FP32.
+        let [w00, w01, w10, w11] = self.weights;
+        (f64::from(plane[self.left]) * w00
+            + f64::from(plane[self.right]) * w01
+            + f64::from(plane[self.left + stride]) * w10
+            + f64::from(plane[self.right + stride]) * w11) as f32
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn cyclic_bilinear_point(
-    source: &[f32],
-    lead: usize,
+fn cyclic_donors(
     target_lat: f64,
     target_lon: f64,
     nlat: usize,
@@ -225,7 +238,7 @@ fn cyclic_bilinear_point(
     lon0: f64,
     dlon: f64,
     cyclic_x: bool,
-) -> Result<f32, i32> {
+) -> Result<CyclicDonors, i32> {
     if !target_lat.is_finite() || !target_lon.is_finite() {
         return Err(ERR_TARGET_OFF_GRID);
     }
@@ -265,10 +278,11 @@ fn cyclic_bilinear_point(
     let w01 = fx * (1.0 - fy);
     let w10 = (1.0 - fx) * fy;
     let w11 = fx * fy;
-    let plane = lead * nlat * nlon;
-    let at = |j: usize, i: usize| f64::from(source[plane + j * nlon + i]);
-    let value = at(y0, x0) * w00 + at(y0, x1) * w01 + at(y0 + 1, x0) * w10 + at(y0 + 1, x1) * w11;
-    Ok(value as f32)
+    Ok(CyclicDonors {
+        left: y0 * nlon + x0,
+        right: y0 * nlon + x1,
+        weights: [w00, w01, w10, w11],
+    })
 }
 
 /// Bilinear interpolation from a regular lat/lon source that may be
@@ -344,14 +358,18 @@ pub unsafe extern "C" fn gpuwm_regular_cyclic_bilinear_f32(
                 let error = &error;
                 handles.push(scope.spawn(move || {
                     let output_ptr = output_address as *mut f32;
-                    for target_index in start..stop {
+                    // 12 KiB of donors per worker on a 64-bit host. Walk
+                    // contiguous output runs instead of cycling through
+                    // hundreds of separate pages at each grid point.
+                    const TILE: usize = 256;
+                    let mut donors = Vec::with_capacity(TILE.min(stop - start));
+                    for first in (start..stop).step_by(TILE) {
                         if error.load(Ordering::Relaxed) != OK {
                             break;
                         }
-                        for lead in 0..nlead {
-                            match cyclic_bilinear_point(
-                                source_slice,
-                                lead,
+                        donors.clear();
+                        for target_index in first..stop.min(first + TILE) {
+                            match cyclic_donors(
                                 lat_slice[target_index],
                                 lon_slice[target_index],
                                 source_ny,
@@ -362,9 +380,7 @@ pub unsafe extern "C" fn gpuwm_regular_cyclic_bilinear_f32(
                                 dlon,
                                 cyclic_x,
                             ) {
-                                Ok(value) => unsafe {
-                                    *output_ptr.add(lead * ntarget + target_index) = value;
-                                },
+                                Ok(point) => donors.push(point),
                                 Err(code) => {
                                     error
                                         .compare_exchange(
@@ -374,7 +390,21 @@ pub unsafe extern "C" fn gpuwm_regular_cyclic_bilinear_f32(
                                             Ordering::Relaxed,
                                         )
                                         .ok();
-                                    break;
+                                    return;
+                                }
+                            }
+                        }
+                        for (lead, plane) in
+                            source_slice.chunks_exact(source_ny * source_nx).enumerate()
+                        {
+                            // Each worker owns its target range on every plane.
+                            // The caller may supply uninitialized output.
+                            let offset = lead * ntarget + first;
+                            for (i, point) in donors.iter().enumerate() {
+                                unsafe {
+                                    output_ptr
+                                        .add(offset + i)
+                                        .write(point.apply(plane, source_nx));
                                 }
                             }
                         }
@@ -395,6 +425,53 @@ pub unsafe extern "C" fn gpuwm_regular_cyclic_bilinear_f32(
         }
     }))
     .unwrap_or(ERR_PANIC)
+}
+
+#[cfg(test)]
+mod cyclic_tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_levels_share_donors_across_tiles_and_worker_tails() {
+        const N: usize = 1601;
+        const LEVELS: usize = 7;
+        let source: Vec<f32> = (0..LEVELS * 12).map(|v| v as f32).collect();
+        let lat: Vec<f64> = (0..N).map(|i| 1.0 - (i % 5) as f64 * 0.5).collect();
+        let lon: Vec<f64> = (0..N).map(|i| (i % 8) as f64 * 45.0 - 45.0).collect();
+        // Unit spacing southwards, and 90 degrees eastwards. At -45
+        // degrees the source columns are 3 and 0, including the last row.
+        for workers in [1, 3] {
+            let mut output = vec![f32::NAN; LEVELS * N];
+            let run = |targets: &[f64], out: &mut [f32]| unsafe {
+                gpuwm_regular_cyclic_bilinear_f32(
+                    source.as_ptr(),
+                    targets.as_ptr(),
+                    lon.as_ptr(),
+                    out.as_mut_ptr(),
+                    LEVELS,
+                    3,
+                    4,
+                    N,
+                    1.0,
+                    -1.0,
+                    0.0,
+                    90.0,
+                    workers,
+                )
+            };
+            assert_eq!(run(&lat, &mut output), OK);
+            for (lead, row) in output.chunks_exact(N).enumerate() {
+                for (i, &value) in row.iter().enumerate() {
+                    let x = if i % 8 == 0 { 1.5 } else { lon[i] / 90.0 };
+                    let expected = (lead * 12) as f64 + (1.0 - lat[i]) * 4.0 + x;
+                    assert_eq!(value.to_bits(), (expected as f32).to_bits());
+                }
+            }
+            let mut bad_lat = lat.clone();
+            bad_lat[N - 1] = -1.001;
+            assert_eq!(run(&bad_lat, &mut output), ERR_TARGET_OFF_GRID);
+        }
+    }
 }
 
 #[cfg(test)]

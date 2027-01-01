@@ -8,6 +8,11 @@
   "NVIDIA GeForce RTX 5090": "gpu-receipt-sm120.json",
   "NVIDIA H100 80GB HBM3": "gpu-receipt-h100.json"
  },
+ "compilers": {
+  "13.4": {
+   "8.9": "gpu-receipt-sm89-nvrtc13.4.json"
+  }
+ },
  "schema_version": 1,
  "uncertified_stale": {
   "gpu-receipt-h100.json": {

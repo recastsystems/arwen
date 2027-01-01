@@ -13,7 +13,7 @@ from gpuwm.core import regional_speed, ruc_tier as tier
 
 _SWITCH = "GPUWM_RUC_SHORT_WALK"
 _FIXES = ("CANOPY_DRIP", "GROUND_COVER", "SOIL_BOOKS", "SNOW_BOOKS",
-          "DRAINAGE", "LEAF_TRANSPIRATION", "GROUND_VAPOUR", "LEVEL_HEAT")
+          "DRAINAGE", "LEAF_TRANSPIRATION", "GROUND_VAPOUR", "LEVEL_HEAT", "SNOW_PARTS", "SNOW_MELT_SHARE")
 
 
 def _configure(patch, enabled):
@@ -39,6 +39,11 @@ def test_source_gate(monkeypatch):
     old, new = _pair(monkeypatch)
     assert hashlib.sha256(old.encode()).hexdigest() == "acac57dd74e90d95d291ffea6ede887fb54308bb1f9162f7878e44522574e036"
     assert old != new == short_walk(old)
+    _configure(monkeypatch, 1023)                        # with the two mends of patchy snow too
+    parts, new = _pair(monkeypatch)
+    assert parts != old and parts != new == short_walk(parts)
+    _configure(monkeypatch, 255)
+    old, new = _pair(monkeypatch)
     monkeypatch.setenv(_SWITCH, "1")
     assert new == tier.ruc_fused_source(9, fast_libm=True)
     with pytest.raises(RuntimeError):

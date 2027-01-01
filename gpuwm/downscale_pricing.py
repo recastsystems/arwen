@@ -26,6 +26,7 @@ anything is interpolated or allocated on the device.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -389,6 +390,43 @@ def card_as_reviewed(card: ColdCard, free_bytes: int | None) -> ColdCard:
     return replace(card, machine=card.machine.with_vram(free_bytes))
 
 
+#: Free memory of the card at the last price before this process ran anything on it, and whether it has run since.
+_before_any_run: dict = {"free": None, "ran": False}
+
+
+def ran_here() -> None:
+    """A forecast of this process has ended on the card, and another one is priced now."""
+    _before_any_run["ran"] = True
+
+
+def with_own_store(machine, exp, profile):
+    """The card with what this process itself still holds of it from the run before, which the price holds as well.
+
+    THE BREAKAGE: a following child is priced anew at every move. The CUDA context, the memory the driver keeps for the
+    kernels and the lookup tables stay with the process, 1.2 GiB on an RTX 5070 Ti with aerosol-aware Thompson, so the
+    reading was short of them and the price held them too: a child that filled its card ran whole up to its first move
+    and then in tiles, which took twice as long. Never more is given back than this process holds, nor than is missing
+    since the first piece.
+    """
+    if machine is None:
+        return machine
+    free = int(machine.vram_bytes)
+    if not _before_any_run["ran"]:
+        _before_any_run["free"] = free
+        return machine
+    first = _before_any_run["free"]
+    if first is None or first <= free:
+        return machine
+    from gpuwm.core.preflight import non_pool_device_bytes
+    return machine.with_vram(free + min(first - free, non_pool_device_bytes(exp, profile=profile) + _pool_bytes()))
+
+
+def _pool_bytes() -> int:
+    """What this process's memory pool holds of the card now: between two runs the tables that the next one uses again."""
+    cp = sys.modules.get("cupy")
+    return int(cp.get_default_memory_pool().total_bytes()) if cp is not None else 0
+
+
 def declared_card(card: ColdCard, vram_gib: float | None
                   ) -> tuple[ColdCard, str]:
     """The cold card bounded by a capacity the door was told, and its basis.
@@ -647,11 +685,62 @@ def _zero_rates(path, stamp, nx, ny, nz):
         return False
 
 
+def settle_quietly(cfg) -> None:
+    """Settle one size of a search as the command settles the nest it takes, without the notes.
+
+    THE BREAKAGE: the sizes were priced with the fast steps of every suite, also of one whose nest takes the ordinary
+    ones, and those ask for gigabytes more: the size chosen for a card was far below what it holds.
+    """
+    import contextlib
+    import io
+
+    from gpuwm.core import arwen_plus
+
+    if not arwen_plus._OFFLINE_CHILD.get()[0]:
+        return
+    said = set(arwen_plus._SAID)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            arwen_plus.settle_child(cfg)
+    finally:
+        arwen_plus._SAID.intersection_update(said)
+
+
 def estimate_child(exp, *, parent_top_pa=10000., restoring=False, **kwargs):
     """Account for child allocations on the supported fast execution paths."""
     from gpuwm.core import preflight as pf
 
-    estimate = pf.estimate_experiment(exp, **kwargs)
+    with _declared_width(exp.domains[0].run, **kwargs):
+        return _estimate_child(exp, pf.estimate_experiment(exp, **kwargs), parent_top_pa, restoring)
+
+
+def fused_block_room(cfg, free_bytes) -> dict:
+    """The room a nest with TEMPO's fused work block is priced in: the block takes what the card has, not its largest size.
+
+    Every other nest is priced alike on any card, so its price can be asked before the card is known.
+    """
+    from gpuwm.core import arwen_plus
+    return {"card_free_bytes": int(free_bytes)} if arwen_plus.tempo_work_bytes(cfg) else {}
+
+
+def _declared_width(cfg, *, vram_gib=None, profile=None, **_):
+    """The columns MYNN takes in one launch on a card that is named and not in this computer, as ``gpuwm domain`` asks.
+
+    THE BREAKAGE: such a nest was priced with the widest launch any card takes, up to 98,304 columns, where a card of
+    16 GB takes 16,384: the size chosen for it was 594 x 594 at 49 levels and not 642 x 642.
+    """
+    from contextlib import nullcontext
+
+    from gpuwm.core.child_price_terms import card_not_asked
+    from gpuwm.core.mynn_pbl_scratch import mynn_pricing_memory, mynn_pricing_total_bytes, mynn_target_fit_active
+    if vram_gib is None or cfg.bl_pbl_physics != 5 or not card_not_asked(profile) or mynn_target_fit_active():
+        return nullcontext()
+    from gpuwm.domain_wizard import card_assumed_free_gib
+    return mynn_pricing_memory(total_bytes=mynn_pricing_total_bytes(vram_gib),
+                               free_bytes=int(card_assumed_free_gib(float(vram_gib)) * (1 << 30)))
+
+
+def _estimate_child(exp, estimate, parent_top_pa, restoring):
     selected = _specialized_child(exp, estimate, parent_top_pa, restoring)
     if selected is not estimate or type(estimate) is not ExperimentMemoryEstimate:
         return selected
@@ -676,11 +765,10 @@ def _specialized_child(exp, estimate, parent_top_pa, restoring):
                                         restoring=restoring)
         return priced if priced is not None else estimate
     if cfg.mp_physics == 18 and cfg.bl_pbl_physics in (5, 11):
-        from gpuwm.core import arwen_plus
-        from gpuwm.core.child_memory import estimate_workspace
+        from gpuwm.core.child_memory import estimate_workspace, listed_child
         # The execution selector is authoritative. Builds without a
         # mapped Shin-Hong child keep their original admission policy.
-        if arwen_plus.planned_child(cfg):
+        if listed_child(cfg):
             inventory = estimate_workspace(exp, estimate, profile, top_pa=parent_top_pa,
                                            restoring=restoring)
             return inventory if inventory is not None else estimate
@@ -946,12 +1034,14 @@ def _price_child(cfg, options: streaming.StreamingOptions | None, *,
                         continue
     exp = experiment_from_run_config(
         cfg, PRICING_EPOCH if start_time is None else start_time)
+    machine = with_own_store(machine, exp, profile)
     estimate = None
     pricing_error = None
     try:
         estimate = estimate_child(
             exp, parent_top_pa=parent_top_pa, forcing_intervals=forcing_intervals,
             vram_gib=vram_gib, profile=profile,
+            **({} if machine is None else fused_block_room(cfg, int(machine.vram_bytes))),
             **({"restoring": True} if restoring and not rejoin_rates else {}))
     except Exception as error:  # noqa: BLE001 - a price is not a gate
         pricing_error = f"{type(error).__name__}: {error}"

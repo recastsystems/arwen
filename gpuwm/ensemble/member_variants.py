@@ -154,6 +154,16 @@ def variant_configuration(raw, variant):
             for key, value in physics.items():
                 if key in domain:
                     domain[key] = value
+        # A saved arm can predate the HRRR suite's aer_opt=3. Apply the
+        # same tracer requirement as the loader when that arm replaces
+        # Thompson. Leave explicit choices for the loader to validate.
+        if "mp_physics" in physics and "aer_opt" not in physics:
+            from gpuwm.config import carries_aerosol_numbers
+            from gpuwm.microphysics_schemes import resolve_mp_physics
+            if not carries_aerosol_numbers(resolve_mp_physics(physics["mp_physics"])):
+                for table in (changed["shared"], *changed.get("domain", ())):
+                    if table.get("aer_opt") == 3:
+                        table["aer_opt"] = 0
     return changed
 
 

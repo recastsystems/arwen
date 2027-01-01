@@ -2186,6 +2186,8 @@ class RunConfig:
     # Keyword-only: it sat positionally after `nested` and shifted every
     # later positional argument.
     nest_accumulation_archive: bool = _config_field(default=False, kw_only=True)
+    # Experimental one-way initialization. No root-domain step reads this.
+    nest_storm_start: bool = _config_field(default=False, kw_only=True)
     # WRF &physics ghg_input: 0 = fixed gases (CO2 a function of year),
     # 1 = time-varying CO2/N2O/CH4/CFC-11/CFC-12 from the CAMtr SSP245
     # table (gpuwm.core.camtr_gases), re-interpolated at every radiation
@@ -5477,13 +5479,8 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
     if aer == 3:
         if not carries_aerosol_numbers(cfg.mp_physics):
             raise ValueError(
-                f"aer_opt=3 needs water-friendly and ice-friendly aerosol numbers "
-                f"(Thompson aerosol-aware mp_physics=28, or a named aerosol-aware "
-                f"scheme that carries nwfa and nifa); "
-                f"with mp_physics={int(cfg.mp_physics)} "
-                "there is no QNWFA/QNIFA and WRF's driver would run zero "
-                "aerosol under a configuration claiming aerosol-aware "
-                "radiation")
+                f"aer_opt=3 needs aerosol numbers that mp_physics={int(cfg.mp_physics)} does not supply.\n"
+                "Set aer_opt=0 or choose a scheme that supplies them, such as mp_physics=28.")
 
 
 def validate_aerosol_source_options(cfg: RunConfig) -> None:
@@ -5829,19 +5826,17 @@ def experiment_preparation_refusals(experiment, *, pending_wif_domains=()) -> tu
         from gpuwm.simulated_radar_config import door_refusals
 
         said.extend(door_refusals(experiment))
-    # [radar_heating] heats one domain.  The runner refuses a nested run by
-    # name, but only at its first step, after the download, the preparation
-    # and the restore of every domain.
+    # Refuse a shared series or a moving grid before downloading the tree.
     heating = getattr(experiment, "radar_heating", None)
     if heating is not None and heating.enabled:
         from gpuwm.da.forecast_heating import (
-            REFUSAL_LABEL, ForecastHeatingRefused, refuse_tree)
+            REFUSAL_LABEL, ForecastHeatingRefused, check_tree_heating)
 
         try:
-            refuse_tree(len(experiment.domains), "nested forecast")
+            check_tree_heating(experiment)
         except ForecastHeatingRefused as refusal:
             said.append((REFUSAL_LABEL, str(refusal).removeprefix(REFUSAL_LABEL).strip()
-                         + ".  Next: leave out the nests or the [radar_heating] table"))
+                         + ". Use separate windows with {domain} for each fixed grid, or omit [radar_heating]"))
     # The doors that build their own initial state attach no trajectories.
     from gpuwm.core.trajectory_contract import door_refusals as trajectory_refusals
 
@@ -8208,6 +8203,11 @@ def _validate_adaptive_time_step(cfg: RunConfig) -> None:
             "time_step_sound//2 acoustic substeps of dt/time_step_sound, "
             "which only integrates to dt/2 for even counts.")
 
+    if not isinstance(cfg.nest_storm_start, bool):
+        raise ConfigurationRefused("nest_storm_start must be a boolean")
+    if cfg.nest_storm_start and (not cfg.moist or not cfg.mp_physics or not cfg.terrain_opt):
+        raise ConfigurationRefused("nest_storm_start needs moist dynamics, microphysics and terrain "
+                                   "to reconstruct cloudy columns")
     if not isinstance(cfg.nest_accumulation_archive, bool):
         raise ConfigurationRefused('nest_accumulation_archive must be a boolean')
     if not isinstance(cfg.adaptive_nest_lattice, bool):

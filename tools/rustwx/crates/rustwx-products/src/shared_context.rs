@@ -382,7 +382,8 @@ pub fn set_minute_clock(clock: Option<bool>) {
 /// Whether a whole-hour frame writes its time to the minute (`F001:00 |
 /// Valid Thu 18 Dec 2026 13:00Z`) instead of to the hour (`F001 | ... 13Z`).
 ///
-/// title still jitters"). Frames between hours are on the exact-time axis
+/// THE BREAKAGE IT PREVENTS (WOOF, 2026-11-10: in an animation the
+/// title jumped between frames). Frames between hours are on the exact-time axis
 /// and read `F001:15 | Valid 12/18 13:15Z`; a whole-hour frame of the same
 /// run, drawn in a call of its own, read `F001 | Valid 12/18 13Z`. The
 /// header of a 15-minute loop changed length four times an hour, so every

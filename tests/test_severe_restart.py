@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from gpuwm.core.severe_diagnostics import PERSISTENT
+from gpuwm.core.severe_diagnostics import PERSISTENT, PRESSURE_SLOTS
 from gpuwm.io import restart
 from tilestream import checkpoint, physics_inventory, restart_stream
 from test_restart import (
@@ -198,3 +198,33 @@ def test_explicit_off_starts_new_severe_window_after_validation(
     _read(road, explicit, target, live)
     assert capsys.readouterr().out.count("start at this restart") == 1
     assert all(not target.existing_scratch(slot).any() for slot in PERSISTENT)
+
+
+@pytest.mark.parametrize("road", _ROADS)
+@pytest.mark.parametrize("mp", [10, 18])
+@pytest.mark.parametrize("new", [False, True])
+def test_a_checkpoint_from_before_the_pressure_extremes_is_carried_on(monkeypatch, tmp_path, capsys, road, mp, new):
+    """THE BREAKAGE THIS PREVENTS: a run stopped under the release before could not be carried on with the set on."""
+    cfg = _cfg(moist=True, mp_physics=mp, enable_severe_diagnostics=True)
+    source = _domain(monkeypatch, cfg, 3)
+    pressure = {"scratch/" + slot for slot in PRESSURE_SLOTS}
+
+    def earlier(words, header, gone=pressure):
+        for key in gone:
+            words.pop(key)
+
+    path = _write("resident", tmp_path / "state.npz", source, cfg)
+    old = _rewrite_restart_archive(path, tmp_path / "old.npz", earlier)
+    live = replace(cfg, enable_severe_diagnostics=new)
+    target = _domain(monkeypatch, live, 100)
+    capsys.readouterr()
+    _read(road, old, target, live)
+    assert capsys.readouterr().out.count("They start at this restart") == int(new)
+    left, right = _words(source), _words(target)
+    assert _forecast_words(source) == _forecast_words(target)
+    for key in _PLANES if new else ():
+        assert right[key] == (bytes(cfg.nx * cfg.ny * 4) if key in pressure else left[key]), key
+    # One of the two alone is a damaged file.
+    half = _rewrite_restart_archive(path, tmp_path / "half.npz", lambda w, h: earlier(w, h, ["scratch/" + PRESSURE_SLOTS[1]]))
+    with pytest.raises((restart.RestartMismatchError, restart_stream.RestartRefused), match=PRESSURE_SLOTS[1]):
+        _read(road, half, _domain(monkeypatch, live, 7), live)

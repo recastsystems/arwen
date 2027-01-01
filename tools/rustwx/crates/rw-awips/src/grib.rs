@@ -8,7 +8,7 @@
 
 use chrono::NaiveDateTime;
 use rayon::prelude::*;
-use wx_core::grib2::{Grib2Writer, GridDefinition, MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
+use wx_core::grib2::{GridDefinition, MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
 
 use crate::catalog::{self, Row};
 use crate::{fail, Result};
@@ -38,8 +38,7 @@ pub struct Plane<'a> {
     pub window: Option<Window>,
 }
 
-fn message(p: &Plane, grid: &GridDefinition, clock: Clock) -> MessageBuilder {
-    let values: Vec<f64> = p.values.iter().map(|v| if v.is_finite() { f64::from(*v) } else { f64::NAN }).collect();
+fn message<'a>(p: &Plane<'a>, grid: &GridDefinition, clock: Clock) -> MessageBuilder<&'a [f32]> {
     let product = ProductDefinition {
         template: if p.window.is_some() { 8 } else { 0 },
         parameter_category: p.row.category,
@@ -50,7 +49,7 @@ fn message(p: &Plane, grid: &GridDefinition, clock: Clock) -> MessageBuilder {
         level_type: p.surface.0,
         level_value: p.surface.1,
     };
-    let mut m = MessageBuilder::new(0, values)
+    let mut m = MessageBuilder::from_f32(0, p.values)
         .center(catalog::CENTRE, catalog::SUBCENTRE)
         .generating_process_identifier(catalog::PROCESS)
         .master_table_version(catalog::MASTER_TABLES)
@@ -72,8 +71,7 @@ pub fn encode(planes: &[Plane], grid: &GridDefinition, clock: Clock) -> Result<V
     planes
         .par_iter()
         .map(|p| {
-            Grib2Writer::new()
-                .add_message(message(p, grid, clock))
+            message(p, grid, clock)
                 .to_bytes()
                 .map_err(|e| fail(format!("GRIB2 encoding of {} at {:?}: {e}", p.row.id, p.surface)))
         })

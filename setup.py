@@ -268,6 +268,19 @@ class _EngineWheel(_BdistWheel):
     def write_wheelfile(self, wheelfile_base, *args, **kwargs):
         super().write_wheelfile(wheelfile_base, *args, **kwargs)
         _stage_windowed_pack(Path(wheelfile_base).parent)
+        # Only the final release wheel has a verified Windows bundle beside it.
+        # Keep its .exe files out of the source archive and the editable tree.
+        bundle = os.environ.get("GPUWM_WINDOWS_FORWARDERS")
+        folder = Path(wheelfile_base).parent / "gpuwm" / _FORWARDERS["SUBDIR"]
+        # A reused bdist directory must not supply an earlier build's launcher.
+        for program in _FORWARDERS["PROGRAMS"]:
+            (folder / (program + ".exe")).unlink(missing_ok=True)
+        (folder / "NATIVE_VERSION").unlink(missing_ok=True)
+        if bundle:
+            native = _native_version(self.distribution.install_requires, self.distribution.get_version())
+            pins = json.loads(_PINS_PATH.read_text(encoding="utf-8"))
+            for name, payload in _FORWARDERS["windows_starters"](bundle, pins, native).items():
+                (folder / name).write_bytes(payload)
         stamp = _build_provenance(self.distribution.get_version())
         (Path(wheelfile_base) / "build-provenance.json").write_text(
             json.dumps(stamp, sort_keys=True) + "\n", encoding="utf-8")

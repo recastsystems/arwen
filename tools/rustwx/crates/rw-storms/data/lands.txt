@@ -1,0 +1,996 @@
+# For the towns of rustwx-products/data/world-places.txt: the names of the countries, then the state of every town in the USA in the order of that file.
+# From Natural Earth 1:10m populated places (public domain, https://www.naturalearthdata.com/).
+land	ABW	Aruba
+land	AFG	Afghanistan
+land	AGO	Angola
+land	ALB	Albania
+land	ALD	Aland
+land	AND	Andorra
+land	ARE	United Arab Emirates
+land	ARG	Argentina
+land	ARM	Armenia
+land	ASM	American Samoa
+land	ATA	Antarctica
+land	ATG	Antigua and Barbuda
+land	AUS	Australia
+land	AUT	Austria
+land	AZE	Azerbaijan
+land	BDI	Burundi
+land	BEL	Belgium
+land	BEN	Benin
+land	BFA	Burkina Faso
+land	BGD	Bangladesh
+land	BGR	Bulgaria
+land	BHR	Bahrain
+land	BHS	The Bahamas
+land	BIH	Bosnia and Herzegovina
+land	BLR	Belarus
+land	BLZ	Belize
+land	BMU	Bermuda
+land	BOL	Bolivia
+land	BRA	Brazil
+land	BRB	Barbados
+land	BRN	Brunei
+land	BTN	Bhutan
+land	BWA	Botswana
+land	CAF	Central African Republic
+land	CAN	Canada
+land	CHE	Switzerland
+land	CHL	Chile
+land	CHN	China
+land	CIV	Ivory Coast
+land	CMR	Cameroon
+land	COD	Congo (Kinshasa)
+land	COG	Congo (Brazzaville)
+land	COK	Cook Islands
+land	COL	Colombia
+land	COM	Comoros
+land	CPV	Cape Verde
+land	CRI	Costa Rica
+land	CUB	Cuba
+land	CUW	Curacao
+land	CYM	Cayman Islands
+land	CYN	Northern Cyprus
+land	CYP	Cyprus
+land	CZE	Czechia
+land	DEU	Germany
+land	DJI	Djibouti
+land	DMA	Dominica
+land	DNK	Denmark
+land	DOM	Dominican Republic
+land	DZA	Algeria
+land	ECU	Ecuador
+land	EGY	Egypt
+land	ERI	Eritrea
+land	ESP	Spain
+land	EST	Estonia
+land	ETH	Ethiopia
+land	FIN	Finland
+land	FJI	Fiji
+land	FLK	Falkland Islands
+land	FRA	France
+land	FRO	Faroe Islands
+land	FSM	Federated States of Micronesia
+land	GAB	Gabon
+land	GBR	United Kingdom
+land	GEO	Georgia
+land	GHA	Ghana
+land	GIB	Gibraltar
+land	GIN	Guinea
+land	GMB	The Gambia
+land	GNB	Guinea Bissau
+land	GNQ	Equatorial Guinea
+land	GRC	Greece
+land	GRD	Grenada
+land	GRL	Greenland
+land	GTM	Guatemala
+land	GUM	Guam
+land	GUY	Guyana
+land	HKG	Hong Kong S.A.R.
+land	HND	Honduras
+land	HRV	Croatia
+land	HTI	Haiti
+land	HUN	Hungary
+land	IDN	Indonesia
+land	IMN	Isle of Man
+land	IND	India
+land	IRL	Ireland
+land	IRN	Iran
+land	IRQ	Iraq
+land	ISL	Iceland
+land	ISR	Israel
+land	ITA	Italy
+land	JAM	Jamaica
+land	JOR	Jordan
+land	JPN	Japan
+land	KAZ	Kazakhstan
+land	KEN	Kenya
+land	KGZ	Kyrgyzstan
+land	KHM	Cambodia
+land	KIR	Kiribati
+land	KNA	Saint Kitts and Nevis
+land	KOR	South Korea
+land	KOS	Kosovo
+land	KWT	Kuwait
+land	LAO	Laos
+land	LBN	Lebanon
+land	LBR	Liberia
+land	LBY	Libya
+land	LCA	Saint Lucia
+land	LIE	Liechtenstein
+land	LKA	Sri Lanka
+land	LSO	Lesotho
+land	LTU	Lithuania
+land	LUX	Luxembourg
+land	LVA	Latvia
+land	MAC	Macau S.A.R
+land	MAR	Morocco
+land	MCO	Monaco
+land	MDA	Moldova
+land	MDG	Madagascar
+land	MDV	Maldives
+land	MEX	Mexico
+land	MHL	Marshall Islands
+land	MKD	North Macedonia
+land	MLI	Mali
+land	MLT	Malta
+land	MMR	Myanmar
+land	MNE	Montenegro
+land	MNG	Mongolia
+land	MNP	Northern Mariana Islands
+land	MOZ	Mozambique
+land	MRT	Mauritania
+land	MUS	Mauritius
+land	MWI	Malawi
+land	MYS	Malaysia
+land	NAM	Namibia
+land	NCL	New Caledonia
+land	NER	Niger
+land	NGA	Nigeria
+land	NIC	Nicaragua
+land	NIU	Niue
+land	NLD	Netherlands
+land	NOR	Norway
+land	NPL	Nepal
+land	NZL	New Zealand
+land	OMN	Oman
+land	PAK	Pakistan
+land	PAN	Panama
+land	PER	Peru
+land	PHL	Philippines
+land	PLW	Palau
+land	PNG	Papua New Guinea
+land	POL	Poland
+land	PRI	Puerto Rico
+land	PRK	North Korea
+land	PRT	Portugal
+land	PRY	Paraguay
+land	PSX	Palestine
+land	PYF	French Polynesia
+land	QAT	Qatar
+land	ROU	Romania
+land	RUS	Russia
+land	RWA	Rwanda
+land	SAH	Western Sahara
+land	SAU	Saudi Arabia
+land	SDN	Sudan
+land	SEN	Senegal
+land	SGP	Singapore
+land	SGS	South Georgia and the Islands
+land	SJM	Svalbard and Jan Mayen Islands
+land	SLB	Solomon Islands
+land	SLE	Sierra Leone
+land	SLV	El Salvador
+land	SMR	San Marino
+land	SOL	Somaliland
+land	SOM	Somalia
+land	SRB	Serbia
+land	SSD	South Sudan
+land	STP	Sao Tome and Principe
+land	SUR	Suriname
+land	SVK	Slovakia
+land	SVN	Slovenia
+land	SWE	Sweden
+land	SWZ	eSwatini
+land	SYC	Seychelles
+land	SYR	Syria
+land	TCA	Turks and Caicos Islands
+land	TCD	Chad
+land	TGO	Togo
+land	THA	Thailand
+land	TJK	Tajikistan
+land	TKL	Tokelau
+land	TKM	Turkmenistan
+land	TLS	East Timor
+land	TON	Tonga
+land	TTO	Trinidad and Tobago
+land	TUN	Tunisia
+land	TUR	Turkey
+land	TUV	Tuvalu
+land	TWN	Taiwan
+land	TZA	Tanzania
+land	UGA	Uganda
+land	UKR	Ukraine
+land	URY	Uruguay
+land	USA	United States of America
+land	UZB	Uzbekistan
+land	VAT	Vatican
+land	VCT	Saint Vincent and the Grenadines
+land	VEN	Venezuela
+land	VIR	United States Virgin Islands
+land	VNM	Vietnam
+land	VUT	Vanuatu
+land	WSM	Samoa
+land	YEM	Yemen
+land	ZAF	South Africa
+land	ZMB	Zambia
+land	ZWE	Zimbabwe
+state	New York
+state	California
+state	Illinois
+state	Florida
+state	Pennsylvania
+state	Texas
+state	Georgia
+state	Massachusetts
+state	Texas
+state	District of Columbia
+state	Michigan
+state	Arizona
+state	California
+state	Washington
+state	California
+state	California
+state	Minnesota
+state	Florida
+state	Colorado
+state	Maryland
+state	Missouri
+state	Florida
+state	California
+state	Ohio
+state	Oregon
+state	Pennsylvania
+state	Nevada
+state	California
+state	California
+state	Ohio
+state	California
+state	California
+state	Virginia
+state	Texas
+state	Missouri
+state	Texas
+state	Indiana
+state	Wisconsin
+state	Florida
+state	Rhode Island
+state	Ohio
+state	Florida
+state	North Carolina
+state	Texas
+state	Alabama
+state	Arizona
+state	Tennessee
+state	Virginia
+state	Connecticut
+state	New York
+state	North Carolina
+state	Florida
+state	Utah
+state	Kentucky
+state	Oklahoma
+state	Connecticut
+state	Virginia
+state	New Mexico
+state	Nebraska
+state	Tennessee
+state	New York
+state	Connecticut
+state	Arizona
+state	Florida
+state	Oklahoma
+state	Hawaii
+state	Louisiana
+state	Ohio
+state	New York
+state	Texas
+state	Connecticut
+state	Minnesota
+state	Texas
+state	Massachusetts
+state	Washington
+state	Ohio
+state	California
+state	New York
+state	Tennessee
+state	Texas
+state	California
+state	California
+state	California
+state	Indiana
+state	Florida
+state	Colorado
+state	Kentucky
+state	Illinois
+state	Michigan
+state	Pennsylvania
+state	Washington
+state	Kansas
+state	Arizona
+state	Pennsylvania
+state	California
+state	Colorado
+state	Washington
+state	Ohio
+state	California
+state	Texas
+state	Louisiana
+state	Massachusetts
+state	South Carolina
+state	Florida
+state	Kansas
+state	Missouri
+state	South Carolina
+state	Louisiana
+state	California
+state	Illinois
+state	North Carolina
+state	Iowa
+state	Utah
+state	Virginia
+state	New Jersey
+state	Texas
+state	Missouri
+state	Utah
+state	South Carolina
+state	Illinois
+state	Illinois
+state	Washington
+state	Idaho
+state	Massachusetts
+state	Florida
+state	Nevada
+state	Wisconsin
+state	California
+state	Ohio
+state	North Carolina
+state	Indiana
+state	California
+state	Michigan
+state	Massachusetts
+state	Tennessee
+state	North Carolina
+state	New Jersey
+state	Michigan
+state	Texas
+state	Arkansas
+state	Michigan
+state	Florida
+state	Kentucky
+state	Georgia
+state	Florida
+state	Minnesota
+state	Alaska
+state	Ohio
+state	Tennessee
+state	Illinois
+state	Iowa
+state	Alabama
+state	Mississippi
+state	Florida
+state	Wisconsin
+state	Louisiana
+state	Nebraska
+state	Oregon
+state	North Carolina
+state	Indiana
+state	Florida
+state	California
+state	Oregon
+state	Colorado
+state	Florida
+state	California
+state	Florida
+state	Florida
+state	Pennsylvania
+state	Georgia
+state	Florida
+state	Texas
+state	Alabama
+state	Missouri
+state	Pennsylvania
+state	Wisconsin
+state	Illinois
+state	Wisconsin
+state	Alabama
+state	Virginia
+state	New Hampshire
+state	Florida
+state	Florida
+state	Michigan
+state	Texas
+state	California
+state	Texas
+state	Georgia
+state	Pennsylvania
+state	Texas
+state	Hawaii
+state	Connecticut
+state	Indiana
+state	Illinois
+state	New York
+state	Iowa
+state	Texas
+state	Illinois
+state	North Dakota
+state	Delaware
+state	North Carolina
+state	Pennsylvania
+state	Louisiana
+state	Washington
+state	California
+state	Pennsylvania
+state	South Dakota
+state	New York
+state	Arkansas
+state	New Jersey
+state	Florida
+state	Texas
+state	California
+state	New York
+state	Indiana
+state	California
+state	Missouri
+state	Texas
+state	California
+state	California
+state	Illinois
+state	Illinois
+state	North Carolina
+state	Florida
+state	New York
+state	Texas
+state	Massachusetts
+state	Maine
+state	Illinois
+state	Indiana
+state	Virginia
+state	Tennessee
+state	Florida
+state	Idaho
+state	Kansas
+state	Wisconsin
+state	Illinois
+state	Virginia
+state	Washington
+state	Colorado
+state	California
+state	South Carolina
+state	West Virginia
+state	Colorado
+state	California
+state	Michigan
+state	Alabama
+state	Mississippi
+state	Indiana
+state	Pennsylvania
+state	Virginia
+state	California
+state	Tennessee
+state	Tennessee
+state	Georgia
+state	New Mexico
+state	Florida
+state	Texas
+state	Oklahoma
+state	Minnesota
+state	Texas
+state	Colorado
+state	Texas
+state	California
+state	Texas
+state	Georgia
+state	Florida
+state	Oregon
+state	Minnesota
+state	Texas
+state	New York
+state	Montana
+state	Colorado
+state	Virginia
+state	Washington
+state	Iowa
+state	Louisiana
+state	Texas
+state	Michigan
+state	Indiana
+state	Florida
+state	Washington
+state	Washington
+state	Utah
+state	Iowa
+state	Texas
+state	Iowa
+state	Connecticut
+state	California
+state	California
+state	California
+state	South Carolina
+state	Arkansas
+state	Vermont
+state	Kansas
+state	New Mexico
+state	North Carolina
+state	Arizona
+state	Oklahoma
+state	Iowa
+state	North Carolina
+state	Georgia
+state	Texas
+state	Pennsylvania
+state	Virginia
+state	Wisconsin
+state	Florida
+state	Texas
+state	Florida
+state	Indiana
+state	West Virginia
+state	Minnesota
+state	Ohio
+state	Illinois
+state	Louisiana
+state	Louisiana
+state	Michigan
+state	California
+state	Mississippi
+state	Maryland
+state	Wisconsin
+state	Maryland
+state	Idaho
+state	Pennsylvania
+state	Missouri
+state	Illinois
+state	Ohio
+state	Tennessee
+state	North Carolina
+state	New Jersey
+state	Louisiana
+state	Florida
+state	Delaware
+state	Texas
+state	Oregon
+state	Wisconsin
+state	Texas
+state	Arkansas
+state	Alabama
+state	Missouri
+state	South Dakota
+state	Indiana
+state	Wyoming
+state	Montana
+state	Wisconsin
+state	Utah
+state	Kentucky
+state	Michigan
+state	Texas
+state	Texas
+state	Illinois
+state	Pennsylvania
+state	Wisconsin
+state	Maryland
+state	Texas
+state	Michigan
+state	Ohio
+state	Michigan
+state	Kentucky
+state	Virginia
+state	Montana
+state	Washington
+state	California
+state	Louisiana
+state	Florida
+state	Texas
+state	Idaho
+state	Arizona
+state	North Dakota
+state	Tennessee
+state	Washington
+state	Iowa
+state	New York
+state	Arkansas
+state	West Virginia
+state	Alabama
+state	South Carolina
+state	Georgia
+state	Georgia
+state	Texas
+state	Indiana
+state	Wyoming
+state	New York
+state	Oregon
+state	Mississippi
+state	West Virginia
+state	Arkansas
+state	North Dakota
+state	Georgia
+state	Michigan
+state	North Carolina
+state	Maine
+state	Tennessee
+state	South Carolina
+state	Nevada
+state	Iowa
+state	Alaska
+state	Kansas
+state	Texas
+state	Pennsylvania
+state	Minnesota
+state	Arizona
+state	Oregon
+state	California
+state	New York
+state	Missouri
+state	Arizona
+state	Wisconsin
+state	Virginia
+state	Wisconsin
+state	Texas
+state	Arkansas
+state	West Virginia
+state	Hawaii
+state	Florida
+state	Hawaii
+state	Oregon
+state	South Carolina
+state	Mississippi
+state	Maine
+state	Florida
+state	South Carolina
+state	Idaho
+state	Ohio
+state	Florida
+state	Kansas
+state	Oklahoma
+state	North Carolina
+state	Idaho
+state	Illinois
+state	Georgia
+state	Massachusetts
+state	South Carolina
+state	Oregon
+state	Oklahoma
+state	New Mexico
+state	Rhode Island
+state	Virginia
+state	Texas
+state	New York
+state	Nebraska
+state	Alabama
+state	Washington
+state	California
+state	Montana
+state	Washington
+state	California
+state	Arizona
+state	New Hampshire
+state	Kansas
+state	Indiana
+state	Arkansas
+state	New Mexico
+state	Texas
+state	Michigan
+state	Oregon
+state	Virginia
+state	California
+state	Mississippi
+state	Arizona
+state	Alabama
+state	Texas
+state	North Carolina
+state	Kentucky
+state	Illinois
+state	Texas
+state	Ohio
+state	North Dakota
+state	Oklahoma
+state	Montana
+state	Indiana
+state	Mississippi
+state	Arizona
+state	West Virginia
+state	Louisiana
+state	Virginia
+state	Ohio
+state	Kentucky
+state	Texas
+state	New Mexico
+state	Mississippi
+state	Kentucky
+state	Texas
+state	Texas
+state	Minnesota
+state	South Carolina
+state	Oklahoma
+state	Wisconsin
+state	Idaho
+state	Montana
+state	New York
+state	New Mexico
+state	Tennessee
+state	Minnesota
+state	North Carolina
+state	Washington
+state	Illinois
+state	Illinois
+state	Montana
+state	Oregon
+state	Georgia
+state	South Carolina
+state	Nebraska
+state	Alaska
+state	Texas
+state	Oregon
+state	Arizona
+state	Iowa
+state	Oklahoma
+state	Florida
+state	Florida
+state	New York
+state	Wyoming
+state	Kansas
+state	Mississippi
+state	West Virginia
+state	New Mexico
+state	Kansas
+state	Minnesota
+state	California
+state	Iowa
+state	Utah
+state	Wisconsin
+state	Wisconsin
+state	California
+state	Wyoming
+state	Iowa
+state	Michigan
+state	South Dakota
+state	Iowa
+state	Kansas
+state	Mississippi
+state	Nebraska
+state	Minnesota
+state	New Mexico
+state	Oklahoma
+state	Texas
+state	Nebraska
+state	Maine
+state	Nebraska
+state	Oklahoma
+state	Alabama
+state	Texas
+state	Maine
+state	Mississippi
+state	New Mexico
+state	Arkansas
+state	Colorado
+state	Texas
+state	Georgia
+state	Arkansas
+state	South Dakota
+state	Florida
+state	Kentucky
+state	Colorado
+state	Oklahoma
+state	Florida
+state	Kansas
+state	Maryland
+state	California
+state	Texas
+state	California
+state	Missouri
+state	Minnesota
+state	Alabama
+state	Georgia
+state	Nevada
+state	Missouri
+state	Washington
+state	Texas
+state	Minnesota
+state	Michigan
+state	Michigan
+state	New Mexico
+state	Oregon
+state	North Dakota
+state	Michigan
+state	New Mexico
+state	Michigan
+state	Texas
+state	South Dakota
+state	Hawaii
+state	Nevada
+state	Arizona
+state	Minnesota
+state	South Dakota
+state	North Dakota
+state	Oregon
+state	Minnesota
+state	Utah
+state	Michigan
+state	Idaho
+state	Colorado
+state	South Dakota
+state	Texas
+state	North Dakota
+state	Georgia
+state	Alaska
+state	Texas
+state	Wisconsin
+state	Oklahoma
+state	Michigan
+state	New Mexico
+state	Oregon
+state	Kansas
+state	Texas
+state	Texas
+state	California
+state	Wyoming
+state	Wisconsin
+state	Wyoming
+state	Iowa
+state	Oklahoma
+state	Montana
+state	Arizona
+state	Utah
+state	Oregon
+state	Arizona
+state	Hawaii
+state	Nevada
+state	Maine
+state	Alaska
+state	Colorado
+state	Wyoming
+state	Colorado
+state	Alaska
+state	Alaska
+state	Minnesota
+state	New Mexico
+state	Minnesota
+state	Colorado
+state	Montana
+state	Vermont
+state	Wyoming
+state	Alaska
+state	Texas
+state	Nebraska
+state	Oregon
+state	Nebraska
+state	Kentucky
+state	North Dakota
+state	Texas
+state	Utah
+state	Alaska
+state	Colorado
+state	New Mexico
+state	Texas
+state	New Mexico
+state	Michigan
+state	California
+state	Wyoming
+state	Wyoming
+state	Maine
+state	Texas
+state	Alaska
+state	Texas
+state	Nebraska
+state	Wyoming
+state	Alaska
+state	Maine
+state	Montana
+state	Nebraska
+state	Utah
+state	Texas
+state	Montana
+state	New Mexico
+state	Arizona
+state	Utah
+state	California
+state	Montana
+state	Montana
+state	Kansas
+state	Alaska
+state	Nevada
+state	Alaska
+state	California
+state	Minnesota
+state	Idaho
+state	Alaska
+state	Alaska
+state	Wyoming
+state	Utah
+state	North Carolina
+state	Maine
+state	Nevada
+state	Montana
+state	Alaska
+state	South Dakota
+state	Idaho
+state	Alaska
+state	South Dakota
+state	Utah
+state	Alaska
+state	Alaska
+state	West Virginia
+state	Florida
+state	Alaska
+state	Texas
+state	Arizona
+state	Alaska
+state	Utah
+state	Alaska
+state	Oregon
+state	Arizona
+state	Arizona
+state	Alaska
+state	Alaska
+state	Idaho
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	California
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska
+state	Alaska

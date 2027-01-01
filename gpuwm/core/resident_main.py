@@ -94,12 +94,15 @@ def frame_room(plan, free, cap=None) -> int:
 def ordinary_storage_estimate(exp, **pricing):
     """The price of ``exp`` for a run that builds the ordinary storage and the shared workspaces: an ensemble member's.
 
-    :func:`price` lowers the price of a lone main domain to that of its phase storage, which only the doors of a single
-    forecast build.  A card filled at that price with members of the ordinary storage would hold too many of them.
+    :func:`price` and :func:`gpuwm.core.root_tile_price.whole_estimate` lower the price of a lone main domain to that of
+    the storage a single forecast builds.  A card filled at that price with members of the ordinary storage would hold
+    too many of them.
+
+    THE BREAKAGE: only the first of the two was taken back.  The second one's total is not the sum of its named parts,
+    so an ensemble with Thompson or NSSL members that needed a second wave or a second card stopped at its plan.
     """
     from gpuwm.core.preflight import estimate_experiment
-    estimate = estimate_experiment(exp, **pricing)
-    return estimate_experiment(exp, allow_main_workspace=False, **pricing) if isinstance(estimate, MainEstimate) else estimate
+    return estimate_experiment(exp, allow_main_workspace=False, **pricing)
 
 
 # Keep the staging policy out of the restart manifest. State objects

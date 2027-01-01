@@ -794,10 +794,12 @@ def test_a_nested_run_from_a_refs_member_starts_from_its_own_window(
             return {}, self.destination
 
     monkeypatch.setattr(runplan, "_InitialFetch", Start)
+    windows = []
     monkeypatch.setattr(runplan, "_run_fetch", lambda arguments, run_dir, **_kw: (
+        windows.append(arguments),
         _handoff(Path(arguments[arguments.index("--out") + 1]),
                  ["--source", "rrfs-ens", "--input-list", "inputs.txt"],
-                 posted=False), {"source": "rrfs-ens"})[1])
+                 posted=False), {"source": "rrfs-ens"})[2])
 
     class Stop(Exception):
         pass
@@ -822,3 +824,8 @@ def test_a_nested_run_from_a_refs_member_starts_from_its_own_window(
     assert prepared, said[-1]
     assert bool(fetched) is separate
     assert ("--initial-inputs" in prepared[0]) is separate
+    # One domain keeps the edges' own records; a nested run's window holds the start's too.
+    assert ("--record-profile" in windows[0]) is not separate
+    if not separate:
+        asked = windows[0][windows[0].index("--record-profile") + 1]
+        assert asked == "rrfs-ens-member-companion-condensate-grib2-v1"

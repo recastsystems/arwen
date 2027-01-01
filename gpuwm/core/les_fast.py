@@ -157,7 +157,7 @@ LEAST_SIDE = 48
 MOST_SIDE = 2880
 MOST_SHORT_SIDE = 640
 MOST_SIDE_THOMPSON = 500
-#: The coarsest spacing compared, in metres: a downscale child, and a nest inside a running forecast.
+#: The general spacing limit and the limit of running nests and square moist-theta children, in metres.
 COARSEST, COARSEST_INNER = 400., 1000.
 
 
@@ -179,11 +179,17 @@ def _storm_nest(cfg):
 
     DX, DY and DT are operands of the ordinary expressions. No kernel and no
     buffer changes shape or branch with them, so the range is only the span
-    of the word comparisons (10 to 400 m, to 1 km inside a running forecast).
+    of the word comparisons. The downscale comparisons beyond 400 m used
+    square cells, moist theta and explicit third-order vertical transport.
     """
-    coarsest = COARSEST_INNER if inner_nest(cfg) else COARSEST
-    return (getattr(cfg, "km_opt", None) == 2 and _storm_inventory(cfg)
-            and 49 <= cfg.nz <= 320
+    if getattr(cfg, "km_opt", None) != 2 or not _storm_inventory(cfg):
+        return False
+    extended = inner_nest(cfg) or (
+        cfg.specified and cfg.dx == cfg.dy and cfg.use_theta_m == 1
+        and not cfg.use_adaptive_time_step and cfg.time_step_sound == 4
+        and cfg.v_mom_adv_order == cfg.v_sca_adv_order == 3 and not cfg.zadvect_implicit)
+    coarsest = COARSEST_INNER if extended else COARSEST
+    return (49 <= cfg.nz <= 320
             and 10. <= cfg.dx <= coarsest and 10. <= cfg.dy <= coarsest and cfg.dt > 0
             and cfg.hailcast_opt == -1
             and not (cfg.gsd_diagnostics or cfg.chem_sets or cfg.tracer_opt or cfg.madwrf_opt)

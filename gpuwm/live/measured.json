@@ -1,0 +1,72 @@
+{
+ "card6": {
+  "outer": 112,
+  "inner": 114,
+  "levels": 40,
+  "spacing_m": 900.0,
+  "step_s": 6.0,
+  "card_gib": 6,
+  "peak_mib": 2159,
+  "rate_here": 255.0,
+  "radiation_min": 6.0,
+  "long_step_s": 8.0,
+  "rate_long_step": 318.7,
+  "measured_on": "RTX 5070 Ti, the card for itself, a stormy start, radiation every 6 minutes; peak with the nest moving"
+ },
+ "card8": {
+  "outer": 144,
+  "inner": 144,
+  "levels": 40,
+  "spacing_m": 900.0,
+  "step_s": 6.0,
+  "card_gib": 8,
+  "peak_mib": 2831,
+  "rate_here": 188.8,
+  "radiation_min": 6.0,
+  "long_step_s": 8.0,
+  "rate_long_step": 219.1,
+  "measured_on": "RTX 5070 Ti, the card for itself, a stormy start, radiation every 6 minutes; peak with the nest moving"
+ },
+ "card12": {
+  "outer": 160,
+  "inner": 150,
+  "levels": 40,
+  "spacing_m": 600.0,
+  "step_s": 4.0,
+  "card_gib": 12,
+  "peak_mib": 2693,
+  "rate_here": 115.5,
+  "radiation_min": 6.0,
+  "long_step_s": 6.0,
+  "rate_long_step": 151.3,
+  "measured_on": "RTX 5070 Ti, the card for itself, a stormy start, radiation every 6 minutes; peak with the nest moving"
+ },
+ "card16": {
+  "outer": 256,
+  "inner": 255,
+  "levels": 48,
+  "spacing_m": 600.0,
+  "step_s": 4.0,
+  "card_gib": 16,
+  "peak_mib": 5973,
+  "rate_here": 36.4,
+  "radiation_min": 6.0,
+  "long_step_s": 6.0,
+  "rate_long_step": 47.4,
+  "measured_on": "RTX 5070 Ti, the card for itself, a stormy start, radiation every 6 minutes; peak with the nest moving"
+ },
+ "card24": {
+  "outer": 352,
+  "inner": 360,
+  "levels": 48,
+  "spacing_m": 600.0,
+  "step_s": 4.0,
+  "card_gib": 24,
+  "peak_mib": 10159,
+  "rate_here": 19.0,
+  "radiation_min": 6.0,
+  "long_step_s": 6.0,
+  "rate_long_step": 24.8,
+  "measured_on": "RTX 5070 Ti, the card for itself, a stormy start, radiation every 6 minutes; peak with the nest moving"
+ }
+}

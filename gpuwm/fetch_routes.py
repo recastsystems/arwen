@@ -4072,6 +4072,11 @@ def write_handoff(plan: FetchPlan, out: Path, *,
             unfetched.append(donor)
             continue
         tokens += ["--supplement", f"{donor.role}={Path(supplied).resolve()}"]
+    from gpuwm.initial_source import initial_state_profile
+    if plan.record_profile and plan.record_profile == initial_state_profile(plan.source_id):
+        # The files hold the records of the source's start, so the preparation
+        # reads the window with that profile (source_cli's --record-profile).
+        tokens += ["--record-profile", plan.record_profile]
     tokens += ["--author-input-manifest", str(out.resolve() / "inputs.json")]
     # The text rendering below derives from the SAME tokens, so the two
     # spellings of this handoff cannot disagree.

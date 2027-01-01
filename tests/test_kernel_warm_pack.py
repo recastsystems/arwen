@@ -42,6 +42,29 @@ def test_damaged_image_and_mapping_fall_back(tmp_path):
         assert WarmImages(tmp_path, {}, "shape", "120").get(args) is None
 
 
+def test_counted_images_never_fill_an_ordinary_request(tmp_path):
+    args = dict(source="plain")
+    counted = b"\x7fELF\0__cov_buf\0"
+    pack = WarmImages(tmp_path, {}, "shape", "120")
+    pack.put(args, (counted, None))
+    pack.close()
+    assert pack.get(args) is None and not pack.index.exists()
+
+
+def test_an_old_count_with_a_valid_digest_is_replaced(tmp_path):
+    args = dict(source="plain")
+    old = WarmImages(tmp_path, {}, "shape", "120")
+    old._write_image(old.key(args), b"\x7fELF\0__cov_buf\0", None)
+    old.close()
+    pack = WarmImages(tmp_path, {}, "shape", "120")
+    with pytest.warns(RuntimeWarning, match="recompiling"):
+        assert pack.get(args) is None
+    plain = (b"\x7fELFplain", None)
+    pack.put(args, plain)
+    pack.close()
+    assert WarmImages(tmp_path, {}, "shape", "120").get(args) == plain
+
+
 def test_parallel_publish_keeps_both_members(tmp_path):
     one = WarmImages(tmp_path, {}, "shape", "120")
     two = WarmImages(tmp_path, {}, "shape", "120")

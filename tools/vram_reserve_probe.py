@@ -207,8 +207,42 @@ def mode_law() -> dict:
 
 _SYMBOL = re.compile(
     r'extern\s+"C"\s+__global__\s+'
-    r'(?:__launch_bounds__\s*\([^)]*\)\s*)?'
+    r'(?:__(?:launch_bounds|maxnreg)__\s*\([^)]*\)\s*)?'
     r'void\s+([A-Za-z_][A-Za-z0-9_]*)')
+
+
+def _fast_sbm_frame() -> dict[str, int]:
+    """Measure just the entries compiled into this process's forecast program."""
+    import cupy as cp
+    from gpuwm.core import fast_sbm_cuda as sbm
+    from gpuwm.core.kernels import kernel_local_size_bytes
+
+    module = sbm.module(cp.cuda.Device().id)
+    names = set(_SYMBOL.findall(sbm.module_source()))
+    unit = "fast_sbm" if sbm.by_cells() else "fast_sbm_columns"
+    return {unit: max(kernel_local_size_bytes(module.get_function(name)) for name in names)}
+
+
+def fast_sbm_frames() -> dict[str, int]:
+    """Read both production images. Numerics locks at the first compilation."""
+    frames = {}
+    for mode, unit in (("fast", "fast_sbm"), ("strict", "fast_sbm_columns")):
+        result = subprocess.run(
+            [sys.executable, "-c", "import json; from tools.vram_reserve_probe import "
+             "_fast_sbm_frame; print(json.dumps(_fast_sbm_frame()))"],
+            cwd=ROOT, env={**os.environ, "GPUWM_NUMERICS": mode, "GPUWM_WRF_EXACT": "0"},
+            stdout=subprocess.PIPE, text=True, check=True, timeout=600)
+        frames[unit] = json.loads(result.stdout.splitlines()[-1])[unit]
+    return frames
+
+
+def history_deflate_frame(cp) -> int:
+    """Read the history writer's four functions with its actual block size."""
+    from gpuwm.core.kernels import kernel_local_size_bytes
+    from gpuwm.io.history_deflate import _unit
+
+    return max(kernel_local_size_bytes(function)
+               for function in _unit(cp, cp.cuda.runtime.getDevice()))
 
 
 def mode_frames() -> dict:
@@ -226,9 +260,12 @@ def mode_frames() -> dict:
                                       load_production_kernel_unit)
 
     kdir = ROOT / "gpuwm" / "core" / "kernels"
-    frames: dict[str, int] = {}
+    frames = fast_sbm_frames()
+    frames["history_deflate"] = history_deflate_frame(cp)
     uncompilable: list[str] = []
     for path in sorted(kdir.glob("*.cu")):
+        if path.stem in frames:
+            continue
         try:
             if path.stem in PRODUCTION_LOADED_KERNEL_UNITS:
                 # Compiled only through its own loader; measure that image.

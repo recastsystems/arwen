@@ -245,8 +245,8 @@ def frame(slot, src, fields, keys_cfg, cyc, vh, out_dir, gov, gap):
                       **({"fill": keys_cfg["fill"][k]} if k in keys_cfg["fill"] else {})} for k in order]}
     tmp = out_dir / f"v{vh:02d}.grib2.part"
     tmp.write_bytes(out)
-    tmp.rename(out_dir / f"v{vh:02d}.grib2")
-    (out_dir / f"v{vh:02d}.json").write_text(json.dumps(meta))
+    tmp.replace(out_dir / f"v{vh:02d}.grib2")
+    (out_dir / f"v{vh:02d}.json").write_text(json.dumps(meta), encoding="utf-8")
     return vh, ("ok" if not missing else f"ok, missing {missing}"), len(out)
 
 
@@ -276,7 +276,7 @@ def assemble(cycle, hours, work, slots, *, sources=SOURCES, local_root="", step=
     """Write WORK/members/<slot>/vHH.grib2 for every slot and hour; returns the summary it also writes to
     WORK/fetch-<cycle>.json (slots: hour to status, or why the slot has none)."""
     ROOT[0] = str(local_root)
-    cfg = json.loads(pathlib.Path(sources).read_text())
+    cfg = json.loads(pathlib.Path(sources).read_text(encoding="utf-8"))
     cyc0 = dt.datetime.strptime(cycle, "%Y%m%d%H")
     h0, _, h1 = hours.partition("-")
     h0, h1 = int(h0), int(h1 or h0)
@@ -295,7 +295,7 @@ def assemble(cycle, hours, work, slots, *, sources=SOURCES, local_root="", step=
             (d / "slot.json").write_text(json.dumps({"slot": name, "source": slot["source"], "cycle": cyc.strftime("%Y%m%d%H"),
                                                      "lag": slot["lag"], "label": slot["label"], "winds": src["winds"],
                                                      **({"member": slot["member"]} if "member" in slot else {}),
-                                                     **({"earth_radius_m": src["earth_radius_m"]} if "earth_radius_m" in src else {})}))
+                                                     **({"earth_radius_m": src["earth_radius_m"]} if "earth_radius_m" in src else {})}), encoding="utf-8")
             gov = govs.setdefault(slot["source"], Governor(src["rate_per_min"]))
             gap = 8_000_000 if src["rate_per_min"] else 1_000_000
             fields = expand(src, cfg["levels"])
@@ -313,7 +313,7 @@ def assemble(cycle, hours, work, slots, *, sources=SOURCES, local_root="", step=
             if isinstance(report[name], dict):
                 report[name][f"v{vh:02d}"] = status
     summary = {"cycle": cycle, "seconds": round(time.time() - t0, 1), "bytes": total, "slots": report}
-    (work / f"fetch-{cycle}.json").write_text(json.dumps(summary, indent=1))
+    (work / f"fetch-{cycle}.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     return summary
 
 

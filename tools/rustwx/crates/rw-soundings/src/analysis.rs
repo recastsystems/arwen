@@ -98,7 +98,7 @@ pub struct Analysis {
 
 /// Build the bridge column from a raw column. Same convention as rw-ui
 /// `skewt::build_sounding_column` (production `wxprofile_sounding_render`):
-/// start at the model surface (psfc / orography / 2 m T,Td / 10 m wind),
+/// start at the model surface (pressure at the ground / orography / 2 m T,Td / 10 m wind),
 /// drop levels at or below it (p >= psfc - 0.1 hPa or z <= orog + 1 m),
 /// keep p strictly decreasing and z strictly increasing, clamp Td <= T,
 /// drop non-finite levels. Omega is carried when every kept level has it.
@@ -561,7 +561,7 @@ mod tests {
         let v: Vec<f64> = (0..n).map(|k| 3.0 - k as f64 * 0.1).collect();
         let omega: Vec<f64> = (0..n).map(|k| -0.19 + k as f64 * 0.01).collect();
         let sfc = Sfc { psfc_hpa: p[0], orog_m: z[0], t2_c: t[0], td2_c: td[0], u10: u[0], v10: v[0] };
-        RawColumn { p, z, t, td, u, v, omega, sfc }
+        RawColumn { p, z, t, td, u, v, omega, sfc, above_ground_m: None }
     }
 
     /// A column and its mirror image across the equator (the same place's latitude and the meridional wind negated)
@@ -646,6 +646,7 @@ mod tests {
             p: list("p"), z: list("z"), t: list("t"), td: list("td"), u: list("u"), v: list("v"), omega: vec![],
             sfc: Sfc { psfc_hpa: one("psfc_hpa"), orog_m: one("orog_m"), t2_c: one("t2_c"), td2_c: one("td2_c"),
                        u10: one("u10"), v10: one("v10") },
+            above_ground_m: None,
         };
         let meta = SoundingMetadata { latitude_deg: Some(lat), longitude_deg: Some(-97.0), ..Default::default() };
         (to_column(&raw, meta).unwrap(), v)

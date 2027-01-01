@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import threading
 import time
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -124,6 +125,8 @@ def served(monkeypatch, tmp_path):
 
     for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
+    # Drop any proxy handler built before this fixture cleared the environment.
+    monkeypatch.setattr(urllib.request, "_opener", None)
     # Its own box connection slots, so another gpuwm process on the machine cannot narrow the pool.
     monkeypatch.setenv("GPUWM_FETCH_CONNECTION_DIR", str(tmp_path / "slots"))
     monkeypatch.delenv("GPUWM_FETCH_MAX_CONNECTIONS", raising=False)

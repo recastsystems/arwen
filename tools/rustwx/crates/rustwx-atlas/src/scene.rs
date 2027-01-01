@@ -224,7 +224,9 @@ impl Scene {
         let mut lay = |l: &[Line], width: f32, soft: f32, color: Rgb, alpha: f32| if !l.is_empty() { lines.push(Drawn { mask: ink::stroke(l, width, soft, nx, ny), color, alpha }) };
         let mut shields = Vec::new();
         let long = |l: &Line, least: f32| extent(l) > least;
-        lay(&of(pack::COUNTY), 0.8 * u, 1.0, theme.line, if theme.dark { 0.3 } else if span < 5.0 { 0.34 } else { 0.2 });
+        // On a map of a few miles the county lines say where it is.
+        let small = wish.town_scale && span < 2.5;
+        lay(&of(pack::COUNTY), if small { 1.2 } else { 0.8 } * u, 1.0, theme.line, if theme.dark { 0.3 } else if small { 0.62 } else if span < 5.0 { 0.34 } else { 0.2 });
         // The fine road lines of a town come from the pack; from farther off the numbered roads of the storm map.
         if let Some(geo) = assets.roads.as_ref().filter(|_| span < 9.0) {
             let b = [bw, bs, be, bn];

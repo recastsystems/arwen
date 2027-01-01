@@ -139,12 +139,31 @@ impl Stand {
     }
 }
 
-/// The names the frame carries, best first: at most `max_count`, `min_spacing_km` apart.
+/// The names the frame carries, best first. None asks the caller to keep
+/// the US catalogue's own ranking when no other label qualifies.
 pub(super) fn select(
-    candidates: Vec<(Candidate, Stand)>,
+    mut candidates: Vec<(Candidate, Stand)>,
     max_count: usize,
     min_spacing_km: f64,
-) -> Vec<SelectedPlace> {
+    density: super::PlaceLabelDensityTier,
+) -> Option<Vec<SelectedPlace>> {
+    use super::PlaceLabelDensityTier;
+    candidates.retain(|(_, stand)| stand.edge >= EDGE_SHARE);
+    // A village just over the border used to switch a major-city US
+    // frame to a different ranking even if it was outside the drawn map.
+    // Match the US presets' tier on both sides of a mixed frame. Sparse
+    // frames with no US presets still have their local landmarks.
+    if candidates.iter().any(|(place, _)| !place.slug.starts_with(SLUG_PREFIX)) {
+        let minimum = match density {
+            PlaceLabelDensityTier::Major => MAJOR_POPULATION,
+            PlaceLabelDensityTier::MajorAndAux => AUX_POPULATION,
+            _ => 0.0,
+        };
+        candidates.retain(|(place, _)| !place.slug.starts_with(SLUG_PREFIX) || place.population >= minimum);
+        if !candidates.iter().any(|(place, _)| place.slug.starts_with(SLUG_PREFIX)) {
+            return None;
+        }
+    }
     let score = |candidate: &Candidate, stand: &Stand| {
         let people = ((candidate.population.max(1.0).log10() - 3.0) / 4.0).clamp(0.0, 1.0);
         let interior = (stand.edge / 0.25).clamp(0.0, 1.0);
@@ -153,7 +172,6 @@ pub(super) fn select(
     };
     let mut ranked: Vec<(f64, Candidate, Stand)> = candidates
         .into_iter()
-        .filter(|(_, stand)| stand.edge >= EDGE_SHARE)
         .map(|(candidate, stand)| (score(&candidate, &stand), candidate, stand))
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)));
@@ -177,7 +195,7 @@ pub(super) fn select(
             ranking_score,
         });
     }
-    kept
+    Some(kept)
 }
 
 #[cfg(test)]
@@ -221,5 +239,13 @@ mod tests {
         let bounds = (-100.0, -92.0, 36.0, 43.0);
         assert!(candidates(bounds, MAJOR_US_CITY_PRESETS).is_empty());
         assert!(!names(bounds, 8, 180).is_empty());
+    }
+
+    #[test]
+    fn a_village_at_the_edge_of_the_iowa_map_keeps_the_major_city_order() {
+        let bounds = (-105.35, -82.65, 34.5, 48.0);
+        let found = names(bounds, 12, 300);
+        assert!(!found.iter().any(|name| name == "Thessalon"), "{found:?}");
+        assert!(found.iter().any(|name| name.starts_with("Des Moines")), "{found:?}");
     }
 }

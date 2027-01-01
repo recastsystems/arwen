@@ -114,7 +114,8 @@ def module_source(kmax: int, kernel_dir=None, version: str = DEFAULT_GENERATION)
         source = source.replace("#define NTU_SINF(x)   glibc_sinf(x)", "#define NTU_SINF(x) sinf(x)")
         source = source.replace("#define NTU_LGAMMAF(x) ntu_log_gamma(x)", "#define NTU_LGAMMAF(x) lgammaf(x)")
         source = source.replace("#define NTU_ATANF(x)  ((float)atan((double)(x)))", "#define NTU_ATANF(x) atanf(x)")
-    return source
+    from gpuwm.core.ntu_corrections import loops_end_by_their_condition
+    return loops_end_by_their_condition(source)
 
 
 def compile_options() -> tuple[str, ...]:

@@ -370,6 +370,12 @@ cpu  tools/rustwx  rustwx-radarscreen  5
 # is us.  Floor raised by the radar scale selection test, 2026-10-03.
 cpu  tools/rustwx  rw-wrfbatch  115
 
+# rw-storms: the storm finder behind `gpuwm hunt` (`rw_wrfbatch --storms`): which storms a forecast has, where a moving
+# nest goes next and when its storm is over. It decides what hours of a card are spent on, and a wrong answer looks like
+# a storm that was not there. 6 lib + 12 find + 7 find_nests + 3 sum; the one real case (find_mirrored) is ignored here.
+# Floor is its first green run, 2026-12-31.
+cpu  tools/rustwx  rw-storms  28
+
 # Native simulated radar: model-column conversion, preserved wind missingness,
 # beam physics, writer metadata and pre-allocation resource refusals. Prevents
 # plausible radar volumes with wrong atmospheric conventions or unbounded

@@ -189,8 +189,9 @@ def test_the_fused_mixing_and_the_batched_members_decline_the_layer():
     from gpuwm.ensemble.batch_mixing import workspace_specs
     from gpuwm.ensemble.batch_state import BatchStateUnsupported
     damped = _cfg(diff_opt=2, km_opt=4, bl_pbl_physics=1)
-    assert holds("ARWEN_PLUS_MIXING", dataclasses.replace(damped, damp_opt=3))
-    assert not holds("ARWEN_PLUS_MIXING", damped)
+    root = dataclasses.replace(damped, specified=True)            # ArWen+ joins the parts of a forced domain only
+    assert holds("ARWEN_PLUS_MIXING", dataclasses.replace(root, damp_opt=3))
+    assert not holds("ARWEN_PLUS_MIXING", root)
     with pytest.raises(BatchStateUnsupported, match="damp_opt = 1"):
         workspace_specs(damped)
 

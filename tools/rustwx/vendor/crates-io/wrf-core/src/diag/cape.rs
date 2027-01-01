@@ -120,7 +120,7 @@ pub(crate) fn compute_cape_fields_el(
             Some(a) if a > 0.0 => f.q2_lake_corrected(t, a)?,
             _ => f.q2(t)?.to_vec(),
         };
-        Ok(([f.full_pressure(t)?, f.temperature_c(t)?, f.qvapor(t)?, f.height_agl(t)?, f.psfc(t)?], t2, q2))
+        Ok(([f.full_pressure(t)?, f.temperature_c(t)?, f.qvapor(t)?, f.height_agl(t)?, f.ground_pressure(t)?], t2, q2))
     };
     let make = |(fields, t2, q2): ([SharedField; 5], Vec<f64>, Vec<f64>)| {
         Ok(lift_parcel(fields, &t2, &q2, (f.nx, f.ny, f.nz), parcel_type, top_m))

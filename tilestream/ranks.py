@@ -233,26 +233,11 @@ def rank_placements(devices):
     return rows
 
 
-_GIL_NOTICE_GIVEN = False
-
-
 def _gil_notice(ranks, report):
-    """Say once per process that rank threads are taking turns."""
-    global _GIL_NOTICE_GIVEN
-    if ranks < 2 or not report["gil_enabled"] or _GIL_NOTICE_GIVEN:
-        return
-    _GIL_NOTICE_GIVEN = True
-    if report["free_threaded_build"]:
-        why = ("this free-threaded Python re-enabled its interpreter lock "
-               "(PYTHON_GIL=%s); start it with PYTHON_GIL=0"
-               % (report["python_gil_env"] or "unset, and an extension import"))
-    else:
-        why = ("Python %s is a GIL build; run under a free-threaded "
-               "python3.14t to step the cards at once (install.sh and "
-               "install.ps1 make .venv on it by default; gpuwm doctor "
-               "prints the steps)" % report["python"])
-    print(f"[devices] {ranks} rank threads share one interpreter lock, so the "
-          f"cards take turns on the host: {why}", file=sys.stderr, flush=True)
+    """Use the same advice as the launcher, including its once-only check."""
+    if ranks > 1 and report["gil_enabled"]:
+        from gpuwm.free_threading import refuse_multi_card_under_gil
+        refuse_multi_card_under_gil(ranks, "ranked forecast", report=report)
 
 
 class _RankStepTiming:

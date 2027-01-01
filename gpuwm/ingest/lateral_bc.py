@@ -324,6 +324,10 @@ class LateralBoundaries:
     #: at the edge that counts cells up to the middle of the domain reads it: the middle of a window is another cell.
     domain_shape: tuple[int, int] | None = field(default=None, kw_only=True)
 
+    #: The parent supplies these scalars through the specified boundary
+    #: and advection, with no additional source in precipitating columns.
+    advected_condensate: frozenset[str] = field(default=frozenset(), kw_only=True)
+
     def __post_init__(self):
         seams = tuple(self.seam_sides)
         unknown = sorted(set(seams) - {side for side, _ in _RELAX_SIDE_BITS})
@@ -3920,6 +3924,68 @@ def attach_lateral_boundaries(state, boundaries: LateralBoundaries, *,
     _allocate_evaluated_interval(state)
 
 
+def refresh_lateral_edges(state, first_sides, second_sides, *,
+                          start_seconds: float, end_seconds: float) -> None:
+    """Give the attached outer edges a new interval, in place on the card.
+
+    For a run whose edges are made while it runs (:mod:`gpuwm.live`).  Both
+    arguments are ``{side: {field: array}}`` in the coupled convention of
+    :func:`extract_lateral_side`, arrays on the card, with the fields and
+    shapes the edges were attached with.  ``first_sides=None`` goes on from
+    the values the tables have at ``start_seconds``.  Nothing is copied to
+    the host and nothing waits; the state's clock is not touched, which is
+    what a second :func:`attach_lateral_boundaries` would do.  The host
+    arrays of the attached interval stay the ones of the first attachment:
+    only its times are current.
+    """
+    resident = getattr(state, "_lateral_boundary_device", None)
+    boundaries = state.lateral_boundaries
+    if (resident is None or resident.rolling or resident.streaming_external
+            or len(resident.intervals) != 1):
+        raise RuntimeError(
+            "refresh_lateral_edges needs outer edges attached with one interval")
+    seconds = float(end_seconds) - float(start_seconds)
+    if not np.isfinite(seconds) or seconds <= 0.0:
+        raise ValueError("a boundary interval must end after it starts")
+    fields = resident.intervals[0].fields
+    sides = ("west", "east", "south", "north")
+    for given in (first_sides, second_sides):
+        if given is None:
+            continue
+        for side in sides:
+            if set(given[side]) != set(fields):
+                raise ValueError(
+                    f"the {side} edge has fields {sorted(given[side])}, the "
+                    f"attached ones are {sorted(fields)}")
+            for name in fields:
+                table = getattr(fields[name], side)
+                if table.time_law is not None:
+                    raise ValueError("edges with a time law cannot be refreshed")
+                if tuple(given[side][name].shape) != tuple(table.value.shape):
+                    raise ValueError(
+                        f"{name} on the {side} edge is {given[side][name].shape}, "
+                        f"the attached one {table.value.shape}")
+    past = np.float32(float(start_seconds) - boundaries.intervals[0].start_seconds)
+    for name, boundary in fields.items():
+        for side in sides:
+            table = getattr(boundary, side)
+            if first_sides is None:
+                table.value[...] = table.value + past*table.tendency
+            else:
+                table.value[...] = first_sides[side][name]
+            table.tendency[...] = (
+                second_sides[side][name] - table.value)/np.float32(seconds)
+    from dataclasses import replace
+    interval = replace(boundaries.intervals[0], start_seconds=float(start_seconds),
+                       end_seconds=float(end_seconds))
+    state.lateral_boundaries = replace(boundaries, intervals=(interval,))
+    resident.host_interval_indices = MappingProxyType({id(interval): 0})
+    # Whatever was evaluated from the old tables is stale.
+    resident.external_reload_count += 1
+    resident.evaluated_key = resident.outflow_key = resident.chem_packed_key = None
+    resident.ring_held.clear()
+
+
 def _carried_external_clock(state):
     """The clock an EXTERNAL re-attachment must preserve (task #219).
 
@@ -4602,6 +4668,8 @@ def apply_state_scalar_lateral_boundary(state, cfg, field_name, tendency, *,
         state, device_interval.fields[field_name].west.value.shape[-1],
         cfg.spec_zone, cfg.relax_zone, dt, spec_exp,
         wrf_real=bool(cfg.nested), timescale_s=timescale_s)
+    if apply_relax and field_name in getattr(state.lateral_boundaries, "advected_condensate", ()):
+        apply_relax = False  # keep the specified tendency, as in scalar_pack_frame
     apply_specified_relaxation(
         getattr(state, field_name), tendency, device_interval.fields[field_name],
         dtbc=dtbc, dt=dt,
@@ -5067,6 +5135,47 @@ def apply_flow_dependent_list(fields, u_flux, v_flux, spec_zone) -> bool:
         words.view(np.dtype(("V", words.nbytes))), u_flux, v_flux, np.int32(len(fields)), np.int32(spec_zone),
         np.int32(nz), np.int32(ny), np.int32(nx), np.int32(frame_count)))
     return True
+
+
+def open_child_outflow(state, u_flux, v_flux, zone):
+    """Use the child's particles on outgoing faces of the final scalar stencil.
+
+    The normal flux is sampled between the specified and free rows at
+    each height. Inflow retains the parent. A tile seam has no such face.
+    """
+    import cupy as cp
+    edges = state.lateral_boundaries
+    sides = _relax_side_mask(edges)
+    if not sides or zone < 1:
+        return
+    fields = tuple(q for name in edges.advected_condensate
+                   if (q := getattr(state, name, None)) is not None)
+    if not fields:
+        return
+    nz, ny, nx = fields[0].shape
+    if min(ny, nx) <= 2 * zone:
+        return
+    if (len(fields) <= FLOW_LIST and all(q.shape == (nz, ny, nx) for q in fields)
+            and u_flux.shape == (nz, ny, nx + 1) and v_flux.shape == (nz, ny + 1, nx)
+            and _raw_float32_c_arrays((*fields, u_flux, v_flux), cp)):
+        words = np.zeros(FLOW_LIST, dtype=np.uint64)
+        words[:len(fields)] = [q.data.ptr for q in fields]
+        frame = _perimeter_count(ny, nx, zone)
+        get_kernel("lbc_flow", "child_outflow")(
+            ((nz * frame + _THREADS - 1) // _THREADS, len(fields)), (_THREADS,),
+            (words.view(np.dtype(("V", words.nbytes))), u_flux, v_flux, np.int32(zone),
+             np.int32(nz), np.int32(ny), np.int32(nx), np.int32(frame), np.int32(sides)))
+        return
+    # Non-contiguous tile views use the same four face tests.
+    middle = slice(zone, -zone)
+    for bit, j, i, src_j, src_i, outgoing in (
+            (1, slice(None, zone), middle, slice(zone, zone + 1), middle, v_flux[:, zone:zone+1, middle] < 0),
+            (2, slice(-zone, None), middle, slice(ny-zone-1, ny-zone), middle, v_flux[:, ny-zone:ny-zone+1, middle] > 0),
+            (4, middle, slice(None, zone), middle, slice(zone, zone + 1), u_flux[:, middle, zone:zone+1] < 0),
+            (8, middle, slice(-zone, None), middle, slice(nx-zone-1, nx-zone), u_flux[:, middle, nx-zone:nx-zone+1] > 0)):
+        if sides & bit:
+            for q in fields:
+                q[:, j, i] = cp.where(outgoing, q[:, src_j, src_i], q[:, j, i])
 
 
 def apply_flow_dependent_boundary(field, u_flux, v_flux, spec_zone) -> None:

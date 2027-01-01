@@ -318,6 +318,8 @@ def engine_command(engine: Path, args: argparse.Namespace, *, store: Path,
     ]
     if size is not None:
         command += ["--width", str(size[0]), "--height", str(size[1])]
+    if getattr(args, "cf_bounds", None) is not None:
+        command += ["--bounds", args.cf_bounds]
     if getattr(args, "strip", None):
         command += ["--strip", "--strip-shape", str(args.strip)]
     if args.compare_reference_dir is not None:
@@ -365,7 +367,11 @@ def _relay(line: str, tally: dict) -> None:
     elif word == "LEFT_OUT" and len(fields) >= 4:
         print(f"render: {fields[1]} strip without {fields[2]}: {fields[3]}")
     elif word == "SOURCE" and len(fields) >= 6:
-        if fields[2] == "observed":
+        if fields[2] == "observed" and len(fields) == 8:
+            print(f"render: reference {fields[1]} estimated observation {fields[3]} "
+                  f"(file time {fields[6]}, estimated age {fields[7]} s) "
+                  f"product {fields[4]} from {fields[5]}")
+        elif fields[2] == "observed":
             print(f"render: reference {fields[1]} observed {fields[3]} "
                   f"product {fields[4]} from {fields[5]}")
         else:
@@ -396,6 +402,23 @@ def nothing_was_due(line: str) -> bool:
             and "skipped=0" not in words)
 
 
+#: Options of ``gpuwm render`` that change the map and that the comparison engine has no word for.
+NOT_ON_A_COMPARISON = (
+    ("cf_contours", "--contours"), ("cf_contour_file", "--contour-file"),
+    ("streamlines", "--streamlines / --barbs"), ("quivers", "--quivers"), ("overlays", "--overlays"),
+    ("annotate", "--annotate"), ("radar_colors", "--radar-colors"), ("ranges", "--range"), ("ladders", "--ladder"),
+    ("section", "--section"), ("isotherms", "--isotherms"))
+
+
+def refuse_what_a_comparison_cannot_draw(args: argparse.Namespace) -> None:
+    """THE BREAKAGE THIS PREVENTS: ``--compare mrms --bounds=...`` drew the whole domain and said nothing about the box."""
+
+    asked = [flag for name, flag in NOT_ON_A_COMPARISON if getattr(args, name, None) not in (None, [], "")]
+    if asked:
+        raise ValueError(f"--compare does not take {', '.join(asked)}: it draws the run beside its references, "
+                         "in the products' own colours. Leave that out, or draw the run alone without --compare")
+
+
 def compare_main(args: argparse.Namespace) -> int:
     """The ``--compare`` route of ``gpuwm render``."""
 
@@ -419,12 +442,19 @@ def compare_main(args: argparse.Namespace) -> int:
               "folder", file=sys.stderr)
         return 2
     try:
+        refuse_what_a_comparison_cannot_draw(args)
         listing = subprocess.run(
             [str(engine), "--list-products"], capture_output=True, text=True, encoding="utf-8",
             errors="replace", env=rustwx.renderer_env())
         if listing.returncode != 0:
             raise ValueError("native comparison catalogue failed: "
                              + (listing.stderr.strip() or str(listing.returncode)))
+        # Older engines still handle whole-domain comparisons. Require the
+        # native option only for a request that depends on it.
+        if (getattr(args, "cf_bounds", None) is not None
+                and "OPTION\t--bounds\tW,E,S,N" not in listing.stdout.splitlines()):
+            raise ValueError("this rw_compare cannot draw --bounds. Update the native renderer "
+                             "or omit --bounds to draw the whole domain")
         catalog = reference_catalog(listing.stdout)
         args.compare = ",".join(selected_references(args.compare, catalog))
         # No size: each panel's canvas follows the run's domain, as the
@@ -514,7 +544,7 @@ def register_arguments(parser: argparse.ArgumentParser) -> None:
         help="draw each frame beside ordered native references (for example "
              "hrrr,mrms or hrrr,rrfs,mrms), on one grid and colour scale. "
              "Forecast references share the valid time; observation panels "
-             "label their actual observation time. The native --list-products "
+             "label the observation time, estimated for MRMS composite reflectivity. The native --list-products "
              "catalogue lists references and supported products. WRFOUT may "
              "be frames or a run folder. The map rasters are filled on a "
              "CUDA card: the first one CUDA_VISIBLE_DEVICES exposes (CUDA's "

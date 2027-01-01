@@ -244,8 +244,8 @@ def fixes_the_tape_keeps_off() -> tuple[str, ...]:
     from gpuwm.core import (ice_size, mynn_radiation, mynn_surface, noah_ice_snow, noah_precip_heat, noah_rain,
                             pbl_budget, ruc_tier, start_sizes)
     return (noah_rain.ENV, noah_precip_heat.ENV, noah_ice_snow.ENV, mynn_surface.ZOLRI_SOLVE_ENV,
-            ruc_tier.CANOPY_DRIP_ENV, ruc_tier.GROUND_COVER_ENV, ruc_tier.SNOW_BOOKS_ENV, ruc_tier.SOIL_BOOKS_ENV,
-            ruc_tier.DRAINAGE_ENV, ruc_tier.LEAF_TRANSPIRATION_ENV, ruc_tier.GROUND_VAPOUR_ENV, ruc_tier.LEVEL_HEAT_ENV,
+            ruc_tier.CANOPY_DRIP_ENV, ruc_tier.GROUND_COVER_ENV, ruc_tier.SNOW_BOOKS_ENV, ruc_tier.SNOW_PARTS_ENV, ruc_tier.SNOW_MELT_SHARE_ENV,
+            ruc_tier.SOIL_BOOKS_ENV, ruc_tier.DRAINAGE_ENV, ruc_tier.LEAF_TRANSPIRATION_ENV, ruc_tier.GROUND_VAPOUR_ENV, ruc_tier.LEVEL_HEAT_ENV,
             *pbl_budget.ENVS, ice_size.ENV, mynn_radiation.RESOLVED_CLOUD_ENV,
             start_sizes.ENV, cold_saturation.ENV)
 
@@ -531,17 +531,31 @@ def kernel_dot_tests(captures: dict, jvp_handlers: dict, *, constants=None, seed
     out = {}
     for name in sorted(captures):
         with _precision.use("f64" if _precision.uses_double(name) else precision):
-            out[name] = _kernel_dot_test_row(on_card(captures[name]), name, jvp_handlers, constants, rng,
+            out[name] = _kernel_dot_test_row(on_card(captures[name], name), name, jvp_handlers, constants, rng,
                                              against_double=precision == "f32")
     return out
 
 
-def on_card(cap: dict) -> dict:
+def on_card(cap: dict, name: str = "") -> dict:
     """A captured launch with its arguments on the card (``Recorder.capture_on_host`` keeps them in host memory)."""
     import cupy as cp
-    return {**cap, "pre_args": tuple(
+    pre = [
         cp.asarray(a, order="F" if a.flags.f_contiguous and not a.flags.c_contiguous else "C")
-        if isinstance(a, np.ndarray) else a for a in cap["pre_args"])}
+        if isinstance(a, np.ndarray) else a for a in cap["pre_args"]]
+    # In the paired solves the first g-point tile starts with empty flux buffers.
+    # Later tiles accumulate those fluxes, except at the interior clear-sky
+    # levels, which no tile writes. Give scratch words a fixed scale before
+    # drawing dx. Zero would clip away the pass-through test in the differences.
+    if name in ("rrtmgp_lw_noscat_pair", "rrtmgp_sw_2stream_pair"):
+        gpt0, clear = (13, (8, 9)) if name == "rrtmgp_lw_noscat_pair" else (14, (9, 10))
+        if int(pre[gpt0]) == 0:
+            for i in cap["outputs"]:
+                pre[i] = cp.ones_like(pre[i])
+        else:
+            for i in clear:
+                pre[i] = pre[i].copy()
+                pre[i][:, 1:-1] = 1
+    return {**cap, "pre_args": tuple(pre)}
 
 
 def _kernel_dot_test_row(cap: dict, name: str, jvp_handlers: dict, constants, rng, *, against_double: bool) -> dict:
@@ -884,7 +898,7 @@ def kernel_difference_tests(captures: dict, jvp_handlers: dict, *, constants=Non
     rng = np.random.default_rng(seed)
     out = {}
     for name in sorted(captures):
-        cap = on_card(captures[name])
+        cap = on_card(captures[name], name)
         kernel, jvp = cap.get("launch"), jvp_handlers.get(f"{cap.get('module')}::{name}") or jvp_handlers.get(name)
         outs, pre, keys = cap["outputs"], cap["pre_args"], cap.get("keys", {})
         if kernel is None or jvp is None or not outs:

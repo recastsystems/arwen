@@ -2156,6 +2156,9 @@ def _species(state, cfg):
     """``(name, clamp, option)`` of every scalar the stage moves, or None when one of them has another last stage."""
     options = (cfg.moist_adv_opt, cfg.scalar_adv_opt, cfg.tracer_adv_opt, cfg.tracer_opt, cfg.madwrf_opt,
                len(_table(state)))
+    if cfg.mp_physics == 30:
+        from gpuwm.core.fast_sbm_groups import waiting
+        options += (waiting(state),)
     known = _SPECIES.get(state)
     if known is None or known[0] != options:
         from gpuwm.core.regional_speed import note_slow_path
@@ -2229,6 +2232,13 @@ def holds(state, cfg) -> bool:
                                       scalar_horizontal_order, vertical_orders)
     if moist.WRF_EXACT or not (arwen_plus.on(PART, cfg) or arwen_plus.moist_part(PART, cfg)):
         return False
+    if cfg.nested and arwen_plus.les_inner(cfg):
+        # A live parent supplies every transported scalar. With a partial table the ordinary
+        # first two stages retain advection along the unforced edge. The packed stage assumes
+        # a table replaces that tendency. Keep the ordinary updates for such a caller.
+        fields = _table(state)
+        if any(name not in fields for name in moist.moist_species(state)):
+            return False
     nz, ny, nx = state.p.shape
     return ((cfg.specified or cfg.nested) and scalar_horizontal_order(cfg) == 5
             and vertical_orders(cfg)[0] in VERTICAL_ADV_ORDERS and min(ny, nx) >= FIFTH_ORDER_STENCIL_AXIS
@@ -2271,7 +2281,9 @@ def _lateral(state, cfg, names, take: bool):
     width = interval.fields[forced[0]].west.value.shape[-1]
     fcx, gcx = lbc._resident_weights(state, width, cfg.spec_zone, cfg.relax_zone, dt, spec_exp,
                                      wrf_real=bool(cfg.nested), timescale_s=lbc.relax_timescale_seconds(cfg))
+    advected = getattr(state.lateral_boundaries, "advected_condensate", ())
     for part in _batches(forced, STAGE_MAX):
+        mask = sum(1 << i for i, name in enumerate(part) if name in advected) if advected else 0
         tables, sources, masses = [], [], []
         for name in part:
             boundary = interval.fields[name]
@@ -2285,7 +2297,8 @@ def _lateral(state, cfg, names, take: bool):
             masses.append(_ptr(state.mup if source is None else state.mup0))
         _kernel("scalar_pack_frame", len(part), False, 3 if (nz + 1) * (ny + 1) * (nx + 1) < 2**31 else 0)(
             ((nz * frame + _LINE - 1) // _LINE,), (_LINE,),
-            (_by_value(tables, sources, masses, [_ptr(out[name]) for name in part]),
+            (_by_value(tables, sources, masses, [_ptr(out[name]) for name in part],
+                       (mask,)),
              state.mub2d, state.c1h, state.c2h, fcx, gcx, np.float32(dtbc), np.int32(width),
              np.int32(cfg.spec_zone), np.int32(cfg.relax_zone), np.int32(rings),
              np.int32(nz), np.int32(ny), np.int32(nx), np.int32(frame), np.int32(sides)))

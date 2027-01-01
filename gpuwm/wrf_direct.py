@@ -350,11 +350,7 @@ class PreparedDomainArtifacts:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return npfiles.sha256_file(path)
 
 
 def _canonical(value) -> str:
@@ -526,6 +522,16 @@ def _require_agreement_with_the_registry() -> None:
 _require_agreement_with_the_registry()
 
 
+def _terrain_drag_names(cfg):
+    """Use the prepared drag inventory, including computed fields such as ELVMAX."""
+    from types import SimpleNamespace
+
+    from gpuwm.static.orographic import required_static_fields_for
+
+    # A prepared header from before the generation selector runs the 4.7.1 drag.
+    return required_static_fields_for(SimpleNamespace(**{"gwdo_version": "wrf_471", **cfg}))
+
+
 def _physics_contract_bundle(
         contract_bundle: Mapping[str, object], mp_physics: int,
         run_config: Mapping[str, object] | None = None,
@@ -626,15 +632,14 @@ def _physics_contract_bundle(
 
     # WRF Registry.EM_COMMON:91,1181-1210: the selected drag scheme
     # reads these real-valued mass-grid statistics from wrfinput.
-    from gpuwm.static.orographic import required_static_fields
     cfg = run_config or {}
-    for name in required_static_fields(cfg.get("topo_wind", 0), cfg.get("gwd_opt", 0)):
+    for name in _terrain_drag_names(cfg):
         if name not in input_names:
             spec = copy.deepcopy(surface_prototype)
             spec["name"] = name
             spec["attributes"]["description"] = f"Subgrid orographic statistic {name}"
             spec["attributes"]["units"] = (
-                "m2" if name == "VAR_SSO" else "m" if name.startswith("VAR") else "")
+                "m2" if name == "VAR_SSO" else "m" if name.startswith("VAR") or name == "ELVMAX" else "")
             input_contract["variables"].append(spec)
 
     bdy_names = {item["name"] for item in bdy_contract["variables"]}
@@ -1737,9 +1742,8 @@ def _require_rebuilt_footprint(geometry: Mapping[str, object],
 
 def _terrain_drag_export_fields(static, cfg, shape):
     """Carry required prepared statistics without inventing missing values."""
-    from gpuwm.static.orographic import required_static_fields
     result = {}
-    for name in required_static_fields(cfg.get("topo_wind", 0), cfg.get("gwd_opt", 0)):
+    for name in _terrain_drag_names(cfg):
         if name not in static:
             raise ValueError(f"WRF export missing required terrain-drag statistic {name}")
         value = np.asarray(static[name], dtype=np.float32)

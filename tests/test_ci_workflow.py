@@ -196,7 +196,7 @@ def test_the_platform_partition_preserves_all_release_stage1_coverage():
     windows = set(run_stage1.selected_files(REPOSITORY_ROOT, platform="windows"))
     assert len(native) >= 30 and all(native.values())
     assert set(native) <= stage1 <= linux
-    assert linux - windows == set(native)
+    assert linux - windows == {name for name, why in native.items() if why.startswith(run_stage1.LINUX_ONLY)}
     assert stage1 <= linux | windows
     assert "tests/test_obs_radar_grid.py" in native and "tests/test_obs_radar_grid_v2.py" in native
     assert not set(native).intersection(run_stage1.publication_files(REPOSITORY_ROOT))
@@ -471,8 +471,9 @@ def test_native_integration_lanes_build_the_bridges_before_testing(lane):
                 "cpu": "python tools/battery/run_stage1.py"}.get(lane, "python -m pytest"))
     assert job.index("uses: ./.github/actions/build-native") < job.index(command)
     if lane == "cpu":
-        assert "if: matrix.platform == 'linux'" in job
-        assert "separate Windows native Rust job remains" in job
+        # Both systems build them: up to 3.1.4 the Windows leg did not, and 3,741 tests of one shard were red for it.
+        assert "if: matrix.platform" not in job and "GPUWM_RW_FETCH" not in job
+        assert "separate Windows native Rust" in job
     native = (REPOSITORY_ROOT / ".github/actions/build-native/action.yml").read_text(encoding="utf-8")
     for workspace in ("grib1_bridge", "rustwx", "region_global_dealias", "rw_wps"):
         assert f"tools/{workspace}" in native
@@ -495,34 +496,6 @@ def test_hosted_validation_stages_declared_external_tables_before_testing(lane):
     install = 'python -m pip install -e ./gpuwm-data -e ./gpuwm-kernels -e ./gpuwm-kernels-startup -e ./gpuwm-native -e ".[dev]"'
     assert job.index(install) < job.index(stage) < job.index(test_command)
     assert job.index("uses: ./.github/actions/build-native") < job.index(stage)
-
-
-def test_the_windows_cpu_leg_stages_tables_through_a_fetcher_it_built():
-    """fetch-tables pin-checks every table through rw_fetch, not Python.
-
-    The breakage, named: the windows-2025 cpu leg builds no natives, so its
-    staging step found no rw_fetch, refused every table (exit 2, measured
-    without a reachable native) and stopped the job before Stage 1; with the
-    tables staged, 58 cases in six Stage 1 files (table, fork-table,
-    geography, static-asset, DA object and dust-static staging) refused the
-    same way.  The leg builds the fetcher alone, outside the tree, and names
-    it to the staging step and to Stage 1.
-    """
-
-    job = "\n".join(_job("cpu"))
-    fetcher ="- name: the table fetcher for the leg that builds no natives"
-    stage = "- name: stage the declared external Thompson tables"
-    stage1 = "- name: the CPU-runnable estate"
-    assert job.index(fetcher) < job.index(stage) < job.index(stage1)
-    fetcher_block = job[job.index(fetcher):job.index(stage)]
-    assert "if: matrix.platform == 'windows'" in fetcher_block
-    assert "CARGO_TARGET_DIR: ${{ runner.temp }}/rw-fetch-target" in fetcher_block
-    build = _step_run("cpu", "the table fetcher for the leg that builds no natives")
-    assert "cargo build --release --locked --offline -p rw-fetch" in build
-    named = ("GPUWM_RW_FETCH: ${{ matrix.platform == 'windows' && format("
-             "'{0}/rw-fetch-target/release/rw_fetch.exe', runner.temp) || '' }}")
-    assert named in job[job.index(stage):job.index(stage1)]
-    assert named in job[job.index(stage1):]
 
 
 def test_rust_tests_run_the_battery_manifest_without_in_tree_target_mutation():

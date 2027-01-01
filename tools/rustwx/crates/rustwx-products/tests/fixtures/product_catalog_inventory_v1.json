@@ -228,6 +228,8 @@
       "lightning_threat_2",
       "lightning_threat_3",
       "low_cloud_cover",
+      "lowest_level_vorticity",
+      "lowest_level_wind",
       "middle_cloud_cover",
       "mslp_10m_wind_speed",
       "mslp_10m_winds",
@@ -295,6 +297,9 @@
       "nbm_qmd_prob_2m_temperature_above_316p483k",
       "nbm_qmd_prob_2m_temperature_below_270p928k",
       "nbm_qmd_prob_2m_temperature_below_273p15k",
+      "nest_2m_temperature",
+      "nest_reflectivity",
+      "nest_sea_level_pressure",
       "olr",
       "ozone_near_surface",
       "pm25_near_surface",
@@ -664,16 +669,16 @@
     }
   },
   "summary": {
-    "blocked_entries": 80,
+    "blocked_entries": 84,
     "derived_entries": 48,
-    "direct_entries": 340,
+    "direct_entries": 345,
     "experimental_entries": 15,
     "heavy_entries": 1,
-    "partial_entries": 307,
+    "partial_entries": 308,
     "proof_entries": 1,
     "proxy_entries": 2,
     "supported_entries": 51,
-    "total_entries": 438,
+    "total_entries": 443,
     "windowed_entries": 49
   }
 }

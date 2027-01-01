@@ -182,7 +182,7 @@ __device__ int nucl_fast(const NuclTab& N, const NuclBins& B, int& top, int& st,
     // r exceeds the previous radius. Equality there takes all of k.
     // The search stops at 1, so bin 2 always splits if visited.
     // Below the first radius, bin 1 is then taken whole, even if top is 1.
-    for (int k = top; k >= 1 && bits < __double_as_longlong(N.radius[k]); --k) {
+    for (int k = top; (k >= 1) & (bits < __double_as_longlong(N.radius[k])); --k) {      // one condition: one way out
       bottom = k;
       const float f = B.aero(k);
       if (f < 0 || !isfinite(f)) return 1;

@@ -342,7 +342,7 @@ def collect(packet, runs, observations, scorer, scoreboard, output, *, timezone_
     output.mkdir(parents=True, exist_ok=True)
     env = native_environment(output)
     abi = subprocess.run([str(binaries["rw_scoreboard"]), "--abi"], capture_output=True,
-                         text=True, env=env, timeout=60, check=False)
+                         text=True, env=env, timeout=60, check=False, encoding="utf-8", errors="replace")
     if abi.returncode or "scoreboard-v2" not in abi.stdout:
         from gpuwm.prep_output import why_it_stopped
         raise ValueError("the scoreboard executable does not implement the frozen v2 surface method."

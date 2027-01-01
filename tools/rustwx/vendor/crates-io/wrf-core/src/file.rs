@@ -1006,6 +1006,32 @@ impl WrfFile {
         self.cached_or_compute(&key, || self.read_var("PSFC", t))
     }
 
+    /// Pressure at the ground (Pa), where a parcel starts and a column's profile begins. Shape: `[ny, nx]`.
+    /// PSFC; on a grid finer than 2 km ([`crate::ground::starts_from_lowest_level`]) the lowest level's pressure brought to
+    /// the ground, with PSFC left only where that level cannot stand for it.
+    ///
+    /// THE BREAKAGE THIS PREVENTS: PSFC is the weight of the air column. In a storm on a 111 m grid it is up to 11 hPa off
+    /// the pressure under the levels, and the CAPE of a parcel started there was up to 600 J/kg off its own sounding's.
+    pub fn ground_pressure(&self, t: usize) -> WrfResult<SharedField> {
+        let psfc = self.psfc(t)?;
+        if !crate::ground::starts_from_lowest_level(self.global_attr_f64("DX").unwrap_or(f64::NAN)) {
+            return Ok(psfc);
+        }
+        let inputs = || Ok((self.full_pressure(t)?, self.temperature(t)?, self.qvapor(t)?, self.geopotential_stag(t)?));
+        self.stack(&format!("ground_pressure_{t}"), inputs, |(p, tk, qv, geopotential)| {
+            let n = self.nxy();
+            if psfc.len() != n || p.len() < n || tk.len() < n || qv.len() < n || geopotential.len() < 2 * n {
+                return Err(WrfError::DimMismatch(format!("the lowest level or PSFC does not hold {n} columns")));
+            }
+            Ok((0..n).into_par_iter().with_min_len(4096)
+                .map(|c| {
+                    let above = 0.5 * (geopotential[n + c] - geopotential[c]) / crate::ground::G;
+                    crate::ground::ground_pressure_pa(p[c], tk[c], qv[c], above).unwrap_or(psfc[c])
+                })
+                .collect())
+        })
+    }
+
     /// 2-m temperature (K). Shape: `[ny, nx]`.
     /// Use `t2_for_opts` when lake_interp may be active.
     pub fn t2(&self, t: usize) -> WrfResult<SharedField> {

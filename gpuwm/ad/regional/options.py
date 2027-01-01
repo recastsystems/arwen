@@ -23,7 +23,7 @@ is recorded, byte for byte as with nothing attached, whatever is set here.
     is omitted.  The radiation's cloud fraction (``rrtmgp.cal_cldfra1``) gets no
     derivative, and the in-cloud water paths are differentiated with cloud
     fraction fixed at the forecast's.  "live" (the default) differentiates both.
-``trace_ice`` (kg/kg, float, default 0.0, off; ``gpuwm sensitivity`` takes 1e-6 with Thompson)
+``trace_ice`` (kg/kg, float, default 0.0, off)
     Thompson gives ice that arrives without a number 5-micron crystals: 1.8e14
     crystals a kilogram, up to 999e3 a cubic metre.  Where a cell holds a trace
     of ice the exact derivative to it is therefore that of its number, and a

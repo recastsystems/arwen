@@ -389,9 +389,11 @@ cannot keep the process, the re-run is a child bound to the first process by
 a job object, so stopping either one stops both. An explicit `PYTHON_GIL` in
 the environment is respected. On an interpreter whose lock is on (a standard
 build, or `PYTHON_GIL=1`) a multi-card admission or forecast still runs and
-writes the same history bytes, slower: every multi-card door prints one line
-saying so and naming the remedy (install with `install.sh`, or run under
-`python3.14t` with `PYTHON_GIL=0`). Give `PYTHON_GIL=0` to the 3.14t command
+writes the same history bytes, slower: the first multi-card step prints two commands
+for a faster run. On ordinary Python, they create a separate 3.14t environment
+with `uv`, install the GPU package and activate it. On 3.14t, they clear
+an explicit lock setting and check the result with `gpuwm doctor`.
+Give `PYTHON_GIL=0` to the 3.14t command
 only, never to a whole shell: every Python 3.13 or later built with the lock
 refuses to start when it sees it ("Disabling the GIL is not supported by this
 build"), and so does the system `python3` of any tool the run calls when it is
@@ -420,9 +422,9 @@ domain's mass ledger adds the slabs' interior masses. That holds for
 `smoke`, `dust`, `gocart_primary`, `cams_aq` and the transport-only tracer sets, with a cumulus
 scheme too (state and history equal word for word; the ledger, which no step reads, is added up in another
 order and may differ by 2e-12 of each sum, or by 1e-14 of the species' largest sum plus 1e-7 kg where that is
-more; `tilestream.ranks_smoke_gate` and `tilestream.ranks_chem_gate`: two slabs that share one card). A set that runs another process
-(the sulfur of `gocart_lite` and `gocart_simple`, the fire model's own smoke) is refused with that
-process named. `cloud_shadow_3d =
+more; `tilestream.ranks_smoke_gate` and `tilestream.ranks_chem_gate`: two slabs that share one card). The sulfur process in
+`gocart_lite` and `gocart_simple` uses prescribed OH, H2O2 and NO3 on
+each slab. The fire model's own smoke remains unsupported. `cloud_shadow_3d =
 1` (experimental) splits: its ray to a low sun crosses more columns than a
 halo holds, so at each radiation call the ranks put the whole domain's cloud
 optical depth together on the host and each runs the slanted-path kernels over
@@ -719,6 +721,8 @@ admission's figures are printed), the domain streams over the cards instead: eac
 card sweeps its share of one tile plan out of one host store, so a domain larger
 than all its cards together runs on all of them (`gpuwm go` and `gpuwm run` on one
 domain; experimental). `mode = "on"` beside `count > 1` always streams it over the cards.
+The cards then share one store in the computer's memory, so tiles on one card can take less time: on two cards with 16 GB each a
+domain of 1,200 x 960 x 49 points took 462 s a forecast hour, on one of them 299 s (3.1.4). `--devices 1` runs it there.
 The streamed result is the resident one bit for bit: a 600 x 480 3 km grid over two
 cards held to 8 GiB each (`--vram-gib 8`) wrote the same 1 h histories as the grid
 whole on one card. A tree of several grids is split, never streamed over the cards,

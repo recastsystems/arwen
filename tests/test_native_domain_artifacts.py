@@ -602,7 +602,7 @@ def test_the_refusal_measures_the_staged_export_a_short_name_writes(
     assert refusal is not None
     assert "264 characters" in refusal
     assert "in a folder at least 5 characters shorter" in refusal
-    assert refusal.endswith(
+    assert refusal.replace("\\", "/").endswith(
         "wrf-native-input.tmp-4294967295/.root-export.tmp-4294967295/"
         "manifest.json")
     assert published_path_refusal(output, wrf_export=False) is None

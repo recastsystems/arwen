@@ -583,7 +583,7 @@ def test_live_replacement_process_is_not_completion(transition, monkeypatch, own
         env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     c.processes.append(stranger)
     assert select.select([stranger.stdout], [], [], WATCHDOG)[0]
-    assert stranger.stdout.readline() == b"R\n"
+    assert stranger.stdout.readline().rstrip() == b"R"
     try:
         with watching(c, monkeypatch) as w:
             expect_wait(w)

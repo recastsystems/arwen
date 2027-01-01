@@ -271,3 +271,68 @@ def test_the_reset_puts_the_probe_back_where_the_environment_left_it():
         dycore._WRF_CFL_PROBE = was
         dycore._WRF_CFL_STAT.pop(9002, None)
         dycore._WRF_CFL_CALLS.pop(9002, None)
+
+
+@pytest.mark.parametrize("ceiling, expected", [
+    ((36, 0), 1.408),       # longer storm-scale step
+    ((617, 20), 1.408),     # already lowered to 30.85 s by the launch winds
+    ((-1, 0), 0.9),         # ordinary WRF clock
+])
+def test_jet_growing_inside_the_domain_after_launch(ceiling, expected):
+    """A diagonal jet at one level must not hide behind the separate maxima."""
+    from types import SimpleNamespace
+    from gpuwm.core import dycore
+    from gpuwm.core.cfl_member import member_cfl_scope
+
+    nz, ny, nx = 49, 150, 150
+    cfg = SimpleNamespace(
+        grid_id=9803, nz=nz, ny=ny, nx=nx, dx=3000., dy=3000., dt=30.,
+        zadvect_implicit=1, w_crit_cfl=2., use_adaptive_time_step=True,
+        target_hcfl=1.10, max_time_step=ceiling[0], max_time_step_den=ceiling[1])
+    state = SimpleNamespace(
+        mup=cp.zeros((ny, nx), DT), mub2d=cp.ones((ny, nx), DT),
+        c1f=cp.ones(nz+1, DT), c2f=cp.zeros(nz+1, DT), rdnw=cp.ones(nz, DT),
+        u=cp.zeros((nz, ny, nx+1), DT), v=cp.zeros((nz, ny+1, nx), DT),
+        msfu=cp.ones((ny, nx+1), DT), msfv=cp.ones((ny+1, nx), DT))
+    ww = cp.zeros((nz+1, ny, nx), DT)
+
+    def step():
+        for _ in range(3):
+            dycore.record_wrf_vertical_cfl(state, cfg, ww)
+        return dycore.take_wrf_cfl(cfg.grid_id)
+
+    with member_cfl_scope():
+        dycore.enable_wrf_cfl_recording()
+        state.u[30, 80, 70], state.v[30, 80, 71] = -90., 90.
+        assert step() == pytest.approx((0., 0.9))  # different columns
+        state.v[30, 80, 70] = 70.
+        assert step() == pytest.approx((0., expected))
+        state.v[30, 80, 70] = 0.
+        assert step() == pytest.approx((0., 0.9))  # no stale maximum
+        # Same cell, different staggered faces. Match the launch wind scan.
+        state.u[30, 80, 70], state.v[30, 80, 71] = 0., 0.
+        state.u[30, 80, 71], state.v[30, 81, 70] = 90., -70.
+        assert step() == pytest.approx((0., expected))
+
+
+def test_jet_uses_replay_dt_and_owned_columns_including_surface():
+    from types import SimpleNamespace
+    from gpuwm.core import dycore
+    from gpuwm.core.cfl_inventory import JET_WORD, WRF_CFL_WORDS
+
+    nz, ny, nx = 49, 150, 150
+    cfg = SimpleNamespace(
+        nz=nz, ny=ny, nx=nx, dx=3000., dy=3000., dt=30.,
+        zadvect_implicit=1, use_adaptive_time_step=True, target_hcfl=1.10,
+        max_time_step=36, max_time_step_den=0)
+    state = SimpleNamespace(
+        u=cp.zeros((nz, ny, nx+1), DT), v=cp.zeros((nz, ny+1, nx), DT),
+        msfu=cp.ones((ny, nx+1), DT), msfv=cp.ones((ny+1, nx), DT))
+    state.u[0, 20, 35], state.v[0, 20, 35] = 50., -30.
+    state.msfu[20, 35] = 1.2
+    state.v[0, 20, 34] = 250.  # halo
+    row = cp.zeros(WRF_CFL_WORDS, cp.uint32)
+    dt = cp.asarray([20.], DT)
+    dycore.record_jet_cfl(state, cfg, row, (35, 110, 20, 90), dt_buf=dt)
+    assert float(row[JET_WORD:].view(DT)[0]) == pytest.approx(90 * 20 / 3000 * 1.1 / 1.25)
+    assert not cp.any(row[:JET_WORD])

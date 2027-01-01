@@ -405,3 +405,15 @@ def test_each_folder_is_a_pass_of_its_own_with_the_other_frames_as_context(tmp_p
     assert go_cli._render_stage(plan, explain=False)
     assert [frames for frames, _ in passes] == [[old[1, 1]], fresh]
     assert old[1, 0] in passes[0][1] and {old[1, 0], old[1, 1]} <= set(passes[1][1])
+
+
+def test_history_coordinates_keep_the_existing_series_and_ground_hashes(tmp_path, monkeypatch):
+    import hashlib
+    from gpuwm import render
+    from gpuwm.io import npfiles
+    from test_render_rust import _write_wrfout
+
+    frame = _write_wrfout(tmp_path / "frame.nc", ("2026-09-27_00:00:00",))
+    native = render._history_series_identity(frame)
+    monkeypatch.setattr(npfiles, "Sha256", hashlib.sha256)
+    assert render._history_series_identity(frame) == native

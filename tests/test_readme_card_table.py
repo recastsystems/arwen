@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import without_switches
+
 REPO = Path(__file__).resolve().parents[1]
 ROW = re.compile(r"^\| (\d+) GB \| (\d+) x (\d+) \| (\d+) x (\d+) km \| (\d+\.\d\d) GiB \|$", re.M)
 
@@ -33,7 +35,7 @@ def test_both_pages_carry_the_same_table():
 @pytest.mark.parametrize("row", _tables()["README.md"], ids=lambda row: f"{row[0]}gb")
 def test_the_table_is_what_the_wizard_writes(row, tmp_path):
     # A process of its own, with no switch set: a test session turns the fast parts off, and they change the price.
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("GPUWM_", "ARWEN_"))}
+    env = without_switches()
     env.update(GPUWM_NO_LOCAL_GPU="1", PYTHONPATH=str(REPO))
     out = tmp_path / "card.toml"
     done = subprocess.run(

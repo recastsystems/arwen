@@ -33,7 +33,7 @@ TABLE = Path(__file__).resolve().parents[1] / "data" / "ncep_suite" / "sref_v7_m
 
 
 def table(path: Path = TABLE) -> dict:
-    t = json.loads(Path(path).read_text())
+    t = json.loads(Path(path).read_text(encoding="utf-8"))
     if t.get("schema") != "gpuwm-sref-members.v1":
         raise SystemExit(f"sref: {path} is not a gpuwm-sref-members.v1 table")
     return t
@@ -181,7 +181,7 @@ def arw_config(cycle: str, out: Path, members: list[str] | None = None, geog_roo
         lines += ["", "[[ensemble.trajectories]]", f'source = "{tr["source"]}"', f'cycle = "{src_cycle:%Y-%m-%dT%H}"']
         if tr["member"]:
             lines.append(f'member = "{tr["member"]}"')
-    Path(out).write_text("\n".join(lines) + "\n")
+    Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"out": str(out), "members": [m["member"] for m in rows], "start": f"{start:%Y-%m-%dT%H}",
             "source_cycle": f"{src_cycle:%Y-%m-%dT%H}"}
 
@@ -193,7 +193,7 @@ def rw_href_sources(out: Path, base: Path = SOURCES) -> dict:
     """rw-href sources (tables/sources.json layout) for the SREF members: the field rows and file patterns of
     each core live in sref_sources.json; the slots (one per member, named <core>_<member>) come from the member
     table, so a member added there is a slot here."""
-    b = json.loads(Path(base).read_text())
+    b = json.loads(Path(base).read_text(encoding="utf-8"))
     t = table()
     slots = {}
     for m in t["members"]:
@@ -203,7 +203,7 @@ def rw_href_sources(out: Path, base: Path = SOURCES) -> dict:
                                 f"{m['sref']['cumulus']}/{m['sref']['pbl_sfc']}/{m['sref']['microphysics']}/"
                                 f"{m['sref']['radiation']}, {m['sref']['soil']} soil, LBC {m['sref']['lbc']}"}
     r = {"_doc": b["_doc"], "levels": b["levels"], "keys": b["keys"], "sources": b["sources"], "slots": slots}
-    Path(out).write_text(json.dumps(r, indent=1) + "\n")
+    Path(out).write_text(json.dumps(r, indent=1) + "\n", encoding="utf-8")
     return {"out": str(out), "slots": len(slots)}
 
 
@@ -218,7 +218,7 @@ def nmb_roster(out: Path) -> dict:
                         "recipe": {"sref": m["sref"]}})
     r = {"schema": "woof-nam-roster.v1", "name": "sref_v7_nmb", "domain": t["grid"]["nmb"]["domain"],
          "source": "gefs", "members": members}
-    Path(out).write_text(json.dumps(r, indent=1) + "\n")
+    Path(out).write_text(json.dumps(r, indent=1) + "\n", encoding="utf-8")
     return {"out": str(out), "members": len(members)}
 
 

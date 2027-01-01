@@ -557,6 +557,7 @@ fn create(req: &Request, values: &[&[u8]], first: u64) -> Result<()> {
 /// The same file as `write`, value for value (every dimension, the record dimension still unlimited, every
 /// attribute and every variable in order, every word), in lossless compressed NetCDF-4: chunks byte-shuffled and
 /// deflated on every core by the engine's own writer (netcdf_writer::Nc4Writer, the one ArWen's history frames use),
+/// never by HDF5 on one thread. Lossless compression is the default since 2026-10-28. hexcore asks for it on
 /// history and diagnostics files only: native MPAS reads init, restart and LBC files through pnetcdf, which has no
 /// NetCDF-4 reader. A new file only: the writer cannot extend a file already on disk, so an append (a stream whose
 /// file holds several output times) or a record past the first is refused, naming why.

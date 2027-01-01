@@ -41,6 +41,9 @@ NAMED = {
     "W_MEAN": ("Mean Vertical Motion since Last Output", "mph", {"two_sided": [0.5, 1, 2, 3, 5, 10, 15, 20], "ramp": "down-up"}),
     "W": ("Vertical Motion", "mph", {"two_sided": [1, 2, 5, 10, 20, 30, 40, 60], "ramp": "down-up", "level": "size"}),
     "U": ("East-West Wind", "mph", WIND), "V": ("North-South Wind", "mph", WIND),
+    # 0 Pa until the first step has counted.
+    "MSLP_MAX": ("Sea-Level Pressure, Highest since Last Output", "mb", {"like": "mslp", "none": [0]}),
+    "MSLP_MIN": ("Sea-Level Pressure, Lowest since Last Output", "mb", {"like": "mslp", "none": [0]}),
     "UP_HELI_MAX": ("2-5 km Updraft Helicity, Highest since Last Output", "m² s⁻²", HELI),
     "UP_HELI_MAX01": ("0-1 km Updraft Helicity, Highest since Last Output", "m² s⁻²", HELI),
     "UP_HELI_MAX02": ("0-2 km Updraft Helicity, Highest since Last Output", "m² s⁻²", HELI),

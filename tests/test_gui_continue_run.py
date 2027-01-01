@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -99,8 +100,10 @@ def test_the_engine_starts_in_the_folder_the_page_made_and_still_refuses_an_earl
 
 def test_the_terminal_prints_the_line_that_goes_on(go_run):  # noqa: F811
     line = go_handoff.continue_line(go_run["config"], go_run["folder"])
-    assert line == (f"go: this forecast can go on from its checkpoint at 2024-05-07 01:00 UTC: "
-                    f"gpuwm resume {str(go_run['config'])} --outdir {go_run['folder']}")
+    introduction = "go: this forecast can go on from its checkpoint at 2024-05-07 01:00 UTC: "
+    assert line.startswith(introduction)
+    assert shlex.split(line[len(introduction):]) == [
+        "gpuwm", "resume", go_run["config"].as_posix(), "--outdir", go_run["folder"].as_posix()]
     for path in go_run["run"].iterdir():
         path.unlink()
     assert go_handoff.continue_line(go_run["config"], go_run["folder"]) is None

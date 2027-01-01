@@ -64,7 +64,7 @@ def fetch(row, *, cache=None, fields=None, progress=None) -> dict:
         path = cache / pin["member"]
         note = path.with_suffix(path.suffix + ".receipt.json")
         if path.is_file() and note.is_file():
-            kept = json.loads(note.read_text())
+            kept = json.loads(note.read_text(encoding="utf-8"))
             if (kept["archive_sha256"] == pin["archive_sha256"]
                     and kept["sha256"] == file_sha256(path)):
                 paths[field] = path
@@ -84,7 +84,7 @@ def fetch(row, *, cache=None, fields=None, progress=None) -> dict:
                 bundle.extract(pin["member"], scratch)
             (Path(scratch) / pin["member"]).replace(path)
         note.write_text(json.dumps({**got, "archive_sha256": pin["archive_sha256"],
-                                    "sha256": file_sha256(path)}, sort_keys=True) + "\n")
+                                    "sha256": file_sha256(path)}, sort_keys=True) + "\n", encoding="utf-8")
         paths[field] = path
     return paths
 

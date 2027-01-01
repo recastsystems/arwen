@@ -48,7 +48,8 @@ rewrite = ["dep:netcrust", "dep:netcdf-reader", "dep:ndarray"]
 
 [dependencies]
 # Lossless deflate for NetCDF-4 history frames (src/netcdf4_stream.rs), the
-# default"). zlib-rs is the pure-Rust zlib the workspace already locks.
+# history default since 2026-10-28 (lossless compression is the
+# default). zlib-rs is the pure-Rust zlib the workspace already locks.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # The digest of a restart file, taken while it is written (src/npz.rs); pure Rust, already locked by the workspace.
 sha2 = "0.10"

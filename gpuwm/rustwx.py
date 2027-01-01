@@ -2611,7 +2611,7 @@ def product_source_label() -> str:
 def run_cyclone_product_renderer(renderer: Path, manifest: Path):
     """Native moving-grid tracks, stamps, animation and weighted wind swaths."""
     import json
-    schema = json.loads(Path(manifest).read_text()).get("schema")
+    schema = json.loads(Path(manifest).read_text(encoding="utf-8")).get("schema")
     mode = "--tc-accumulator" if schema == "gpuwm.tc-accumulator.v1" else "--cyclone-products"
     result = subprocess.run([str(renderer), mode, str(manifest)],
                             capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env())
@@ -2727,7 +2727,7 @@ def compose_ensemble_sheet(renderer: Path, rows, output: Path, *, title, valid_t
                   "valid_time": str(valid_time)}
     with tempfile.TemporaryDirectory(prefix="ensemble-sheet-", dir=output.parent) as scratch:
         request = Path(scratch) / "request.json"
-        request.write_text(json.dumps(descriptor))
+        request.write_text(json.dumps(descriptor), encoding="utf-8")
         result = subprocess.run([str(renderer), "--ensemble-sheet", str(request)],
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env())
     if result.returncode or not output.is_file():
@@ -3310,7 +3310,7 @@ def run_solar_product_renderer(renderer: Path, request: Path):
                             capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env())
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'Rust solar products failed')
-    specification = __import__('json').loads(request.read_text())
+    specification = __import__('json').loads(request.read_text(encoding="utf-8"))
     receipt = Path(specification['out']) / 'receipt.json'
     if not receipt.is_file():
         raise RuntimeError('Rust solar products returned no receipt')

@@ -45,6 +45,12 @@ def test_a_fresh_start_that_lands_as_a_batch_begins_is_not_written_over(tmp_path
 
     def renderer(argv, **_kwargs):
         drawn.append(list(argv))
+        # The draw runs outside the lock. Give a waiting start time to
+        # acquire it, including the Windows byte-lock retry interval.
+        for item in started:
+            if isinstance(item, threading.Thread):
+                item.join(10.0)
+                assert not item.is_alive()
         if "--products" in argv and argv[argv.index("--products") + 1] == "radar":
             agent.cmd_render_end(_args(workspace))  # the fresh attempt's own end, once its picture is drawn
         return SimpleNamespace(returncode=0)
@@ -69,9 +75,6 @@ def test_a_fresh_start_that_lands_as_a_batch_begins_is_not_written_over(tmp_path
 
     monkeypatch.setattr(agent, "update_json", update)
     assert agent.cmd_render_loop(_args(workspace)) == 0
-    for item in started:
-        if isinstance(item, threading.Thread):
-            item.join(10.0)
     job = agent.read_json(folder / "render-job.json")
     assert job["attempt"] == 2 and job["products"] == "radar", job
     assert job["state"] == "finished"

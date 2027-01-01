@@ -3090,11 +3090,9 @@ def _hrrr_pacing_advice(*, pinned: str | None, mode: str, cached: bool,
 # ---------------------------------------------------------------------------
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    """Verify the stored payload in Rust. The caller owns the file identity and reuse checks."""
+    from gpuwm.io import npfiles
+    return npfiles.sha256_file(path)
 
 
 # Only fresh Rust publications enter this memo. Existing/resumed files still
@@ -3799,7 +3797,7 @@ def cached_request_complete(out: Path, *, source: str, cycle: datetime,
         # one does.
         if progress is not None:
             progress(f"fetch {source}: {out} holds .idx subsets fetched "
-                     "before subsets took PBLH/LCDC/MCDC/HCDC; the fetch "
+                     "before subsets checked HPBL/LCDC/MCDC/HCDC/CNWAT; the fetch "
                      "takes them again")
         return False
     vouched: list[tuple[Path, str]] = []
@@ -6185,16 +6183,27 @@ def _hrrr_landed_mode(entry: dict | None, records: int | None,
     return "full-file" if records > subset_ceiling else "idx-subset"
 
 
-def _hrrr_receipt_has_old_subsets(prior: dict, entries) -> bool:
-    """Does a receipt claim an atmosphere subset that predates the optional records?
+def _hrrr_optional_selectors() -> list[str]:
+    from tools import download_hrrr_native_subset as transport
 
-    A subset fetched before it took PBLH/LCDC/MCDC/HCDC
-    (``OPTIONAL_SURFACE_FIELDS``) carries no ``optional_surface`` key.
-    Next to a whole file or a current subset its hour selects a different
-    record set, which hrrr_grib2_bridge refuses, so the fetch sets it
-    aside and takes it again.  Whole files and current subsets mix
-    freely: they carry the same records for the bridge.
+    return list(transport.optional_surface_selectors(transport.OPTIONAL_SURFACE_FIELDS))
+
+
+def _hrrr_current_subset(entry: dict) -> bool:
+    """Was every optional record taken or checked against this hour's index?
+
+    Older subsets took HPBL and cloud layers but left out CNWAT, starting
+    leaves dry. Keep receipts that already name all records. Where a host
+    omits one, remember checking it so the next run can reuse the subset.
     """
+    taken = entry.get("optional_surface")
+    checked = entry.get("optional_surface_checked", [])
+    return (isinstance(taken, list) and isinstance(checked, list)
+            and all(item in taken or item in checked for item in _hrrr_optional_selectors()))
+
+
+def _hrrr_receipt_has_old_subsets(prior: dict, entries) -> bool:
+    """Does a receipt claim a subset predating the current surface inventory?"""
 
     from tools import download_hrrr_native_subset as range_transport
 
@@ -6206,7 +6215,7 @@ def _hrrr_receipt_has_old_subsets(prior: dict, entries) -> bool:
         entry.get("role") == "atmosphere"
         and _hrrr_landed_mode(entry, entry.get("records"), ceiling)
         == "idx-subset"
-        and "optional_surface" not in entry
+        and not _hrrr_current_subset(entry)
         for entry in entries)
 
 
@@ -7003,6 +7012,8 @@ class _HrrrBoxStore:
                                         if kind == "soil" else []),
                    "accept_inventory_change": bool(accept_inventory_change)}
             for kind in ("atmosphere", "soil")}
+        if mode != "full-file":
+            self._selection["atmosphere"]["optional_surface"] = _hrrr_optional_selectors()
         self._slots: dict[str, Path] = {}
         self._held: dict[str, object] = {}
         self._kinds: dict[str, str] = {}
@@ -7388,7 +7399,7 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
     previous = out / FETCH_MANIFEST_NAME
     previous_extras = ()
     if previous.is_file():
-        previous_extras = tuple(json.loads(previous.read_text()).get("native_extras", ()))
+        previous_extras = tuple(json.loads(previous.read_text(encoding="utf-8")).get("native_extras", ()))
     if (settled is not None and settled.known
             and set(extras) < set(previous_extras)):
         # The files here carry these records and more, so the rest of the
@@ -7772,10 +7783,10 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
             **({"box_store": box.adopted[dest_name]}
                if not downloaded and dest_name in box.adopted else {}),
             **({"runtime_surface": runtime_binding} if runtime_binding else {}),
-            # The optional surface records an atmosphere subset took
-            # (OPTIONAL_SURFACE_FIELDS); its presence marks a subset as
-            # current, so a resume keeps it beside whole files.
-            **({"optional_surface": optional_surface}
+            # Distinguish an unpublished record from an older fetch that
+            # never looked for it.
+            **({"optional_surface": optional_surface,
+                "optional_surface_checked": _hrrr_optional_selectors()}
                if optional_surface is not None else {}),
         }
 
@@ -7818,7 +7829,7 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                     continue
                 claimed = prior_entries.get(dest_name)
                 if claimed is not None:
-                    current = "optional_surface" in claimed
+                    current = _hrrr_current_subset(claimed)
                 else:
                     # A half-fetched hour no receipt claims: its census
                     # against the index kept beside it says whether it
@@ -7838,7 +7849,7 @@ def _fetch_hrrr_locked(*, cycle: datetime, hours: tuple[int, ...],
                     _quarantine_rejected(
                         out / dest_name, progress,
                         f"hrrr f{hour:02d} {kind} (subset fetched before "
-                        "subsets took PBLH/LCDC/MCDC/HCDC; fetching it "
+                        "subsets checked HPBL/LCDC/MCDC/HCDC/CNWAT; fetching it "
                         "again with them)")
         present = {dest_name: (hour, kept_mode(dest_name, kind))
                    for hour, dest_name in members

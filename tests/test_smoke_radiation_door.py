@@ -121,6 +121,7 @@ def test_explicit_on_goes_into_tiles_with_its_smoke(tmp_path, monkeypatch, capsy
     assert "the run keeps its smoke, in tiles" in capsys.readouterr().out
 
 
+@requires_cupy
 @pytest.mark.parametrize("no_tiles", ["they do not fit either", "--tiles off"])
 def test_explicit_on_cannot_fall_back_to_chemistry_off(tmp_path, monkeypatch, capsys, no_tiles):
     from gpuwm import smoke_execution

@@ -49,7 +49,8 @@ def test_mapped_grid_inventory(nx, ny):
     assert p.estimate.history_snapshot_bytes == 0
     assert p.estimate.ordinary > p.estimate.checkpoint
     assert p.estimate.reserve >= 4 * nx * ny * 50
-    assert p.peak_envelope_bytes == p.estimate.alloc_estimate_bytes + p.estimate.non_pool_device_bytes
+    assert p.peak_envelope_bytes == (p.estimate.alloc_estimate_bytes + p.estimate.non_pool_device_bytes
+                                     + p.estimate.whole_beside_bytes)
 
 
 def test_measured_cold_high_water_and_exact_auto_threshold():

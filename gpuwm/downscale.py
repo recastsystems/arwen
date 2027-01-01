@@ -1163,14 +1163,15 @@ def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
 CHILD_SETTING_OPTIONS = {
     "moist_adv_opt": "moist_adv_opt", "scalar_adv_opt": "scalar_adv_opt",
     "nwp_diagnostics": "nwp_diagnostics", "severe_diagnostics": "enable_severe_diagnostics",
+    "nssl_snow_number": "nssl_snow_number",
 }
 
 
 def given_child_settings(args) -> dict:
     """``{field: value}`` for each of :data:`CHILD_SETTING_OPTIONS` that was given."""
     given = {field: getattr(args, option, None) for option, field in CHILD_SETTING_OPTIONS.items()}
-    return {field: bool(value) if field == "enable_severe_diagnostics" else int(value)
-            for field, value in given.items() if value is not None}
+    kinds = {"enable_severe_diagnostics": bool, "nssl_snow_number": str}
+    return {field: kinds.get(field, int)(value) for field, value in given.items() if value is not None}
 
 
 def refuse_settings_beside_a_file(args) -> None:
@@ -2012,7 +2013,9 @@ def what_the_run_does(cfg, pricing, machine, *, no_memory_gate: bool = False):
         how, sentence = "whole", (
             f"{name} runs in one piece: it needs {need:.2f} GiB of the card"
             + ("." if machine is None else
-               f" and {machine.vram_bytes / 1024 ** 3:.2f} GiB is free."
+               f" and {machine.vram_bytes / 1024 ** 3:.2f} GiB is free"
+               + (" beside what this run holds of it already" if not told_to_start and machine.vram_bytes
+                  < pricing.estimate.peak_envelope_bytes else "") + "."
                + (" It starts all the same, as --no-memory-gate asks."
                   if told_to_start and machine.vram_bytes
                   < pricing.estimate.peak_envelope_bytes else "")))
@@ -2225,9 +2228,10 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
     """
     from datetime import datetime, timezone
 
+    from gpuwm.core.preflight import EXTERNAL_MARGIN_BYTES
     from gpuwm.experiment import experiment_from_run_config
 
-    _, limit = _budget_bytes(vram_gib, measured_free_bytes)
+    free, limit = _budget_bytes(vram_gib, measured_free_bytes)
     # The memory model is start-time independent; the wrapper needs A
     # datetime, and the child's real clock comes from the parent frames
     # at run time.
@@ -2273,9 +2277,12 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
             return False
         from gpuwm.config import RunConfig
         run = RunConfig(**merged)
+        downscale_pricing.settle_quietly(run)
         exp = experiment_from_run_config(run, estimate_epoch)
         estimate = downscale_pricing.estimate_child(
-            exp, vram_gib=float(vram_gib), profile=profile, parent_top_pa=parent_top_pa)
+            exp, vram_gib=float(vram_gib), profile=profile, parent_top_pa=parent_top_pa,
+            headroom_bytes=max(0, free - EXTERNAL_MARGIN_BYTES - limit),
+            **downscale_pricing.fused_block_room(run, free))
         priced[size] = estimate
         if estimate.peak_envelope_bytes <= limit:
             any_size_fit = True
@@ -2528,6 +2535,7 @@ def _refuse_follow_words_without_following(args) -> None:
     named = [flag for flag, value in (
         ("--follow-target", getattr(args, "follow_target", None)),
         ("--follow-path", getattr(args, "follow_path", None)),
+        ("--follow-path-again", getattr(args, "follow_path_again", None) or None),
         ("--follow-segment", getattr(args, "follow_segment", None)),
         ("--follow-boundary-field", getattr(args, "follow_boundary_field", None)),
         ("--follow-field", getattr(args, "follow_field", None)),
@@ -4056,10 +4064,11 @@ def _derived_static_table(args) -> str:
 
 def _resolve_static_policy(args, child_config, cfg):
     """The child's static policy: its config's ``[static]``, then the flags."""
-    from gpuwm.offline_child_geography import load_child_static_policy
+    from gpuwm.offline_child_geography import (
+        CHILD_PRESSURE_BALANCED, CHILD_TERRAIN_PARENT, load_child_static_policy)
 
     try:
-        return load_child_static_policy(
+        policy = load_child_static_policy(
             child_config, cfg, terrain=_flag_terrain(args),
             geog_root=getattr(args, "geog_root", None),
             highres_cache=getattr(args, "highres_cache", None),
@@ -4067,6 +4076,16 @@ def _resolve_static_policy(args, child_config, cfg):
             moving=bool(getattr(args, "moving_child", False)))
     except ValueError as error:
         raise OfflineChildContractError(str(error)) from error
+    # THE BREAKAGE: the two together did nothing and said nothing. A run that goes on keeps the options it began with.
+    if (policy.terrain == CHILD_TERRAIN_PARENT and policy.pressure != CHILD_PRESSURE_BALANCED
+            and not getattr(args, "carry_on", False) and not getattr(args, "restart", None)):
+        flag = _flag_pressure(args) == policy.pressure
+        said = f"--{policy.pressure}-pressure" if flag else f'[static] pressure = "{policy.pressure}"'
+        raise OfflineChildContractError(
+            f"{said} sets the pressure of a child on terrain of its own, and this child runs on its parent's terrain "
+            f"({'--parent-terrain' if _flag_terrain(args) else '[static] terrain'}) with the pressure its parent has "
+            "there: leave one of the two out.")
+    return policy
 
 
 def _own_geography_plan(policy, parent_frame, placement, *, cfg=None):
@@ -4243,6 +4262,11 @@ def register_cli(subparsers) -> None:
     parser.add_argument("--severe-diagnostics", type=int, choices=(0, 1), default=None,
                         help="a --point child's severe weather fields (enable_severe_diagnostics), off or on "
                              "(default: the parent's)")
+    from gpuwm.core.nssl2_contract import SNOW_NUMBERS
+    parser.add_argument("--nssl-snow-number", choices=tuple(SNOW_NUMBERS), default=None,
+                        help="a --point child with the two-moment NSSL microphysics: where snow that arrives without a "
+                             "number takes WRF 4.7.0's, nowhere (wrf_461), in the boundary data (edge) or in the start "
+                             "and the boundary data (wrf_470) (default: the parent's)")
     parser.add_argument("--point", default=None, metavar="LAT,LON",
                         help="derive the child around this point instead "
                              "of --child-config (gpuwm parents only): the "
@@ -4348,14 +4372,10 @@ def register_cli(subparsers) -> None:
                               "--max-boundary-interval-seconds")
     parser.add_argument("--parent-pressure", default=None,
                         action=argparse.BooleanOptionalAction,
-                        help="keep the parent's pressure on the child's own "
-                             "terrain at startup and after each move. By default "
-                             "both fixed and moving nests rebalance the column "
-                             "using dry air and vapour (WRF ndown). Useful for "
-                             "a small nest whose edge lies close to the storm. Tested on "
-                             "a nest at rest with more levels than its "
-                             "parent, and on a nest with the parent's "
-                             "levels through one move")
+                        help="retain the parent's storm pressure on the child's own terrain. "
+                             "Default for fixed moist children at 1 km or finer in fast mode. "
+                             "--no-parent-pressure uses the weight of dry air and vapour "
+                             "(WRF ndown), the moving and strict-mode default.")
     parser.add_argument("--all-water-pressure", action="store_true",
                         help="weigh rain, ice and cloud beside dry air and "
                              "vapour in the child's pressure on its own "
@@ -4532,6 +4552,10 @@ def register_cli(subparsers) -> None:
                         help="--follow-target path: timed points, JSON "
                              "{\"rows\":[{\"time\",\"lat\",\"lon\"}]} or CSV "
                              "valid_time,lat,lon")
+    parser.add_argument("--follow-path-again", action="store_true", dest="follow_path_again",
+                        help="--follow-target path: read the file again before each move, so whoever "
+                             "watches the run can correct where the child goes next; what has begun stays "
+                             "where it is, and --carry-on goes on from there")
     parser.add_argument("--follow-segment", default=None, dest="follow_segment",
                         metavar="LAT,LON,LAT,LON",
                         help="--follow-target boundary: the dryline or front as drawn "

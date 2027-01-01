@@ -120,6 +120,29 @@ def test_a_handle_opened_after_the_process_changed_signals_nothing(monkeypatch):
         process.wait(timeout=10)
 
 
+@pytest.mark.parametrize("result", [0, 258, 0xFFFFFFFF])
+def test_windows_stop_waits_for_the_held_process_handle(monkeypatch, result):
+    """A successful taskkill can return while the old server is still releasing the card."""
+    events = []
+    handle = 2**33 + 7
+    kernel = SimpleNamespace(
+        OpenProcess=lambda rights, inherit, pid: events.append(("open", rights, pid)) or handle,
+        GetExitCodeProcess=lambda *_: True,
+        WaitForSingleObject=lambda held, ms: events.append(("wait", held, ms)) or result,
+        CloseHandle=lambda held: events.append(("close", held)),
+    )
+    monkeypatch.setattr(proc_identity, "_kernel32", lambda: kernel)
+    monkeypatch.setattr(proc_identity, "alive", lambda record, pid: True)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: events.append("taskkill") or SimpleNamespace(returncode=0))
+    if result:
+        with pytest.raises(OSError):
+            proc_identity._windows_end(123, {"pid": 123}, True)
+    else:
+        assert proc_identity._windows_end(123, {"pid": 123}, True)
+    assert events[0][1] & 0x00100000  # SYNCHRONIZE
+    assert events[1:] == ["taskkill", ("wait", handle, 10_000), ("close", handle)]
+
+
 # ---------------------------------------------------------------- the assistant's own server
 
 def _record(home: Path, process: subprocess.Popen, port: int = 8089) -> None:

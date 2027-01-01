@@ -65,6 +65,7 @@ def test_every_ruc_suite_takes_hrrrs_land_settings():
 
     hrrr = {key: suite_physics_defaults(HRRR_SUITE)[key] for key in LAND}
     for suite in (SUB_KM_SUITE, "tempo-mynn-mynn-ruc-rte-rrtmgp-v1",
+                  "nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1",
                   "wsm6-mynn-mynn-ruc-rte-rrtmgp-v1"):
         assert {key: suite_physics_defaults(suite).get(key) for key in LAND} == hrrr, suite
     assert not set(LAND) & set(suite_physics_defaults(

@@ -8,7 +8,7 @@ from gpuwm.config_authority import read_config_tables
 
 @lru_cache(maxsize=1)
 def rows():
-    return json.loads(Path(__file__).with_name('rows.json').read_text())
+    return json.loads(Path(__file__).with_name('rows.json').read_text(encoding="utf-8"))
 
 def read_config(path):
     path=Path(path).resolve()
@@ -53,7 +53,7 @@ def download(array,path):
 
 def load_prepared(path):
     import hashlib
-    path=Path(path);m=json.loads((path/'manifest.json').read_text())
+    path=Path(path);m=json.loads((path/'manifest.json').read_text(encoding="utf-8"))
     if m['schema']!='gpuwm.ocean.prepared/v1':raise ValueError("wrong ocean preparation schema")
     arrays={}
     for name,row in m['arrays'].items():
@@ -105,7 +105,7 @@ def has_own_ocean(cfg,shape,where=None):
     if not getattr(cfg,'ocean_config',''):return False
     import numpy as np
     config=read_config(cfg.ocean_config);folder=Path(config['prepared']);factor=config.get('coarsening',1)
-    m=json.loads((folder/'manifest.json').read_text())
+    m=json.loads((folder/'manifest.json').read_text(encoding="utf-8"))
     size=tuple((n+factor-1)//factor for n in shape)
     if (m['ny'],m['nx'])!=size:return False
     if where is None:return True

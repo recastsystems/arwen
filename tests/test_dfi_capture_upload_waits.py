@@ -100,6 +100,8 @@ def test_a_single_domain_filter_waits_for_its_own_setup(monkeypatch):
         nested: bool = False
         use_adaptive_time_step: bool = False
         sf_ocean_physics: int = 0
+        sst_update: int = 0
+        surface_analysis: str = ""
 
     monkeypatch.setattr(dfi_model, "ModelDfiState", Binding)
     cp.full(4096, 1.0, dtype=cp.float32).copy()                   # its kernel compiles here, not behind the queue

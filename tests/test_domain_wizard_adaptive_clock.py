@@ -170,6 +170,31 @@ def test_the_longer_step_keeps_to_what_the_jet_holds(source, jet, longest):
     assert ("the wind aloft, |u| + |v| up to 125 m/s, holds a longest step of 30 s" in said) == (longest == 30.)
 
 
+@pytest.mark.parametrize("les_below_m", [250, 0])
+def test_a_storm_nest_inherits_the_jet_limit_on_the_long_step(les_below_m):
+    """At 250 m the inherited 36/12 seconds bypassed the check that an explicit 3 s received."""
+    import tomllib
+    from gpuwm import storm_nests
+    from gpuwm.terrain_clock import CrestWind, _adaptive_upper, adapt_experiment_clock
+
+    raw = tomllib.loads(render(source="hrrr", clock="adaptive"))
+    raw["domain"][0].update(nx=150, ny=120)
+    raw["storm_nests"] = dict(slots=1, dx_km=.25, size_km=45., les_below_m=les_below_m)
+    doc, _ = storm_nests.expand(raw)
+
+    def ceiling():
+        exp = experiment_from_text(storm_nests._emit(doc), source="storm-nest.toml")
+        child = exp.domains[1].run
+        assert child.dx == 250 and child.terrain_clock == "pinned" and _adaptive_upper(child) == 3
+        wind = CrestWind("d02", 1098., 33., "start", "d01", 1098., 125.)
+        adapted, _ = adapt_experiment_clock(exp, {2: .05}, {2: wind})
+        return _adaptive_upper(adapted.domains[1].run)
+
+    inherited = ceiling()
+    doc["domain"][1].update(max_time_step=3, max_time_step_den=0)
+    assert inherited == ceiling() <= Fraction(5, 2)  # |u| + |v| times dt / dx <= 1.25
+
+
 def test_the_jet_is_read_from_the_whole_column_and_for_the_longer_step_only():
     import numpy as np
     from dataclasses import replace

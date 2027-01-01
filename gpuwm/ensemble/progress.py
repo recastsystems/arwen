@@ -206,6 +206,11 @@ class _MemberProgress:
             if hook is not None:
                 hook(f"ensemble member {self.member_id}: {reason}")
 
+    def pack_restarting(self, member_ids, reason):
+        """The members of a pack that lost stability begin again, each by itself."""
+        for member in member_ids:
+            _MemberProgress(self.owner, member).restarting(reason)
+
     def complete(self, model_elapsed_seconds):
         # Finished member clocks are work progress. Only the enclosing run
         # may publish terminal success after its products are durable.

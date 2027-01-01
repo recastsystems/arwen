@@ -1475,6 +1475,8 @@ def adaptive_periods(schedule, clocks, root_id: int, on_period_steps,
                     f"of ticks, and a non-positive one would hang the "
                     f"integration rather than fail it.")
         ops = schedule.expander(root.ticks, steps)
+        if len(steps) > 1 and hasattr(on_period_steps, "refine_steps"):
+            ops = on_period_steps.refine_steps(ops, clocks)
         yield period, ops, root.ticks + root.step_ticks
         period += 1
 

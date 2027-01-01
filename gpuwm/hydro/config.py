@@ -65,7 +65,7 @@ def resolve_configuration(name, *, table=None):
     if isinstance(table, Mapping):
         document = table
     else:
-        document = json.loads((_TABLE if table is None else Path(table)).read_text())
+        document = json.loads((_TABLE if table is None else Path(table)).read_text(encoding="utf-8"))
     if document.get("schema") != _SCHEMA:
         raise ValueError(f"expected realization table schema {_SCHEMA}")
     rows = document["realizations"]

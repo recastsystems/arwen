@@ -30,9 +30,10 @@ def test_overlap_is_independent_of_physics(pair):
                       ("sf_surface_physics", config.LAND_SURFACE_SCHEMES)):
         for value in menu:
             assert st.host_duplex_enabled(SimpleNamespace(**{key: value}), pair)
+    assert st.host_duplex_enabled(None, replace(pair, cards=(0, 1)))
     assert not st.host_duplex_enabled(None, pair, custom_hook=True)
     for change in (dict(nbuffers=1), dict(ntiles=1), dict(write_mode="shadow"),
-                   dict(store="device"), dict(stream=False), dict(cards=(0, 1))):
+                   dict(store="device"), dict(stream=False)):
         assert not st.host_duplex_enabled(None, replace(pair, **change))
 
 

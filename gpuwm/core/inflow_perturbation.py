@@ -352,13 +352,8 @@ class InflowPerturbation:
         self._n_blocks = {
             face: -(-length // BLOCK_CELLS)
             for face, length in self._face_length.items()}
-        ratio = int(child_node.cfg.parent_grid_ratio)
-        self._footprint = (
-            int(child_node.cfg.j_parent_start) - 1,
-            int(child_node.cfg.i_parent_start) - 1,
-            max(1, int(run.ny) // ratio),
-            max(1, int(run.nx) // ratio))
-        self._z_half_agl: np.ndarray | None = None
+        self._child_node = child_node
+        self.relocate()
         #: The draw-holding bucket in parent ticks, latched from the
         #: parent's CONFIGURED step on the first force (see
         #: :meth:`_refresh_for`), and the last index it produced.
@@ -372,6 +367,22 @@ class InflowPerturbation:
         #: (float64, as drawn): a draw is held for a whole refresh bucket,
         #: so it is drawn and uploaded once per bucket, not once per force.
         self._unit_draws: tuple[int, dict] | None = None
+
+    def relocate(self) -> None:
+        """Take the nest's place from its configuration, and its level heights from its ground at the next force.
+
+        THE BREAKAGE: both stayed those of the nest's birth. A nest that followed a storm read the boundary layer
+        depth where it had started and counted the levels to perturb over that ground, and the same run carried on
+        from a checkpoint counted another number of them (12 for 11, HRRR case of 21 May 2024, 250 m).
+        """
+        cfg = self._child_node.cfg
+        ratio = int(cfg.parent_grid_ratio)
+        self._footprint = (
+            int(cfg.j_parent_start) - 1,
+            int(cfg.i_parent_start) - 1,
+            max(1, int(cfg.run.ny) // ratio),
+            max(1, int(cfg.run.nx) // ratio))
+        self._z_half_agl: np.ndarray | None = None
 
     def _scaled_delta(self, face: str, refresh: int, theta_max: float,
                       n_levels: int):
@@ -400,7 +411,7 @@ class InflowPerturbation:
     # -- deterministic per-force ingredients --------------------------------
 
     def _base_half_heights(self, state, source=None) -> np.ndarray:
-        """Domain-mean base-state half-level height AGL, cached (static)."""
+        """Domain-mean base-state half-level height AGL, kept until the nest moves."""
         if self._z_half_agl is None:
             import cupy as cp
 

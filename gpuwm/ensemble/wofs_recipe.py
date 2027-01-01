@@ -142,6 +142,11 @@ def member_physics(raw, physics):
         default = RunConfig.__dataclass_fields__[key].default
         if key in chosen or all(table.get(key, default) == default for table in (shared, *rows)):
             continue
+        # The suite reader describes option 3 alone. A tree-wide reset
+        # would erase a grid's own aerosol inputs (1 or 2). The member
+        # writer resolves any inherited 3 on the other grids separately.
+        if key == "aer_opt" and any(table.get(key, 0) not in (0, 3) for table in (shared, *rows)):
+            continue
         for row in rows:
             resolved = {**shared, **row, **chosen}
             if "mp_physics" in resolved:
@@ -1166,7 +1171,7 @@ def prewarm_member_kernels(experiments):
     """
     from gpuwm import kernel_plan, kernel_prewarm
     from gpuwm.local_gpu import no_local_gpu
-    if no_local_gpu() or not kernel_plan.enabled():
+    if not kernel_prewarm.enabled() or no_local_gpu() or not kernel_plan.enabled():
         return
     experiments = tuple(experiments)
     tag = "wofs|" + "|".join(sorted({kernel_prewarm.plan_tag(exp) for exp in experiments}))

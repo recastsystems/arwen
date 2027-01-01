@@ -77,12 +77,12 @@ class PreparedPET:
                 raise ValueError("PET requires finite parameters, positive wind/displacement heights and 2m humidity")
             from gpuwm import numerics
             here = Path(__file__).parent
-            source = (here / "pet.cu").read_text().replace(
+            source = (here / "pet.cu").read_text(encoding="utf-8").replace(
                 '#include "pet_numeric.cuh"', (here / "pet_numeric.cuh").read_text(encoding="utf-8"))
             # The saturation-vapour-pressure exponential is cancellation
             # sensitive in PET; use the existing MIT Arm implementation in
             # both modes. Strict proof additionally selects native log/pow.
-            math_header = (here.parent / "core/kernels/glibc_flt64.cuh").read_text()
+            math_header = (here.parent / "core/kernels/glibc_flt64.cuh").read_text(encoding="utf-8")
             source = math_header + ("\n#define PET_STRICT 1\n" if numerics.is_strict() else "\n") + source
             scalar_type = "float" if dtype == cp.float32 else "double"
             from gpuwm.certify.kernel_manifest import record_module

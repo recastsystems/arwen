@@ -13,7 +13,7 @@ def compile_unit(strict, key="nextgen.noahowp.catchment_exchange"):
     options = ["--std=c++17", "--ftz=false"]
     if strict:
         options += ["--fmad=false", "--prec-div=true", "--prec-sqrt=true"]
-    return compile_module(Path(__file__).with_name("coupling.cu").read_text(), options, key)
+    return compile_module(Path(__file__).with_name("coupling.cu").read_text(encoding="utf-8"), options, key)
 
 
 class PreparedCatchmentExchange:

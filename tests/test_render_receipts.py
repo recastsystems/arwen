@@ -196,7 +196,7 @@ def test_legacy_summary_counts_unique_receipted_paths_without_image_or_weather_r
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", metadata_only)
-    monkeypatch.setattr(receipts, "_hash", lambda path: pytest.fail("status must not hash images or WRFs"))
+    monkeypatch.setattr(receipts, "_image_hashes", lambda paths: pytest.fail("status must not hash images or WRFs"))
     merged = receipts.merge_recorded_summary(root, summary)
     assert merged["rendered_png_count"] == (1 if repeated else 2)
     assert merged["invocation_count"] == 2 and merged["first_products_included"] is True
@@ -416,3 +416,27 @@ def test_a_short_selection_keeps_every_preview_row(tmp_path):
     assert summary["additional_requested_specs"] == 0
     assert summary["additional_requested_families"] == 0
     assert summary["additional_undrawn_families"] == 0
+
+def test_png_digests_are_batched_in_delivery_order_and_checked_afresh(tmp_path, monkeypatch):
+    import hashlib
+    from gpuwm.io import files_ahead
+
+    images = [_png(tmp_path, "temperature", str(i)) for i in (9, 2, 5)]
+    batches = []
+    begin = files_ahead.begin
+
+    def observed(paths, **kwargs):
+        paths = list(paths)
+        batches.append(paths)
+        return begin(paths, **kwargs)
+
+    monkeypatch.setattr(files_ahead, "begin", observed)
+    summary = _publish(tmp_path, images + images[:1])
+    assert batches == [images, images]
+    document = json.loads(Path(summary["receipt_paths"][0]).read_text(encoding="utf-8"))
+    assert [row["sha256"] for row in document["rendered"]] == [
+        hashlib.sha256(image.read_bytes()).hexdigest() for image in images]
+    images[1].write_bytes(b"!" * images[1].stat().st_size)
+    with pytest.raises(ValueError, match="published PNG changed"):
+        receipts.summarize(tmp_path)
+    assert batches[-1] == images

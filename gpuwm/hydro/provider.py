@@ -19,7 +19,7 @@ from gpuwm import own_folders
 
 
 def _write(path, value):
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n', encoding="utf-8")
     return path
 
 
@@ -69,7 +69,7 @@ def preparation_identity(row):
         identity['sources_sha256'] = hashlib.sha256(source.read_bytes()).hexdigest()
     from .acquire import params_table_path
     identity['parameters_sha256'] = hashlib.sha256(params_table_path().read_bytes()).hexdigest()
-    gauges = json.loads(path.read_text()).get('gauges')
+    gauges = json.loads(path.read_text(encoding="utf-8")).get('gauges')
     if gauges:
         identity['gauges'] = {name: {'name': Path(gauges[name]).name,
             'sha256': hashlib.sha256(Path(gauges[name]).read_bytes()).hexdigest()}
@@ -161,8 +161,8 @@ def prepare(*, row, footprint, out, config, runner, sources=None, static_ready=F
         start = time.perf_counter()
         result = runner(list(map(str, argv)), capture_output=True, text=True,
                         timeout=int(policy.get('timeout_seconds', 3600)))
-        (out / (name + '.stderr')).write_text(result.stderr)
-        (out / (name + '.stdout')).write_text(result.stdout)
+        (out / (name + '.stderr')).write_text(result.stderr, encoding="utf-8")
+        (out / (name + '.stdout')).write_text(result.stdout, encoding="utf-8")
         stages.append({'stage': name, 'argv': list(map(str, argv)),
                        'seconds': time.perf_counter() - start, 'returncode': result.returncode})
         _write(out / 'provider-stages.json', stages)
@@ -180,7 +180,7 @@ def prepare(*, row, footprint, out, config, runner, sources=None, static_ready=F
 
     source_recipe = recipe_path(row)
     if static_ready:
-        stamp = json.loads((out / 'static-ready.json').read_text())
+        stamp = json.loads((out / 'static-ready.json').read_text(encoding="utf-8"))
         gauges = stamp.get('gauges')
         stages.append({'stage': 'parameters', 'seconds': 0.0, 'reused_from': stamp['static_dir']})
         return _prepare_after_parameters(row=row, footprint=footprint, out=out, config=config,
@@ -189,7 +189,7 @@ def prepare(*, row, footprint, out, config, runner, sources=None, static_ready=F
     if not source_recipe.is_file():
         raise FileNotFoundError(f"hydro parameter source recipe missing: {source_recipe}; "
                                 'same-network soil/land-cover source bindings are required')
-    recipe = json.loads(source_recipe.read_text())
+    recipe = json.loads(source_recipe.read_text(encoding="utf-8"))
     if sources:
         from .acquire import bind_recipe
         recipe = bind_recipe(recipe, sources)
@@ -208,7 +208,7 @@ def prepare(*, row, footprint, out, config, runner, sources=None, static_ready=F
     # 5.7 G cells (about 90 GB of land-cover counts and DEM).
     builder_receipt = out / 'builder-receipt.json'
     if builder_receipt.is_file() and 'cells_per_degree' in recipe:
-        grid = json.loads(builder_receipt.read_text()).get('counts', {}).get('grid') or {}
+        grid = json.loads(builder_receipt.read_text(encoding="utf-8")).get('counts', {}).get('grid') or {}
         if grid.get('res_as'):
             recipe['cells_per_degree'] = min(int(recipe['cells_per_degree']),
                                              max(1, round(3600.0 / float(grid['res_as']))))
@@ -264,7 +264,7 @@ def _prepare_after_parameters(*, row, footprint, out, config, run, stages, gauge
     routing = {'fabric_manifest': str(manifest), 'output': str(out / 'routing'),
                'initial_state_dir': str(initial_dir), 'time_origin': origin,
                'dt_seconds': policy['routing_interval_seconds'], 'data_license': config['data_license']}
-    metadata = json.loads(manifest.read_text())
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
     has_lakes = any(layer['role'] == 'lakes' and layer['row_count']
                     for layer in metadata.get('layers', ()))
     if has_lakes:
@@ -316,7 +316,7 @@ def composition(*, manifest, footprint, realization=None):
     """Create a connected stage list from the actual prepared network metadata."""
     exchange = _parent_exchange(realization)
     manifest = Path(manifest)
-    metadata = json.loads(manifest.read_text())
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
     contract = metadata.get('parent_grid_contract')
     if contract != footprint['parent_grid_contract']:
         raise ValueError('warm routing lost the exact forecast parent-grid identity')

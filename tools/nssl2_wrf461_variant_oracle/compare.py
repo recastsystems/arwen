@@ -1,4 +1,4 @@
-"""Compare GPUWM NSSL variant outputs against the WRF v4.6.1 oracle.
+"""Compare GPUWM NSSL variant outputs against the WRF variant oracle.
 
 For every field this reports the maximum ULP distance (float32 ordered-int
 metric, sign-aware), the count of differing cells, and the maximum relative
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -137,6 +138,10 @@ def main() -> int:
                         default="strict")
     parser.add_argument("--modes", default="",
                         help="Explicit subset; default requires every declared mode")
+    from run_oracle import stock_sources
+    pins = stock_sources()
+    parser.add_argument("--require-wrf", choices=tuple(pins),
+                        help="Require a stock source and build receipt for this version")
     args = parser.parse_args()
     report = {}
     status = 0
@@ -166,6 +171,12 @@ def main() -> int:
             continue
         try:
             with np.load(oracle_path, allow_pickle=False) as o, np.load(gpu_path, allow_pickle=False) as g:
+                version = args.require_wrf
+                binary = str(o.get("executable_sha256", ""))
+                if version and (str(o.get("wrf_version")) != version
+                                or str(o.get("source_sha256")) != pins[version]
+                                or not re.fullmatch("[a-f0-9]{64}", binary)):
+                    raise ValueError(f"require stock WRF {version} with a matching build receipt")
                 if "refused" in g.files:
                     report[label] = {"refused": str(g["refused"]), "passed": False}
                     print(f"{label:28s} REFUSED: {g['refused']}")
@@ -199,6 +210,9 @@ def main() -> int:
             status = 1
             continue
         result = compare_mode(wrf, gpu, args.arm)
+        if version:
+            result.update(wrf_version=version, source_sha256=pins[version],
+                          executable_sha256=binary)
         report[label] = result
         bad = [n for n, e in result["fields"].items() if e["max_ulp"]]
         print(f"{label:28s} {'PASS' if result['passed'] else 'FAIL'} "

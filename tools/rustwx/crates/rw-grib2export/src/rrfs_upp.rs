@@ -27,8 +27,6 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wx_core::grib2::{MessageBuilder, PackingMethod, ProductDefinition, StatisticalInterval};
-#[allow(unused_imports)]
-use wx_core::grib2::Grib2Writer;
 
 use crate::export::{self, Devices};
 use crate::grid;
@@ -1119,13 +1117,12 @@ pub fn window_rule(spec: &str, lead_s: i64) -> Option<std::result::Result<i64, S
     Some(Ok(w))
 }
 
-fn builder(f: &Field, li: usize, plane: &[f32], grid_def: &wx_core::grib2::GridDefinition, meta: &export::FrameMeta, opts: &Options, bucket: i64, flags: u8, init_unit: Option<u8>) -> Result<MessageBuilder> {
+fn builder<'a>(f: &Field, li: usize, plane: &'a [f32], grid_def: &wx_core::grib2::GridDefinition, meta: &export::FrameMeta, opts: &Options, bucket: i64, flags: u8, init_unit: Option<u8>) -> Result<MessageBuilder<&'a [f32]>> {
     let reference = export::utc(meta.start)?;
     let valid = export::utc(meta.valid)?;
     let lead_s = meta.valid - meta.start;
     let (unit, lead_v) = export::lead(lead_s)?;
     let lev = f.levels.get(li).copied().unwrap_or(0.0);
-    let values: Vec<f64> = plane.iter().map(|&x| if x.is_finite() { f64::from(x) } else { f64::NAN }).collect();
     // Statistical window: accumulations from the start (ACM) or over the
     // bucket (BUCKET_*), extremes and averages over the last output interval.
     let stat = f.stat.map(|process| {
@@ -1156,7 +1153,7 @@ fn builder(f: &Field, li: usize, plane: &[f32], grid_def: &wx_core::grib2::GridD
         level_value: lev,
     };
     let is_wind = matches!(f.pname.as_str(), "UGRD" | "VGRD" | "USTM" | "VSTM" | "VUCSH" | "VVCSH" | "MAXUW" | "MAXVW");
-    let mut m = MessageBuilder::new(f.discipline, values)
+    let mut m = MessageBuilder::from_f32(f.discipline, plane)
         .center(export::CENTRE, 0)
         .generating_process_identifier(export::GENERATING_PROCESS_ID)
         .master_table_version(export::MASTER_TABLES)
@@ -1264,12 +1261,6 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
     let mass = |slot: M| &state.mass[slot as usize * vol..(slot as usize + 1) * vol];
     let nan3 = vec![f32::NAN; vol];
     let carrier3 = |name: &str| vars.get(name).filter(|v| v.len() == vol).map(Vec::as_slice).unwrap_or(&nan3);
-    // Packed on every core (one slot per task), not by a serial memcpy.
-    let pack = |parts: Vec<&[f32]>| -> Vec<f32> {
-        let mut out = vec![0.0f32; parts.len() * vol];
-        out.par_chunks_mut(vol).zip(parts.par_iter()).for_each(|(d, s)| d.copy_from_slice(s));
-        out
-    };
     let t = Instant::now();
     let w = vars.get("W").filter(|w| w.len() == ivol);
     let w_mass: Vec<f32> = match (vars.get("W_MASS").filter(|w| w.len() == vol), w) {
@@ -1292,36 +1283,36 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
                 return Ok((Vec::new(), Vec::new(), 0.0, 0.0));
             };
             let t = Instant::now();
-            let v3 = pack(vec![
+            // Borrow the volume slots. The device pass packs one strip at a time.
+            let v3 = [
                 mass(M::PFull), mass(M::Tk), mass(M::R), mass(M::ZMass), mass(M::U), mass(M::V),
                 carrier3("QCLOUD"), carrier3("QICE"), carrier3("QRAIN"), carrier3("QSNOW"), carrier3("QGRAUP"),
                 carrier3("REFL_10CM"), carrier3("CLDFRA_BL"),
-            ]);
+            ];
             let vi = [
                 &state.interface[InterfaceState::PInt as usize * ivol..(InterfaceState::PInt as usize + 1) * ivol],
                 &state.interface[InterfaceState::ZInt as usize * ivol..(InterfaceState::ZInt as usize + 1) * ivol],
-            ]
-            .concat();
+            ];
             let nan2 = vec![f32::NAN; n];
             let sp = |id: &str| planes.surface.get(id).map(Vec::as_slice).unwrap_or(&nan2);
             let cv = |name: &str| vars.get(name).filter(|v| v.len() == n).map(Vec::as_slice).unwrap_or(&nan2);
+            // The kernel's parcels alone read these two.
+            let (ground, shelter) = planes.parcels.as_ref()
+                .map_or((cv("PSFC"), sp("shelter_pressure")), |start| (start.ground.as_slice(), start.shelter.as_slice()));
             let s2 = [
-                sp("terrain"), cv("PSFC"), cv("T2"), cv("Q2"), sp("shelter_pressure"), cv("U10"), cv("V10"), cv("PBLH"),
+                sp("terrain"), ground, cv("T2"), cv("Q2"), shelter, cv("U10"), cv("V10"), cv("PBLH"),
                 sp("storm_motion_u"), sp("storm_motion_v"), sp("mlcape"), sp("freezing_height"), sp("highest_freezing_height"),
                 sp("cloud_base"), sp("cloud_top"), sp("low_cloud"), sp("mid_cloud"), sp("high_cloud"), cv("RAINNCV"),
                 cv("SNOWNCV"), cv("GRAUPELNCV"), cv("NAM_Q2_SPECIFIC"), cv("PSHLTR"),
-            ]
-            .concat();
-            let extras = gpu.column(nz, n, &v3, &vi, &s2)?;
-            drop(v3);
+            ];
+            let extras = gpu.column_parts(nz, n, &v3, &vi, &s2)?;
             let t_column = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            let f3 = pack(vec![
+            let f3 = [
                 mass(M::Q), &omega_native, carrier3("QCLOUD"), carrier3("QICE"), carrier3("QRAIN"), carrier3("QSNOW"),
                 carrier3("QGRAUP"), carrier3("QNWFA"), carrier3("QNIFA"), &w_mass,
-            ]);
-            let iso = gpu.isobaric(nz, n, p_full, &f3, ISO_FIELDS.len(), &levels)?;
-            drop(f3);
+            ];
+            let iso = gpu.isobaric_parts(nz, n, p_full, &f3, ISO_FIELDS.len(), &levels)?;
             Ok((extras, iso, t_column, t.elapsed().as_secs_f64()))
         });
 
@@ -1452,9 +1443,7 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
     let _ = (ctx.nx, ctx.ny, ctx.lead);
 
     // ---- plane -> message -> bytes for every (field, level), all cores.
-    // Each job keeps only its packed message: holding every plane (and its
-    // f64 copy for the packer) of a 1800 x 1060 frame at once took a 64 GB host past
-    // 60 GB and the kernel killed the export.
+    // Keep only packed records. Each job borrows its model plane until packing finishes.
     let t = Instant::now();
     let lead_s = meta.valid - meta.start;
     let pad = read_pad(path, meta.nx, meta.ny)?;
@@ -1541,7 +1530,7 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
             let mut tries = 0;
             loop {
                 let m = builder(&g, li, &p, &grid_def, &meta, opts, opts.bucket_seconds, flags, init_unit).map_err(|e| format!("FATAL {e}"))?;
-                match wx_core::grib2::Grib2Writer::new().add_message(m).to_bytes() {
+                match m.to_bytes() {
                     Ok(b) => {
                         rec_t.lock().unwrap_or_else(|e| e.into_inner()).push((fi, li, tp, tj.elapsed().as_secs_f64() - tp));
                         break Ok(b);
@@ -1556,9 +1545,8 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
         })
         .collect();
     timings.insert("planes_and_encode", t.elapsed().as_secs_f64());
-    let mut bytes: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
-    let mut all: Vec<u8> = Vec::new();
-    let mut all_count = 0usize;
+    let mut bytes: BTreeMap<&str, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut all = Vec::new();
     let mut written: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut omitted: Vec<Value> = Vec::new();
     // A field with pair_next is held until the next job: both written -> one two-field message.
@@ -1571,43 +1559,30 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
             Ok(b) => {
                 if opts.file_name.is_some() {
                     if pairs_with_next {
-                        if let Some(h) = held.take() {
-                            all.extend_from_slice(&h);
-                            all_count += 1;
-                        }
-                        held = Some(b.clone());
+                        all.extend(held.replace(b));
                     } else if let Some(h) = held.take() {
-                        match merge_two_field_message(&h, &b) {
-                            Some(m) => all.extend_from_slice(&m),
-                            None => {
-                                all.extend_from_slice(&h);
-                                all.extend_from_slice(&b);
-                                all_count += 1;
-                            }
+                        if let Some(m) = merge_two_field_message(&h, &b) {
+                            all.push(m);
+                        } else {
+                            all.push(h);
+                            all.push(b);
                         }
-                        all_count += 1;
                     } else {
-                        all.extend_from_slice(&b);
-                        all_count += 1;
+                        all.push(b);
                     }
+                } else {
+                    bytes.entry(f.datset.as_str()).or_default().push(b);
                 }
-                bytes.entry(f.datset.as_str()).or_default().extend_from_slice(&b);
                 written.entry(f.datset.as_str()).or_default().push(json!({"shortname": f.shortname, "level": lev}));
             }
             Err(why) if why.starts_with("FATAL") => return Err(fail(why)),
             Err(why) => {
-                if let Some(h) = held.take() {
-                    all.extend_from_slice(&h);
-                    all_count += 1;
-                }
+                all.extend(held.take());
                 omitted.push(json!({"field": fi, "shortname": f.shortname, "datset": f.datset, "level": lev, "reason": why}))
             }
         }
     }
-    if let Some(h) = held.take() {
-        all.extend_from_slice(&h);
-        all_count += 1;
-    }
+    all.extend(held);
     let empty = Vec::new();
     let two = bytes.get("POSTTWO").unwrap_or(&empty);
     let reference = chrono::DateTime::from_timestamp(meta.start, 0).ok_or_else(|| refuse("bad start time"))?;
@@ -1621,19 +1596,18 @@ pub fn export_frame(path: &Path, opts: &Options, devices: &mut Devices, gpu: Opt
             .replace("{FFF}", &format!("{:03}", lead_s / 3600))
             .replace("{FF}", &format!("{:02}", lead_s / 3600));
         let dest = opts.out.join(&name);
-        export::write_atomic(&dest, &all)?;
-        files.push(json!({"path": name, "kind": prof_name, "bytes": all.len(), "messages": all_count}));
+        let size = export::write_atomic(&dest, &all)?;
+        files.push(json!({"path": name, "kind": prof_name, "bytes": size, "messages": all.len()}));
     }
     for (kind, set) in [("prslev", "POSTPRS"), ("natlev", "POSTNAT"), ("testbed", "POSTTWO")] {
         if opts.file_name.is_some() {
             break;
         }
-        let mut b = if set == "POSTTWO" { Vec::new() } else { bytes.get(set).cloned().unwrap_or_default() };
-        b.extend_from_slice(two);
+        let records = if set == "POSTTWO" { &empty } else { bytes.get(set).unwrap_or(&empty) };
         let dest = opts.out.join(format!("{stem}.{kind}.{fhr}.grib2"));
-        export::write_atomic(&dest, &b)?;
+        let size = export::write_atomic(&dest, records.iter().chain(two))?;
         let count = written.get(set).map_or(0, Vec::len) + if set == "POSTTWO" { 0 } else { written.get("POSTTWO").map_or(0, Vec::len) };
-        files.push(json!({"path": dest.file_name().unwrap().to_string_lossy(), "kind": kind, "bytes": b.len(), "messages": count}));
+        files.push(json!({"path": dest.file_name().unwrap().to_string_lossy(), "kind": kind, "bytes": size, "messages": count}));
     }
     // carry for the next frame
     carry.valid = meta.valid;

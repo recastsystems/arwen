@@ -27,9 +27,9 @@ def run_diagnostic(name, source, out, device="cuda"):
         source = candidates[0]
     out.mkdir(parents=True, exist_ok=True)
     request = out / "request.json"
-    request.write_text(json.dumps(dict(model=key, row=row, input=str(source), output=str(out / "diagnostic.nc"), device=device, accept_licence=list(accepted_licences())), indent=2) + "\n")
+    request.write_text(json.dumps(dict(model=key, row=row, input=str(source), output=str(out / "diagnostic.nc"), device=device, accept_licence=list(accepted_licences())), indent=2) + "\n", encoding="utf-8")
     command = [earth2_python(), str(Path(__file__).with_name("earth2_diagnostic_runner.py")), str(request)]
-    with (out / "runner.log").open("w") as log:
+    with (out / "runner.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
         raise RuntimeError(f"diagnostic {key} exited {result.returncode}; see {out / 'runner.log'}")

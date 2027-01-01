@@ -101,6 +101,10 @@ at run start for it while plan review called the same plan launchable;
 from 3.0.2 the run admits `mp_physics=29` as an explicit option, never a
 default, and the speed gap stays open.
 
+A default run computes RCON in [32 bits](SCHEMES-IN-32-BITS.md), about twice as fast on a card of
+compute capability 12.0. The comparison with native words above is made in 64 bits,
+which strict numerics and `GPUWM_BINARY64=rcon` keep.
+
 RCON reads one table file, `rcon-wrf471-tables.bin` (380,970,392 bytes): the
 scheme's lookup tables as WRF 4.7.1 holds them after initialization. The first
 run that uses RCON builds it, and `gpuwm fetch-tables --schemes rcon` builds it

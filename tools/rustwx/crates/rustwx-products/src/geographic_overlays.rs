@@ -256,6 +256,17 @@ pub struct MapOverlays {
     /// by [`MapOverlays::load`] (or [`MapOverlays::expand_tables`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<TableSpec>,
+    /// Draw the lines and labels in the look asked for (`--look next`) too. Without it, and for overlays of any other
+    /// kind, the maps of a command with overlays keep the ordinary style.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_look: bool,
+}
+
+impl MapOverlays {
+    /// Whether a look can draw them: they ask for it and hold nothing but lines and labels.
+    pub fn for_a_look(&self) -> bool {
+        self.in_look && self.points.is_empty() && self.rings.is_empty() && self.value_layers.is_empty() && self.tables.is_empty()
+    }
 }
 
 /// Every field of a CSV line; a quoted field may hold commas and `""`.
@@ -793,6 +804,17 @@ fn parse_shape(value: &str) -> Result<ProjectedMarkerShape, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_draws_overlays_only_when_asked_and_only_lines_and_labels() {
+        let read = |text: &str| serde_json::from_str::<MapOverlays>(text).unwrap();
+        let lines = r#""lines":[{"points":[[33,-98],[34,-97]]}],"labels":[{"lat":33,"lon":-98,"text":"S1"}]"#;
+        assert!(!read(&format!("{{{lines}}}")).for_a_look(), "a file of before keeps the style it had");
+        assert!(read(&format!("{{\"in_look\":true,{lines}}}")).for_a_look());
+        assert!(!read(&format!("{{\"in_look\":true,{lines},\"points\":[{{\"lat\":33,\"lon\":-98}}]}}")).for_a_look());
+        // Not said, not written: the stamp of a file of before stays what it was.
+        assert!(!serde_json::to_string(&read(&format!("{{{lines}}}"))).unwrap().contains("in_look"));
+    }
 
     #[test]
     fn a_ring_is_the_requested_distance_from_its_centre() {

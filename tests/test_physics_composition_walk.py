@@ -668,13 +668,13 @@ def test_the_shipped_mynn_presets_are_inside_the_measured_space() -> None:
     # be69b1235); 3.0.20 added its Grell-Freitas sibling for 4 km and
     # coarser, and 3bc3e70a95 two suites with no shortwave-only partner:
     # Thompson with MYNN over Noah-MP (8, 4) and NOAA's RRFS v2 schemes,
-    # TEMPO with MYNN over RUC (900, 3).  A dropped or an unannounced row
-    # still turns this red.
+    # TEMPO with MYNN over RUC (900, 3). NSSL two-moment also runs with
+    # MYNN over RUC (18, 3). A dropped or unannounced row fails here.
     shipped = {land_surface: len(rows[True])
                for land_surface, rows in by_land_surface.items()
                if rows[True]}
     assert shipped == {(6, 2): 1, (6, 3): 1, (6, 4): 1, (8, 3): 3,
-                       (8, 4): 1, (28, 3): 2, (900, 3): 1}, (
+                       (8, 4): 1, (18, 3): 1, (28, 3): 2, (900, 3): 1}, (
         f"radiation-bearing MYNN rows per (mp_physics, sf_surface_physics) "
         f"moved: got {shipped} from {radiating} against shortwave-only "
         f"pairs {sorted(dark)}")

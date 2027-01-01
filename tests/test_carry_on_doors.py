@@ -16,6 +16,7 @@ from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
+from conftest import requires_cupy
 
 DOORS = (
     "gpuwm.metem_forecast",
@@ -93,6 +94,7 @@ def test_the_reader_sees_a_name_nobody_binds():
     assert unbound_names(source.replace("    if x:", "    from m import Space\n    if x:")) == []
 
 
+@requires_cupy
 @pytest.mark.parametrize("name", DOORS)
 def test_every_name_of_a_door_exists(name):
     module = importlib.import_module(name)

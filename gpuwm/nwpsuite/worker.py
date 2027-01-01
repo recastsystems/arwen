@@ -29,7 +29,7 @@ def main(path):
     with _os_lock(root / "worker.mutex"):
         if (root / "result.json").exists():
             return 0
-        old = json.loads((root / "worker.json").read_text()) if (root / "worker.json").exists() else {}
+        old = json.loads((root / "worker.json").read_text(encoding="utf-8")) if (root / "worker.json").exists() else {}
         child = old.get("child")
         if child and proc_identity.alive(child, child.get("pid")):
             # A worker lost while its door is still alive cannot guess the exit.
@@ -43,7 +43,7 @@ def main(path):
             write_receipt_atomically(root / "result.json", {"exit_code": 2,
                 "reason": "launch_identity_ambiguous", "remedy": "Inspect this launch token before resuming the row."})
             return 2
-        intent = json.loads((root / "intent.json").read_text())
+        intent = json.loads((root / "intent.json").read_text(encoding="utf-8"))
         identity = proc_identity.identify(os.getpid())
         write_receipt_atomically(root / "worker.json", {"worker": identity})
         stopping = False
@@ -111,10 +111,10 @@ def main(path):
                 result.update(exit_code=1, error_class="receipt_missing", message=str(target))
         if result["exit_code"] == 0 and intent.get("score_files"):
             try:
-                result["score"] = [json.loads(Path(p).read_text()) for p in intent["score_files"]]
+                result["score"] = [json.loads(Path(p).read_text(encoding="utf-8")) for p in intent["score_files"]]
             except (OSError, UnicodeError, ValueError) as error:
                 result.update(exit_code=1, error_class="score_receipt_invalid", message=str(error))
-        kinds = json.loads((Path(__file__).parents[1] / "data/nwpsuite/door-kinds.v1.json").read_text())
+        kinds = json.loads((Path(__file__).parents[1] / "data/nwpsuite/door-kinds.v1.json").read_text(encoding="utf-8"))
         kind = kinds.get(intent.get("door_kind", "command"))
         if kind is None:
             result.update(exit_code=2, error_class="door_kind_unknown")
@@ -122,7 +122,7 @@ def main(path):
             result["status_class"] = kind["exit_classes"].get(str(result["exit_code"]), "failed")
             if kind.get("receipt_schema"):
                 try:
-                    documents = [json.loads(Path(x["path"]).read_text()) for x in result["receipts"]]
+                    documents = [json.loads(Path(x["path"]).read_text(encoding="utf-8")) for x in result["receipts"]]
                 except (OSError, UnicodeError, ValueError):
                     documents = []
                 valid = [d for d in documents if isinstance(d, dict) and d.get("schema") == kind["receipt_schema"]]
@@ -135,7 +135,7 @@ def main(path):
         events = intent.get("events")
         if events and Path(events).exists() and result.get("error_class") != "receipt_cap_exceeded":
             # Preserve the failed event's typed remedy, not console prose.
-            with Path(events).open() as handle:
+            with Path(events).open(encoding="utf-8") as handle:
                 for line in handle:
                     try:
                         event = json.loads(line)

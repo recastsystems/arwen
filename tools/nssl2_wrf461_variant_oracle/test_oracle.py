@@ -43,3 +43,39 @@ def test_bad_oracle_rows_refuse(tmp_path, rows, message):
     write_csv(path, rows)
     with pytest.raises(ValueError, match=message):
         read_oracle_csv(path, 1, 1, 1)
+
+
+def test_stock_referee_requires_matching_source_and_executable(tmp_path):
+    import hashlib
+    import run_oracle
+
+    exe = tmp_path / "nssl2_variant_column"
+    exe.write_bytes(b"build of stock 4.7.1")
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    source = "29f42e76fbeca027a3ffb2ac805b148aaa1425c7f99ed1d8f19a90ebc1d015f8"
+    manifest = exe.with_suffix(".stock")
+    assert run_oracle.stock_receipt(exe) == {}
+    manifest.write_text(f"4.7.1 {source} {digest}\n")
+    assert run_oracle.stock_receipt(exe) == {
+        "wrf_version": "4.7.1", "source_sha256": source, "executable_sha256": digest}
+    manifest.write_text(f"4.6.1 {source} {digest}\n")
+    with pytest.raises(ValueError, match="source"):
+        run_oracle.stock_receipt(exe)
+    manifest.write_text(f"4.7.1 {source} {digest}\n")
+    exe.write_bytes(b"a different build")
+    with pytest.raises(ValueError, match="executable"):
+        run_oracle.stock_receipt(exe)
+
+
+def test_stock_columns_refuse_overrides_left_in_a_work_directory(tmp_path):
+    import run_oracle
+
+    work = tmp_path / "columns" / "work"
+    work.mkdir(parents=True)
+    overrides = work / "namelist.input"
+    content = "&nssl_mp_params iqvsopt=0 /\n"
+    overrides.write_text(content)
+    with pytest.raises(ValueError, match="nonempty namelist"):
+        run_oracle.run_mode(tmp_path / "exe", work.parent,
+                            cases.MODE_BY_LABEL["mp18-default"], 1, 6.0, 2)
+    assert overrides.read_text() == content

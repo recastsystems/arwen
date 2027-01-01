@@ -47,7 +47,7 @@ def inventory_table(year=0) -> Path:
     curtailment or within-year commissioning dates.
     """
     data = Path(__file__).parent / "data/wind"
-    registry = json.loads((data / "databases.json").read_text())
+    registry = json.loads((data / "databases.json").read_text(encoding="utf-8"))
     source = registry["uswtdb"]
     root = _cache()
     csv_path = root / "uswtdb.csv"

@@ -40,16 +40,34 @@ def _settled(info):
 def _digest(path, stamp, algorithm, stop):
     if stop.is_set():
         return None
-    digest = hashlib.new(algorithm, usedforsecurity=False)
     with path.open("rb") as stream:
         if _stamp(os.fstat(stream.fileno())) != stamp:
             return None
-        while block := stream.read(1024 * 1024):
-            if stop.is_set():
+        if algorithm == "sha256":
+            from gpuwm.io import file_digest
+            # A failed speculative start is a miss. The consumer still checks
+            # the file in place, with the same fresh read as for a recent file.
+            job = file_digest.start(stream)
+            if job is None:
                 return None
-            digest.update(block)
-        if _stamp(os.fstat(stream.fileno())) == stamp:
-            return digest.hexdigest()
+            try:
+                count, value = job.result(stop)
+                if count != stamp[2]:
+                    return None
+            except InterruptedError:
+                return None
+            finally:
+                job.close()
+        else:
+            # Some static sources also carry a provider's MD5.
+            digest = hashlib.new(algorithm, usedforsecurity=False)
+            while block := stream.read(1024 * 1024):
+                if stop.is_set():
+                    return None
+                digest.update(block)
+            value = digest.hexdigest()
+        if not stop.is_set() and _stamp(os.fstat(stream.fileno())) == stamp:
+            return value
 
 
 def resource_refusal(exc):

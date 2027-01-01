@@ -1,5 +1,5 @@
 //! The style behind every other door: a finished map of the product table is handed here just before it is drawn.
-use crate::draw::{Arrows, Cells, Field, Lines, Marks, Panel, Pool};
+use crate::draw::{Arrows, Cells, Field, Lines, Marks, Name, Panel, Pool, Trace};
 use crate::ground::Terrain;
 use crate::hold::{Hold, Spot};
 use crate::look::{self, Look, Scale};
@@ -57,13 +57,22 @@ pub struct Door {
     pub fixed: bool,
     /// The scales a run has taken so far, for rows without levels of their own.
     pub hold: Hold,
+    /// Lines and names for every map.
+    pub traces: Vec<Trace>,
+    /// What the maps are of, in place of the model's name: a storm.
+    pub run: Option<String>,
+    pub names: Vec<Name>,
+    /// Towns for maps without a ground pack, most people first, and what says in words where a place (latitude,
+    /// longitude) is: a map of a few miles often has no town of its own.
+    pub towns: Vec<rustwx_render::relief::pack::Place>,
+    pub whereabouts: Option<fn(f64, f64) -> Option<String>>,
     scenes: Kept<Scene>,
     stands: Kept<Stand>,
     ground: Mutex<Vec<Arc<Terrain>>>,
 }
 impl Door {
     pub fn new(assets: Assets, manner: Manner, dark: Option<bool>, cells: Option<bool>) -> Self {
-        Self { assets, manner, dark: dark.or(manner.dark), cells: cells.unwrap_or(manner.cells), safe: false, only: Vec::new(), plain: Vec::new(), none: false, fixed: false, hold: Hold::default(), scenes: Kept::new(5), stands: Kept::new(4), ground: Mutex::default() }
+        Self { assets, manner, dark: dark.or(manner.dark), cells: cells.unwrap_or(manner.cells), safe: false, only: Vec::new(), plain: Vec::new(), none: false, fixed: false, hold: Hold::default(), traces: Vec::new(), names: Vec::new(), run: None, towns: Vec::new(), whereabouts: None, scenes: Kept::new(5), stands: Kept::new(4), ground: Mutex::default() }
     }
     /// One ground serves all maps of the same view.
     #[allow(clippy::too_many_arguments)]
@@ -75,7 +84,11 @@ impl Door {
         let mid = view.inverse(view.w as f64 * 0.5, view.h as f64 * 0.5).map(|p| (p.0 + view.proj.lon0(), p.1));
         let own = mid.and_then(|m| self.ground.lock().ok()?.iter().rev().min_by(|a, b| a.far(m.0, m.1).total_cmp(&b.far(m.0, m.1))).cloned());
         let key = format!("{:?} {:?} {} {} {u} {dark} {} {} {} {:?}", view.proj, view.corner(), view.w, view.h, wish.quiet, wish.town_scale, wish.flat_sea, own.as_ref().map(|t| t.key));
-        self.scenes.get(key, || Scene::on(&self.assets, view, u, Theme::of(self.manner, dark), wish, own.as_deref()))
+        self.scenes.get(key, || {
+            let mut scene = Scene::on(&self.assets, view, u, Theme::of(self.manner, dark), wish, own.as_deref())?;
+            if scene.towns.is_empty() { scene.towns = self.towns.iter().filter(|p| scene.px(p.lon, p.lat).is_some()).cloned().collect() }
+            Ok(scene)
+        })
     }
 }
 /// The page and the view of a finished map: the region it shows, whole, in the projection of the model.
@@ -194,7 +207,7 @@ fn heading(title: &str, l: &Look, known: bool, lines: &[f64]) -> String {
     let low = title.to_lowercase();
     // Lines between 850 and 1100 are the pressure at the sea, whatever the title says of them.
     let sea = !lines.is_empty() && lines.iter().all(|v| (850.0..=1100.0).contains(v)) && !low.contains("height");
-    let more = if lines.is_empty() { "" } else if low.contains("helicity") && title.contains('/') { ", Rotation Outlined" } else if low.contains("height") && title.contains('/') { ", Height Lines (dam)" } else if sea { ", Pressure Lines (mb)" } else { "" };
+    let more = if lines.is_empty() { "" } else if low.contains("helicity") && title.contains('/') { ", Rotation Outlined" } else if low.contains("height") && title.contains('/') { ", Height Lines (dam)" } else if sea { ", Pressure Lines (mb)" } else if lines == [40.0] { ", 40 dBZ Echo Outlined" } else { "" };
     let name = if !title.contains('/') { with(&if own { l.title.clone() } else { plain(title) }) } else if known {
         // "1 km Reflectivity / Updraft Helicity" shares its colours with other maps and keeps its own name; the colours of "Height / Winds" are the wind.
         let part = plain(title.split('/').next().unwrap_or(title));
@@ -219,6 +232,15 @@ fn apart_from_model(title: &str) -> (String, String) {
 fn l_with(l: &Look, stops: Vec<(f32, String)>) -> Look { Look { stops, ..l.clone() } }
 
 fn by_kelvin(units: &str) -> bool { units.split(',').next().is_some_and(|u| u.trim() == "K") }
+/// What a steady bar shows of these values: between two of its ticks, with a fifth of their span more below and above.
+fn room(l: &Look, values: &[f32]) -> Vec<f32> {
+    let (a, b) = values.iter().filter(|v| v.is_finite()).fold((f32::MAX, f32::MIN), |e, v| (e.0.min(*v), e.1.max(*v)));
+    let (Some(first), Some(last)) = (l.stops.first(), l.stops.last()) else { return Vec::new() };
+    if a > b { return vec![first.0, last.0] }
+    let more = ((b - a) * 0.2).max(l.tick.unwrap_or(0.0) * 0.5);
+    let step = l.tick.unwrap_or((last.0 - first.0) / 20.0);
+    vec![(((a - more) / step).floor() * step).clamp(first.0, last.0), (((b + more) / step).ceil() * step).clamp(first.0, last.0)]
+}
 /// The row of a map, its colours fitted to these values, and what the values are in its unit. The rows come from the
 /// field table; a variable without one gets a row from its own values, a product without one the colours it has today.
 fn dressed(r: &MapRenderRequest, slug: &str, title: &str, hold: &Hold) -> Result<(Look, Option<Vec<f32>>, bool), String> {
@@ -245,7 +267,13 @@ fn dressed(r: &MapRenderRequest, slug: &str, title: &str, hold: &Hold) -> Result
         // A row that leaves unit and levels open is finished from the values, thousandths counted as such.
         if !(l.unit.is_empty() && l.loose() && !matches!(units, "" | "1")) {
             let v = size(&l, turned(by));
-            if !l.loose() { return Ok((l, v, true)) }
+            if !l.loose() {
+                let l = if l.steady && l.range.is_none() {
+                    let f = hold.fit(&at, "the range of the bar", v.as_deref().unwrap_or(values), false, |x| Ok(Fit { by: (1.0, 0.0), levels: room(&l, x), ..Fit::default() }))?;
+                    Look { range: f.levels.first().copied().zip(f.levels.last().copied()).filter(|r| r.0 < r.1), ..l }
+                } else { l };
+                return Ok((l, v, true));
+            }
             let shown = v.as_deref().unwrap_or(values);
             let f = hold.fit(&at, &format!("{units} as {} {}", l.unit, l.ramp), shown, !says_something(shown, l.least), |x| Ok(Fit::of(&l.fitted(table, x)?, "", (1.0, 0.0))))?;
             return Ok((f.onto(&l, table)?, v, true));
@@ -374,12 +402,14 @@ impl Door {
                 // Dark lines of today's table would drown in a dark ground.
                 let mut ink = paint(&c.color);
                 if scene.theme.dark && ink.iter().sum::<f32>() < 1.2 { ink = scene.theme.ink }
-                Lines { placed, values: cells.mean(&c.data), levels: c.levels.iter().map(|v| *v as f32).collect(), step: 0.0, every: 1, color: ink, width: (c.width as f32).clamp(1.0, 3.0), centres: false }
+                // On the storm's own map the outline lies over the strongest colours of the echo.
+                let (ink, width) = if slugs[k] == "nest_reflectivity" { ([0.05, 0.07, 0.10], 3.4) } else { (ink, (c.width as f32).clamp(1.0, 3.0)) };
+                Lines { placed, values: cells.mean(&c.data), levels: c.levels.iter().map(|v| *v as f32).collect(), step: 0.0, every: 1, color: ink, width, centres: false }
             }).collect();
             let arrows = m.wind_barbs.first().map(|b| Arrows { placed, u: cells.mean(&b.u), v: cells.mean(&b.v), least: 3.0, full: 45.0 });
             Panel {
                 field: Field::Cells { cells, placed, values: cells.values(turned.as_deref().unwrap_or(&m.field.values)) }, look, scale,
-                mode: if self.cells || look.cells { Mode::Cells } else { Mode::Smooth }, lines, arrows, marks: Marks::default(),
+                mode: if self.cells || look.cells { Mode::Cells } else { Mode::Smooth }, lines, arrows, marks: Marks { traces: self.traces.clone(), names: self.names.clone(), ..Marks::default() },
             }
         }).collect();
         let (field, model) = apart_from_model(full);
@@ -388,7 +418,13 @@ impl Door {
         let domain = model.strip_prefix('d').is_some_and(|m| m.split_whitespace().next().is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())));
         let mut run = if domain { Vec::new() } else { vec![model] };
         run.extend(t.words(&scene.zone));
+        // "WRF, 300 m grid": the grid stays.
+        if let (Some(name), Some(first)) = (&self.run, run.iter_mut().find(|w| !w.is_empty())) { *first = first.split_once(", ").map_or(name.clone(), |(_, grid)| format!("{name}, {grid}")) }
+        if let (Some(told), Some(mid), Some(first)) = (self.whereabouts, scene.view.inverse(scene.view.w as f64 * 0.5, scene.view.h as f64 * 0.5), run.iter_mut().find(|w| !w.is_empty())) {
+            if let Some(at) = told(mid.1, (mid.0 + scene.view.proj.lon0() + 540.0).rem_euclid(360.0) - 180.0) { first.push_str(&format!(", around {}", at.strip_prefix("at ").unwrap_or(&at))) }
+        }
         let words = Words {
+            since: None,
             title: heading(&t.title(&field, &scene.zone), first, dress[0].3 && maps.len() == 1, &r.contours.first().map_or(Vec::new(), |c| c.levels.clone())), run, captions,
             when: if t.valid.is_none() { t.spoken.clone() } else { None }, valid: t.valid.unwrap_or(i64::MIN), ..Words::default()
         };

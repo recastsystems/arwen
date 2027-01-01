@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
+use rw_post::tiles::{BYTES, Tile};
 
 const PTX: &str = include_str!("../kernels/rrfs_upp.ptx");
 const INVENTORY_PTX: &str = include_str!("../kernels/nam_inventory.ptx");
@@ -93,6 +94,17 @@ impl RrfsGpu {
     /// Column diagnostics.  `v3`: V_COUNT * nz * n, `vi`: 2 * (nz + 1) * n,
     /// `s2`: S_COUNT * n.  Returns O_COUNT * n.
     pub fn column(&self, nz: usize, n: usize, v3: &[f32], vi: &[f32], s2: &[f32]) -> Result<Vec<f32>, String> {
+        self.column_parts(nz, n, &[v3], &[vi], &[s2])
+    }
+
+    pub(crate) fn column_parts(&self, nz: usize, n: usize, v3: &[&[f32]], vi: &[&[f32]], s2: &[&[f32]]) -> Result<Vec<f32>, String> {
+        let words = V_COUNT * nz + 2 * (nz + 1) + S_COUNT + O_COUNT;
+        Tile::map(n, words, |t| {
+            self.column_tile(nz, t.cells, &t.pack_many(v3), &t.pack_many(vi), &t.pack_many(s2))
+        })
+    }
+
+    fn column_tile(&self, nz: usize, n: usize, v3: &[f32], vi: &[f32], s2: &[f32]) -> Result<Vec<f32>, String> {
         let s = &self.stream;
         let d3 = s.clone_htod(v3).map_err(drv("upload column volumes"))?;
         let di = s.clone_htod(vi).map_err(drv("upload interfaces"))?;
@@ -115,6 +127,17 @@ impl RrfsGpu {
 
     /// `fields` (nf * nz * n) to `levels` (Pa); returns [field][level][cell].
     pub fn isobaric(&self, nz: usize, n: usize, p: &[f32], fields: &[f32], nf: usize, levels: &[f64]) -> Result<Vec<f32>, String> {
+        self.isobaric_parts(nz, n, p, &[fields], nf, levels)
+    }
+
+    pub(crate) fn isobaric_parts(&self, nz: usize, n: usize, p: &[f32], fields: &[&[f32]], nf: usize, levels: &[f64]) -> Result<Vec<f32>, String> {
+        let words = (nf + 1) * nz + nf * levels.len();
+        Tile::map(n, words, |t| {
+            self.isobaric_tile(nz, t.cells, &t.pack(p), &t.pack_many(fields), nf, levels)
+        })
+    }
+
+    fn isobaric_tile(&self, nz: usize, n: usize, p: &[f32], fields: &[f32], nf: usize, levels: &[f64]) -> Result<Vec<f32>, String> {
         let s = &self.stream;
         let dp = s.clone_htod(p).map_err(drv("upload pressure"))?;
         let df = s.clone_htod(fields).map_err(drv("upload isobaric fields"))?;
@@ -130,6 +153,25 @@ impl RrfsGpu {
     /// Absolute vorticity of grid-relative winds on `nlev` planes.
     #[allow(clippy::too_many_arguments)]
     pub fn absv(&self, nx: usize, ny: usize, nlev: usize, dx: f64, u: &[f32], v: &[f32], mapf: &[f32], fcor: &[f32]) -> Result<Vec<f32>, String> {
+        let n = nx * ny;
+        if n == 0 || u.len() != n * nlev || v.len() != n * nlev || mapf.len() != n || fcor.len() != n {
+            return Err("vorticity inputs do not match the grid".into());
+        }
+        // Neighbouring cells must always be present for the stencil.
+        // Batch levels, retaining two shared map planes plus U, V and ABSV.
+        let batch = ((BYTES / 4 / n).saturating_sub(2) / 3).max(1);
+        if nlev <= batch {
+            return self.absv_levels(nx, ny, nlev, dx, u, v, mapf, fcor);
+        }
+        let mut result = Vec::with_capacity(n * nlev);
+        for (us, vs) in u.chunks(n * batch).zip(v.chunks(n * batch)) {
+            result.extend(self.absv_levels(nx, ny, us.len() / n, dx, us, vs, mapf, fcor)?);
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn absv_levels(&self, nx: usize, ny: usize, nlev: usize, dx: f64, u: &[f32], v: &[f32], mapf: &[f32], fcor: &[f32]) -> Result<Vec<f32>, String> {
         let s = &self.stream;
         let du = s.clone_htod(u).map_err(drv("upload u"))?;
         let dv = s.clone_htod(v).map_err(drv("upload v"))?;

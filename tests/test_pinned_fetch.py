@@ -15,6 +15,8 @@ import io
 import os
 import threading
 import urllib.error
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 from pathlib import Path
 
 import pytest
@@ -148,11 +150,12 @@ def test_a_failed_fetch_never_costs_the_file_in_place(tmp_path):
     assert dest.read_bytes() == old
 
 
-def test_copies_named_in_the_environment_are_tried_first(tmp_path):
+def test_copies_named_in_the_environment_are_tried_first(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     folder = tmp_path / "carried"
     sources = pinned_fetch.mirror_sources(
         "file.bin", {pinned_fetch.MIRRORS_ENV:
-                     f"{folder} https://box.example/cache/"})
+                     f"{folder.name} https://box.example/cache/"})
     assert sources[0].url == (folder / "file.bin").resolve().as_uri()
     assert sources[1].url == "https://box.example/cache/file.bin"
     payload = b"local copy" * 20
@@ -163,13 +166,16 @@ def test_copies_named_in_the_environment_are_tried_first(tmp_path):
 
     def transport(source, pinned, dest):
         asked.append(source.url)
-        dest.write_bytes(Path(source.url.removeprefix("file://")).read_bytes())
+        uri = urlsplit(source.url)
+        assert uri.scheme == "file"
+        dest.write_bytes(Path(url2pathname(uri.path)).read_bytes())
         return {"bytes": pinned.bytes, "sha256": pinned.sha256}
 
     pinned_fetch.fetch_pinned(
         row, tmp_path / "out" / "file.bin", transport=transport,
         progress=lambda _: None,
-        environ={pinned_fetch.MIRRORS_ENV: str(folder)})
+        # The list is whitespace-delimited. A file URI preserves spaces in the folder.
+        environ={pinned_fetch.MIRRORS_ENV: folder.resolve().as_uri()})
     assert asked == [(folder / "file.bin").resolve().as_uri()]
 
 

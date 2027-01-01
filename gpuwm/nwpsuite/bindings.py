@@ -356,7 +356,7 @@ def materialize(row, context, plan, *, check_source=True):
                                 suite_hash=entry["suite_hash"], offset_s=dependency["offset_s"]))
         manifest = dict(schema="gpuwm.suite.lagged.v1", cycle=context["cycle"], members=members)
         path = Path(context["lagged_manifest"])
-        if path.exists() and json.loads(path.read_text()) != manifest:
+        if path.exists() and json.loads(path.read_text(encoding="utf-8")) != manifest:
             raise ValueError("suite_artifact_changed: reused members changed under a launch token")
         write_receipt_atomically(path, manifest)
         SuiteLedger(context["root"]).append("reuse", row=row["id"], cycle=context["cycle"],
@@ -371,7 +371,7 @@ def materialize(row, context, plan, *, check_source=True):
         path = Path(expand([receipt_path], context)[0])
         if not path.exists():
             raise SourcePending(f"source_behind: prepared authority not published: {path}")
-        receipt = json.loads(path.read_text())
+        receipt = json.loads(path.read_text(encoding="utf-8"))
         if not receipt.get("cycle"):
             raise ValueError("suite_prepared_identity: receipt has no cycle")
         if (receipt.get("schema") != "gpuwm.suite.prepared.v1" or
@@ -444,12 +444,12 @@ def derive_config(job, source, context):
     folder.mkdir(parents=True, exist_ok=True)
     config = folder / "experiment.toml"
     text = emit_experiment_toml(raw)
-    if config.exists() and config.read_text() != text:
+    if config.exists() and config.read_text(encoding="utf-8") != text:
         raise ValueError("suite_artifact_changed: prepared authority changed under a launch token")
     if not config.exists():
         # The scheduler owns its mutex; replacement leaves a complete TOML.
         temporary = folder / "experiment.toml.pending"
-        temporary.write_text(text)
+        temporary.write_text(text, encoding="utf-8")
         temporary.replace(config)
     load_experiment(config)
     return config
@@ -474,7 +474,7 @@ def _write_run_plan(job, row, context, folder, prefix, config, prepared):
     else:
         document["run_options"]["cycle"] = context["cycle_hour"]
     path = folder / "run-plan.json"
-    if path.exists() and json.loads(path.read_text()) != document:
+    if path.exists() and json.loads(path.read_text(encoding="utf-8")) != document:
         raise ValueError("suite_artifact_changed: run plan changed under a launch token")
     write_receipt_atomically(path, document)
     from gpuwm.runplan import load_plan

@@ -11,7 +11,8 @@ half as long. The hours already written stay. :data:`HOLD_PAST_FAILURE_S` of mod
 next checkpoint ends the shorter steps and the run goes on with its own; a run that then fails somewhere else keeps the
 shorter steps to its end. A run fails for good on steps a quarter of its own.
 
-A member of an ensemble does not do this: it ends at its first failure and the others go on.
+A member of an ensemble does it for itself while the others go on: what the ensemble holds of it goes back to the same
+checkpoint (:mod:`gpuwm.ensemble.step_back`).
 
 Strict numerics never does this: its steps are the reference. ``GPUWM_STABILITY_RECOVERY=off`` ends the run at the first
 failure.

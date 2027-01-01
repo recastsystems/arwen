@@ -16,6 +16,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
 from gpuwm.ingest.horiz import HorizontalSnapshot
 from gpuwm.ingest.analyzed_numbers import METGRID_NUMBER_FIELDS
 from gpuwm.netcdf_bridge import open_dataset
@@ -284,18 +285,20 @@ def _read(dataset, name: str, *, why: str, want: tuple[int, ...]):
             # carry wrf's u staggering", which reads as a different
             # variable and a different acronym.
             f"requires {want}.  {why}.")
-    if not np.isfinite(values).all():
-        count = int((~np.isfinite(values)).sum())
+    # The ordinary stored words need just one pass and no temporary mask.
+    # A non-finite input stays non-finite when narrowed. Only revisit the
+    # source on failure, to distinguish a hole from a finite overflow.
+    converted = host_arrays.contiguous(values, np.float32)
+    if host_arrays.all_finite(converted):
+        return converted
+    count = host_arrays.scan(values).non_finite
+    if count:
         raise MetgridRefusal(
             f"met_em variable {name!r} carries {count} non-finite "
             f"value(s) out of {values.size}; ArWen's real "
             "initialization has no fill-value convention and would "
             "propagate them into the state.")
-    with np.errstate(over="ignore", invalid="ignore"):
-        converted = np.ascontiguousarray(values, dtype=np.float32)
-    if not np.isfinite(converted).all():
-        raise MetgridRefusal(f"met_em {name}: finite input exceeds the forecast's float32 representation")
-    return converted
+    raise MetgridRefusal(f"met_em {name}: finite input exceeds the forecast's float32 representation")
 
 
 def _global(dataset, name: str):

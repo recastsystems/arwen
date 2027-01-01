@@ -36,6 +36,8 @@ import functools
 import importlib.util
 import pathlib
 
+import pytest
+
 _TESTS_CONFTEST = (pathlib.Path(__file__).resolve().parents[1]
                    / "tests" / "conftest.py")
 
@@ -57,10 +59,32 @@ _spec.loader.exec_module(_authority)          # also plants the -1 backstop
 HAS_GPU = _authority.HAS_GPU
 NO_LOCAL_GPU = _authority.NO_LOCAL_GPU
 requires_gpu = _authority.requires_gpu
+requires_cupy = _authority.requires_cupy
 
 
 def pytest_collection_modifyitems(config, items):
     _authority.pytest_collection_modifyitems(config, items)
+
+
+# The runtime half of the rule for an install without cupy, which a conftest of tests/ applies to tests/ alone.
+# THE BREAKAGE: eleven tests here failed on the hosted cpu job for "No module named 'cupy'", where the same absence
+# in tests/ is a named skip.
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    try:
+        return (yield)
+    except BaseException as error:
+        _authority._skip_for_the_absent_cupy(item, error)
+        raise
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    try:
+        return (yield)
+    except BaseException as error:
+        _authority._skip_for_the_absent_cupy(item, error)
+        raise
 
 
 @functools.lru_cache(maxsize=None)

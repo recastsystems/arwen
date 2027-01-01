@@ -8,7 +8,7 @@ from tools.release.default_output_proof import compare_folders
 
 def _frame(folder, words, extra=False, size=4):
     folder.mkdir()
-    with Dataset(folder / 'wrfout_d01_2026-10-03_12:00:00', 'w') as ds:
+    with Dataset(folder / 'wrfout_d01_2026-10-03_12_00_00', 'w') as ds:
         ds.createDimension('x', size)
         var = ds.createVariable('T', 'f4', ('x',), fill_value=False)
         var[:] = np.asarray(words, np.uint32).view(np.float32)
@@ -48,7 +48,7 @@ def test_empty_arm_and_shape_changes_refuse_to_claim_identity(tmp_path):
     b.mkdir()
     with pytest.raises(ValueError, match='history frames'):
         compare_folders(a, b)
-    with Dataset(b / 'wrfout_d01_2026-10-03_12:00:00', 'w') as ds:
+    with Dataset(b / 'wrfout_d01_2026-10-03_12_00_00', 'w') as ds:
         ds.createDimension('x', 3)
         ds.createVariable('T', 'f4', ('x',))[:] = np.zeros(3, np.float32)
     with pytest.raises(ValueError, match='shape differs'):

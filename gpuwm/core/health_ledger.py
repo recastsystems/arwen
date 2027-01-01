@@ -150,6 +150,11 @@ def whole_column(flat: int, plane, window) -> tuple[int, int]:
     return (j0 + j) % ny, (i0 + i) % nx
 
 
+def next_age() -> int:
+    """The next number of the order in which the checks of a run judged its state, whoever reads them."""
+    return next(_AGE)
+
+
 class _Sites(dict):
     """The newest description of each site; ``since`` names the ones that reported since the last snapshot, in order."""
 
@@ -207,6 +212,8 @@ class HealthLedger:
         self._device = int(cp.cuda.runtime.getDevice())
         # Snapshots on their way to the host, oldest first: (event, row, sites, descriptions, age).
         self._pending: list = []
+        # How many snapshots were sent and how many of them were read (see mark()).
+        self._sent = self._read = 0
         # The first refused column of the sites that know it, and the slot each has in it.
         self._places = None
         self._place_of: dict[str, int] = {}
@@ -266,6 +273,14 @@ class HealthLedger:
         self._pinned_host = None
         self._pinned_mem = None
         self._free_rows = []
+
+    def mark(self) -> tuple:
+        """How far the records made so far reach, for :meth:`read_through`."""
+        return (self._sent + bool(self._describe.since), *(child.mark() for child in self._children))
+
+    def read_through(self, mark: tuple) -> bool:
+        """Whether every record made before ``mark`` has been read (a bad one was raised then)."""
+        return self._read >= mark[0] and all(child.read_through(part) for child, part in zip(self._children, mark[1:]))
 
     def wrote_on(self, stream) -> None:
         """Name a stream whose work wrote a slot: :meth:`record`, or the replay of a graph that recorded one."""
@@ -363,6 +378,7 @@ class HealthLedger:
                     describe = dict(self._describe)
                     self._describe.clear()
                 self._pending.append((event, row, sites, describe, self._describe.age))
+                self._sent += 1
                 self._describe.since = {}
 
     def _row(self, cp):
@@ -401,6 +417,7 @@ class HealthLedger:
             elif not event.done:
                 return
             del self._pending[0]
+            self._read += 1
             host, places = row[1].copy(), None if row[2] is None else row[2].copy()
             self._give_back(row)
             self._raise_flags(host, dict.fromkeys(sites) if describe is None else describe, sites=sites, places=places,
@@ -468,6 +485,7 @@ class HealthLedger:
         found = []
         try:
             pending, self._pending = self._pending, []
+            self._read = self._sent
             for event, row, sites, _, _ in pending:
                 event.synchronize()
                 found += [site for site in sites if int(row[1][self._index[site]])]
@@ -597,6 +615,8 @@ class HealthLedger:
                 self._describe.clear()
                 return
             self.drains += 1
+            self._sent += 1
+            self._read = self._sent
             with self._after_the_writers(cp, cp.cuda.get_current_stream()):
                 host = cp.asnumpy(self._slots)
                 places = None if self._places is None else cp.asnumpy(self._places)

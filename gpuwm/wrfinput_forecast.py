@@ -756,13 +756,14 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         controls = selected_nudging(exp, domain.grid_id)
         if controls is not None and controls.grid_sfdda or domain.run.sf_surface_physics == 7 and domain.run.pxlsm_soil_nudge:
             stream_controls = controls if controls is not None and controls.grid_sfdda else domain.run
+            from gpuwm.filesystem_paths import time_in_name
             name = stream_controls.sgfdda_inname.replace('<domain>', f'{domain.grid_id:02d}')
-            name = name.replace('<date>', exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+            name = name.replace('<date>', time_in_name(exp.start_time.strftime('%Y-%m-%d_%H:%M:%S')))
             paths[f'wrfsfdda_d{domain.grid_id:02d}'] = Path(run.namelist_input).parent / name
             from gpuwm.spectral_nudging.surface_forecast import upper_enabled
             if controls is not None and upper_enabled(controls):
                 name = controls.gfdda_inname.replace('<domain>', f'{domain.grid_id:02d}')
-                name = name.replace('<date>', exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
+                name = name.replace('<date>', time_in_name(exp.start_time.strftime('%Y-%m-%d_%H:%M:%S')))
                 paths[f'wrffdda_d{domain.grid_id:02d}'] = Path(run.namelist_input).parent / name
     original_hashes = {name: _sha(path) for name, path in paths.items()}
     surface_sources, surface_intervals = surface_input_streams(exp, run.namelist_input)

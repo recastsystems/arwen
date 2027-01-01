@@ -91,8 +91,11 @@ def test_the_projection_is_the_members_own():
     collector = SimpleNamespace(spools={("d01", 0): spool}, _lock=threading.RLock())
     node = SimpleNamespace(cfg=SimpleNamespace(grid_id=1, run=run), grid=grid)
     take = output.HeadlineDiagnosticCollector._take_map_attributes
-    take(collector, SimpleNamespace(walk_parent_first=lambda: [node]))
+    # The grid spacing is kept for every domain, also one whose projection is not named.
+    nest = SimpleNamespace(cfg=SimpleNamespace(grid_id=2, run=SimpleNamespace(dx=333.0, dy=333.0)), grid=SimpleNamespace(wrf_map_proj=6))
+    take(collector, SimpleNamespace(walk_parent_first=lambda: [node, nest]))
     assert collector.map_attributes == {1: LAMBERT} and spool.map_attributes == LAMBERT
+    assert collector.grid_spacings == {1: 3000.0, 2: 333.0}
     take(collector, object())
 
 

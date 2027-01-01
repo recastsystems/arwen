@@ -166,10 +166,15 @@ class TilesUse(NamedTuple):
                         "cumulus_heap_bytes", "cumulus_stack_bytes")))
         # A store on the card is in the card's price; the computer then holds the boundary times alone.
         system = price.boundary_table_bytes if decision.store == "device" else price.expected_host_bytes
-        return cls(price.peak_vram_bytes, int(system),
-                   options.vram_budget_bytes, outside,
-                   max(1, len(decision.cards)), 0 if decision.store == "device" else price.file_copy_bytes,
-                   price.checkpoint_copy_bytes > 0)
+        copies = 0 if decision.store == "device" else price.file_copy_bytes
+        host = (getattr(decision, "detail", None) or {}).get("cards_host")
+        if host:
+            # The shared ring was priced in worker order, with the live
+            # boundary series and only the file copies there is room for.
+            copies = host["file_copy_bytes"]
+            system = host["total_host_bytes"] + copies
+        return cls(price.peak_vram_bytes, int(system), options.vram_budget_bytes, outside,
+                   max(1, len(decision.cards)), copies, price.checkpoint_copy_bytes > 0)
 
     @classmethod
     def of_tree(cls, options, tree):

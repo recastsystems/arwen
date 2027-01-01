@@ -309,7 +309,7 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
     rf = s.scratch((ny, nx), "acoustic_dmdt_rf_cache")
     # Only the fused RK producer can promise stage A's exact seed and
     # shared theta. Observer and partial-stage callers omit these fields.
-    whole = stage_fields is not None and stage_substeps in (1, 2, 4) and wind is None
+    whole = stage_fields is not None and stage_substeps in (1, 2, 4, 6) and wind is None
     total = stage_fields[1] if whole else None
     # On the large grid, two or more repeated stencils repay one
     # vector pass even when the RK producer exports no full theta.

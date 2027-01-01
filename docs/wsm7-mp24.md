@@ -4,6 +4,9 @@ WSM7 carries qv, qc, qr, qi, qs, qg and qh. The WSM-family table chooses its
 CUDA column kernel, reflectivity kernel, frozen constants, precipitating
 classes and level tiers. Both default and GPUWM_WRF_EXACT=1 compile this
 unit with --fmad=false --ftz=false through the no-FTZ NVRTC route.
+A default run computes it in [32 bits](public/SCHEMES-IN-32-BITS.md);
+GPUWM_WRF_EXACT=1, strict numerics and GPUWM_BINARY64=wsm7 keep the 64 bits
+of the column acceptance below.
 
 The column acceptance command is:
 GPUWM_WRF_EXACT=1 python -m tools.wsm7_wrf461_column_oracle.run_gpu check-fixture tests/data/oracles/wsm7

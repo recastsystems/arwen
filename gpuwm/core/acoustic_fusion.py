@@ -82,9 +82,17 @@ class FusionUnsupported(ValueError):
     """The original kernel text no longer has the audited shape."""
 
 
+@lru_cache(maxsize=4)
+def _active(source: str, options: tuple) -> str:
+    """The unit without the branches ``options`` leave out.  A start asks for it once for each joined unit and once for
+    each parameter list, 11 times one text: 0.11 s on a fast desktop, all of it on the thread that steps."""
+    from gpuwm.ensemble.batch_kernel import _active_source
+    return _active_source(source, options)
+
+
 def _helpers():
-    from gpuwm.ensemble.batch_kernel import _active_source, _close, _masked
-    return _active_source, _close, _masked
+    from gpuwm.ensemble.batch_kernel import _close, _masked
+    return _active, _close, _masked
 
 
 @lru_cache(maxsize=None)

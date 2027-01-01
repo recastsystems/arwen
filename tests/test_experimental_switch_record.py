@@ -75,7 +75,7 @@ def test_a_restored_or_strict_run_records_nothing(monkeypatch, how):
 
 
 @pytest.mark.parametrize("name", ["GPUWM_MYNN_ZOLRI_SOLVE", "GPUWM_RUC_CANOPY_DRIP", "GPUWM_RUC_GROUND_COVER",
-                                  "GPUWM_RUC_SNOW_BOOKS", "GPUWM_RUC_SOIL_BOOKS", "GPUWM_START_SIZES",
+                                  "GPUWM_RUC_SNOW_BOOKS", "GPUWM_RUC_SNOW_MELT_SHARE", "GPUWM_RUC_SNOW_PARTS", "GPUWM_RUC_SOIL_BOOKS", "GPUWM_START_SIZES",
                                   "GPUWM_ICE_SIZE", "GPUWM_MYNN_RESOLVED_CLOUD",
                                   "GPUWM_RUC_DRAINAGE", "GPUWM_NOAH_PRECIP_HEAT",
                                   "GPUWM_RUC_LEAF_TRANSPIRATION", "GPUWM_RUC_GROUND_VAPOUR", "GPUWM_RUC_LEVEL_HEAT",

@@ -239,6 +239,7 @@ pub const NOMINAL_DX_CROSS_CHECK_RELATIVE: f64 = 1e-3;
 /// business, resolved by [`resolve_geog_dataset_dir`].
 ///
 /// The soil category and deep-soil temperature rows are the permissive
+/// sources (since 2026-10-14: no default path into data whose licence limits
 /// sale or use; 2026-10-21: non-permissive WPS_GEOG soil sources are held out
 /// of the default set): SoilGrids250m's `texture_top` (CC BY 4.0, the same 16
 /// categories as STATSGO/FAO) and the ERA5 climatology `gpuwm fetch-geog`

@@ -185,6 +185,28 @@ class ExperimentState:
     _leg_before_run_end = False
     _open_strips = None
 
+    #: The run's verdicts on their way to the host (gpuwm.core.late_verdicts), None
+    #: where each is read at once, and the desk its caller asks; both are set by
+    #: ``execute_experiment``.
+    late_verdicts = None
+    _health_desk = None
+
+    def queue_health_scan(self) -> int:
+        """Queue a scan of every domain as it stands, from the progress callback; returns the outer step it judges.
+
+        Nothing waits.  Copies of fields queued behind this call belong to the scanned state; they may be used once
+        :meth:`healthy_at` says so.
+        """
+        if self._health_desk is None:
+            raise RuntimeError("queue_health_scan is for the progress callback of a run that validates its state")
+        return self._health_desk.queue_scan(phase="live")
+
+    def healthy_at(self, step: int) -> bool:
+        """Whether the state behind outer ``step`` is known to be good: the scan queued there and every status word the
+        schemes wrote up to it have been read.  False while one is still on its way, and for good once the run has
+        failed.  Called on the thread that runs the model it raises what it finds, as the run itself does."""
+        return self._health_desk is not None and self._health_desk.healthy_at(step)
+
     def node(self, grid_id: int) -> DomainNode:
         """Return one domain node by its configured grid identifier."""
         return self.nodes_by_grid_id[grid_id]
@@ -774,6 +796,8 @@ def restart_identity_payload(exp) -> dict:
         # The aer_opt=3 aerosol source binds only away from its default.
         if run.get("rrtmg_aer3_source") == "operational_fork":
             run.pop("rrtmg_aer3_source", None)
+        if not run.get("nest_storm_start", False):
+            run.pop("nest_storm_start", None)
         for name in RESTART_TOLERATED_RUN_FIELDS:
             run.pop(name, None)
         # ``eta_levels`` on the absent-stays-absent convention of the
@@ -2354,6 +2378,10 @@ def execute_experiment(
     if not steppers:
         from gpuwm.core import resident_main
         step = resident_main.scheduled_step(model, step)
+    for active in model.nodes_by_grid_id.values():
+        if hasattr(active, "_nest_startup"):
+            from gpuwm.core.nest_startup import install
+            install(active, steppers, step)
     station_outputs = []
     station_resumes = {}
 
@@ -2382,6 +2410,8 @@ def execute_experiment(
         return output
 
     def before_rebuild(grid_id):
+        if late is not None:
+            late.drain()
         validators.pop(grid_id, None)
         for output in station_outputs:
             if not output.closed and output.domain == grid_id:
@@ -2448,6 +2478,11 @@ def execute_experiment(
     restart_enabled = model.root.clock.spec.restart_ticks is not None
 
     validators = {}
+    # The verdicts a resident domain's checks read a little later. Drained
+    # wherever the run publishes, moves a nest or ends (drain_health).
+    from gpuwm.core import late_verdicts
+    late = model.late_verdicts = late_verdicts.for_run(health_debug=health_debug)
+    model._health_desk = None
     if validate_state:
         # A streamed domain lives in its canonical store, even when preparation
         # began resident. Bind the existing health rules to that store;
@@ -2717,6 +2752,12 @@ def execute_experiment(
         # What an input adapter does to a nest after the feedback that reads it
         # first (the WRF-file door's press_adj), as at the run's start.
         finish_start(prepared, node)
+        if node.cfg.run.nest_storm_start:
+            from gpuwm.core.nest_startup import install, start_live
+            start_live(node, feedback=exp.feedback, streamed=(
+                moved or stored or split or rebound is not None
+                or _streamed(grid_id) is not None or _streamed(node.parent.cfg.grid_id) is not None))
+            install(node, steppers, step)
         if rebound is not None and not moved:
             # After the feedback seed, as build_experiment's t = 0 children
             # are seeded before the route attaches their steppers.
@@ -2755,9 +2796,23 @@ def execute_experiment(
                 step_ledgers[grid_id] = None
         return step_ledgers[grid_id]
 
+    if late is not None:
+        late.step = model.root.clock.step_count
+    if validate_state:
+        model._health_desk = late_verdicts.HealthDesk(
+            late, validators, step_ledgers, lambda: model.root.clock.step_count)
+
+    def files_between_checks() -> bool:
+        """Whether this run writes a file, or a member's statistics, at a step that no frame or checkpoint checks."""
+        from gpuwm.ensemble.runtime_context import current_capture
+        return (strips is not None or current_capture() is not None
+                or any((run.tslist and run.max_ts_locs) or run.p_lev_diags or run.z_lev_diags or run.mean_diag
+                       or run.diurnal_diag or (run.output_diagnostics and run.auxhist3_interval)
+                       for run in (node.cfg.run for node in model.walk_parent_first())))
+
     def drain_health():
         from gpuwm.core.health_ledger import drain_all
-        drain_all(step_ledgers.values())
+        drain_all([*step_ledgers.values(), late])
 
     # A regular check that has to be made once more, behind a step that sends its whole store back.
     recheck = [False]
@@ -2864,7 +2919,8 @@ def execute_experiment(
             from gpuwm.core import health_ledger as _health_ledger
             step_ledger = ledger_for(grid_id)
             expect_check(node)
-            with _health_ledger.deferring(step_ledger):
+            with _health_ledger.deferring(step_ledger), late_verdicts.using(
+                    late if steppers.get(grid_id) is None else None):
                 steppers.get(grid_id, step)(
                     node.state, node.cfg.run,
                     refl_10cm_due=reflectivity_asked(grid_id, clock),
@@ -3129,6 +3185,8 @@ def execute_experiment(
             io_manager.drain()
             status.pending_d2h = int(io_manager.pending)
         if restart_handler is not None:
+            if adaptive_driver is not None:
+                publish_completed_cfl(clocks, adaptive_cfl)
             # A published checkpoint must never outrun its strip records.
             model._parent_strips = None if strips is None else strips.checkpoint()
             restart_handler(model, ticks)
@@ -3152,6 +3210,13 @@ def execute_experiment(
         status.schedule_cursor = PERIOD_BEGIN
         status.prior_feedback_committed = status.pending_feedback == 0
         root_clock = clocks[model.root.cfg.grid_id]
+        if late is not None:
+            late.step = root_clock.step_count
+            late.poll()
+        if adaptive_driver is not None and root_clock.at_stop_time and model._leg_before_run_end:
+            # A storm watch ends this executor even without a checkpoint.
+            # Its successor starts with an empty device CFL ring.
+            publish_completed_cfl(clocks, adaptive_cfl)
         # A request that came while the step was under way is served behind
         # the next one, which sees it and sends its whole store back.
         from gpuwm.core.streaming import check_again, store_behind
@@ -3165,14 +3230,16 @@ def execute_experiment(
             or requested_restart[0])
         if validators and (health_debug or mandatory or recheck[0]
                            or root_clock.step_count % 4 == 0):
-            for gid, validator in validators.items():
-                if (len(validators) == 1 and not health_debug
-                        and checked_for_history.get(gid) == clocks[gid].step_count):
-                    # A domain alone: nothing has stepped or fed back since
-                    # its frame's check of this very state.
-                    continue
-                validator.require_healthy(
-                    phase=f"post-d01-sync.d{gid:02d}")
+            at_once = mandatory or health_debug or recheck[0] or files_between_checks()
+            if at_once and late is not None:
+                late.drain()
+            # A domain alone whose frame was checked at this step: nothing
+            # has stepped or fed back since that check of this very state.
+            late_verdicts.queue_scans(
+                None if at_once else late, validators, step=root_clock.step_count, phase="post-d01-sync",
+                only=[gid for gid in validators
+                      if not (len(validators) == 1 and not health_debug
+                              and checked_for_history.get(gid) == clocks[gid].step_count)])
             recheck[0] = any(check_again(steppers.get(gid), validator)
                              for gid, validator in validators.items())
 
@@ -3281,9 +3348,9 @@ def execute_experiment(
     # step_ticks and nothing else.
     adaptive_driver = None
     if bool(model.root.cfg.run.use_adaptive_time_step):
-        from gpuwm.core.adaptive_clock import AdaptiveClockDriver
+        from gpuwm.core.adaptive_clock import AdaptiveClockDriver, publish_completed_cfl
         from gpuwm.core.dycore import (enable_wrf_cfl_recording,
-                                       take_wrf_cfl)
+                                       take_adaptive_cfl)
         # The controller reads the same reduction the probe does rather
         # than carrying a second copy of the kernel.
         enable_wrf_cfl_recording()
@@ -3292,8 +3359,9 @@ def execute_experiment(
         except AttributeError:
             moving_deadline = None
         from gpuwm.core.multihost import cfl_source as _hosts_cfl
+        adaptive_cfl = _hosts_cfl(take_adaptive_cfl)
         adaptive_driver = AdaptiveClockDriver(
-            model, cfl_source=_hosts_cfl(take_wrf_cfl),
+            model, cfl_source=adaptive_cfl,
             tick_den=model.schedule.clock.tick_den,
             carrier_source=lambda gid: (
                 None if _streamed(gid) is None
@@ -3390,9 +3458,18 @@ def execute_experiment(
         from gpuwm.core.health_ledger import first_cause
         from gpuwm.core.streaming import transfer_guards
         from gpuwm.stability_recovery import HEALTH_FAILURES
+        ended = failure
+        if validators and late_verdicts.stopped_at_seam(failure):
+            # The next boundary file is late and the run stops between two steps: its door writes a checkpoint of the state
+            # as it stands. THE BREAKAGE THIS PREVENTS: no scan was due at that step, so a wind of 600 m/s went into the
+            # checkpoint and the relaunch began from it.
+            try:
+                late_verdicts.queue_scans(None, validators, step=model.root.clock.step_count, phase="seam")
+            except Exception as refused:  # noqa: BLE001 - raised below, in the place of the late file
+                ended = refused
         # A scheme that refused its columns left a broken state, and this may be what refused that state next.
         named = name_first_bad_cell(
-            first_cause(failure, step_ledgers.values(), transfer_guards(steppers.values())), validators)
+            first_cause(ended, [*step_ledgers.values(), late], transfer_guards(steppers.values())), validators)
         unstable = isinstance(named, HEALTH_FAILURES)
         if named is failure:
             raise
@@ -3402,6 +3479,8 @@ def execute_experiment(
         # ExitStack also restores the global CFL instrumentation on failure.
         from contextlib import ExitStack
         with ExitStack() as cleanup:
+            if model._health_desk is not None:
+                cleanup.callback(model._health_desk.close)
             if strips is not None:
                 cleanup.callback(end_tree_leg, model, strips, finished)
             if step_timer is not None:

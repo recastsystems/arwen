@@ -3,6 +3,8 @@
 mod cli_contracts;
 #[cfg(windows)]
 mod launcher_windows;
+#[cfg(windows)]
+mod legacy_windows;
 
 fn main() {
     let marker = match env!("CARGO_BIN_NAME") {
@@ -53,7 +55,20 @@ fn verify_sibling_abi(executable: &std::path::Path) -> Result<(), String> {
 }
 
 fn launch() -> std::io::Result<()> {
-    let executable = std::env::current_exe()?.with_file_name(if cfg!(windows) {
+    let current = std::env::current_exe()?;
+    #[cfg(windows)]
+    if env!("CARGO_BIN_NAME") == "rw_ensbatch" {
+        std::hint::black_box("gpuwm-win-forwarder-v1");
+        match legacy_windows::target(&current) {
+            Ok(Some(path)) => return launcher_windows::launch(&path),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("{}: cannot start gpuwm-native: {error}", current.display());
+                std::process::exit(127);
+            }
+        }
+    }
+    let executable = current.with_file_name(if cfg!(windows) {
         "rw_wrfbatch.exe"
     } else {
         "rw_wrfbatch"

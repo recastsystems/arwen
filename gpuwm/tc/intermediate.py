@@ -31,9 +31,9 @@ def export(*, request_path, composition_path, valid_time, output, workers, surfa
     def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
     for name,p in (('before',before/'frames.json'),('after',after/'frames.json'),('library',library)):
         if digest(p)!=request[name+'_sha256']:raise ValueError(f'TC {name} identity changed')
-    transform=json.loads((after/'tc-transform.json').read_text())
+    transform=json.loads((after/'tc-transform.json').read_text(encoding="utf-8"))
     declaration=transform['declaration']
-    patch=json.loads((after/'tc-patch-receipt.json').read_text())
+    patch=json.loads((after/'tc-patch-receipt.json').read_text(encoding="utf-8"))
     transform_digest=hashlib.sha256(json.dumps(declaration,sort_keys=True,allow_nan=False).encode()).hexdigest()
     if (declaration['mode']!='relocate' or declaration['valid_time']!=valid_time
         or declaration['background_manifest_sha256']!=request['before_sha256']
@@ -54,11 +54,11 @@ def export(*, request_path, composition_path, valid_time, output, workers, surfa
         # Native MPAS initial GFS dispatch consumes SKINTEMP. Separate SST is
         # an optional surface-update source, not an initial atmospheric field.
         # Snow and sea ice remain required from this same canonical source.
-        doc=json.loads(contract.read_text())
+        doc=json.loads(contract.read_text(encoding="utf-8"))
         doc['bindings']=[row for row in doc['bindings'] if row['wps']!='SST']
         contract=output.with_name(output.name+'.field-contract.json')
         if contract.exists():raise ValueError('TC WPS field contract already exists')
-        contract.write_text(json.dumps(doc,indent=2)+'\n')
+        contract.write_text(json.dumps(doc,indent=2)+'\n', encoding="utf-8")
     pending=output.with_name(output.name+'.part')
     if pending.exists():raise ValueError('TC WPS pending output already exists')
     composition_digest=digest(composition_path)
@@ -81,5 +81,5 @@ def export(*, request_path, composition_path, valid_time, output, workers, surfa
              'transform_sha256':transform_digest,'declaration':declaration,
              'output':str(output),'surface_policy':surface_policy,'export':native,'wall_seconds':time.perf_counter()-started,
              'qualification':'requires native initialization and forecast verification'}
-    output.with_name(output.name+'.receipt.json').write_text(json.dumps(receipt,indent=2,allow_nan=False)+'\n')
+    output.with_name(output.name+'.receipt.json').write_text(json.dumps(receipt,indent=2,allow_nan=False)+'\n', encoding="utf-8")
     return output,receipt

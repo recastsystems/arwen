@@ -81,12 +81,17 @@ pub fn idx_was_unfetchable(error: &str) -> bool {
 #[derive(Debug, PartialEq)]
 pub enum TransferFault {
     Network(String),
+    /// A full GET may still succeed. Never accept the reply as a span.
+    NoRanges(String),
     Refused(String),
 }
 
 impl From<wx_core::RustmetError> for TransferFault {
     fn from(error: wx_core::RustmetError) -> Self {
-        if error.is_transfer() {
+        if matches!(error, wx_core::RustmetError::RangeIgnored(_)
+                       | wx_core::RustmetError::HttpStatus { code: 416, .. }) {
+            TransferFault::NoRanges(error.to_string())
+        } else if error.is_transfer() {
             TransferFault::Network(error.to_string())
         } else {
             TransferFault::Refused(error.to_string())
@@ -188,23 +193,54 @@ impl Fetcher {
 
     pub fn stream_full_file(&self, url: &str, path: &Path)
         -> Result<crate::stream::Receipt, TransferFault> {
-        if let Some(length) = self.client.object_length(url)? {
+        let length = match self.client.range_length(url).map_err(TransferFault::from) {
+            Ok(Some(length)) if length > 0 => length,
+            Ok(_) | Err(TransferFault::NoRanges(_)) => return self.whole_get(url, path, None),
+            Err(other) => return Err(other),
+        };
+        self.progress.set_total(length);
+        match self.stream_ranges(url, &[(0, length - 1)], path) {
+            Err(TransferFault::NoRanges(_)) => self.whole_get(url, path, Some(length)),
+            Ok(receipt) if receipt.bytes != length => Err(TransferFault::Refused(format!(
+                "{}: expected {length} bytes, received {}", path.display(), receipt.bytes))),
+            result => result,
+        }
+    }
+
+    /// A fresh publisher owns the full reply. The rejected partial has
+    /// already been discarded by publish_with, even after several batches.
+    fn whole_get(&self, url: &str, path: &Path, expected: Option<u64>)
+        -> Result<crate::stream::Receipt, TransferFault> {
+        self.progress.reset();
+        if let Some(length) = expected {
             self.progress.set_total(length);
-            let receipt = self.stream_ranges(url, &[(0, length.saturating_sub(1))], path)?;
-            if receipt.bytes != length {
-                return Err(TransferFault::Refused(format!("{}: expected {length} bytes, received {}", path.display(), receipt.bytes)));
-            }
-            Ok(receipt)
-        } else {
-            // An origin without range totals keeps the client's full-body fallback.
-            crate::stream::publish_with(path, |publisher| {
-                let bytes = self.client.get_bytes(url)?;
-                let last = crate::stream::unix_now();
-                for chunk in bytes.chunks(4 * 1024 * 1024) {
-                    publisher.push(chunk).map_err(TransferFault::Refused)?;
+        }
+        crate::stream::publish_with(path, |publisher| {
+            let bytes = self.client.get_bytes(url)?;
+            let last = crate::stream::unix_now();
+            if let Some(length) = expected {
+                if length != bytes.len() as u64 {
+                    return Err(TransferFault::Refused(format!(
+                        "{}: expected {length} bytes, received {}", path.display(), bytes.len())));
                 }
-                Ok(last)
-            })
+            }
+            for chunk in bytes.chunks(4 * 1024 * 1024) {
+                publisher.push(chunk).map_err(TransferFault::Refused)?;
+            }
+            Ok(last)
+        })
+    }
+
+    /// None in place of the range list means auto had to take the whole
+    /// object. An explicit subset still requires every range to validate.
+    pub fn stream_selection(&self, url: &str, payload: &IdxPayload, selection: &[usize],
+        path: &Path, requested: crate::plan::ModeRequest, total: Option<u64>)
+        -> Result<(crate::stream::Receipt, Option<Vec<RangeRecord>>), TransferFault> {
+        match self.stream_idx_subset(url, payload, selection, path) {
+            Ok((receipt, ranges)) => Ok((receipt, Some(ranges))),
+            Err(TransferFault::NoRanges(_)) if requested == crate::plan::ModeRequest::Auto =>
+                Ok((self.whole_get(url, path, total)?, None)),
+            Err(other) => Err(other),
         }
     }
 

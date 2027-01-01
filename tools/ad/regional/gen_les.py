@@ -171,7 +171,7 @@ def generate(generator: Path, out_dir: Path, entries=ENTRIES) -> list[str]:
                    "--notice", e["notice"]]
             if e.get("spec"):
                 spec = Path(tmp) / f"{e['stem']}_spec.json"
-                spec.write_text(json.dumps(e["spec"]), encoding="utf-8")
+                spec.write_text(json.dumps(e["spec"]), encoding="utf-8", newline="\n")
                 cmd += ["--spec", str(spec)]
             for k in e["kernels"]:
                 cmd += ["--kernel", k]

@@ -351,9 +351,8 @@ def test_the_scorer_answers_its_contract_and_an_unknown_command_is_refused(tmp_p
 
 def test_an_older_rw_verify_without_the_scorer_is_refused_by_name(tmp_path, monkeypatch):
     """An rw_verify from a gpuwm before the scorer passes the request contract check; it is refused before any fetch."""
-    old = tmp_path / "rw_verify"
-    old.write_text("#!/bin/sh\necho 'rw_verify --request REQUEST.json'\nexit 2\n")
-    old.chmod(0o755)
+    from _stand_in import program
+    old = program(tmp_path / "rw_verify", "print('rw_verify --request REQUEST.json')\nraise SystemExit(2)\n")
     native._checked.cache_clear()
     with pytest.raises(native.NativeMissing, match="no ensemble scorer"):
         native._checked(str(old))

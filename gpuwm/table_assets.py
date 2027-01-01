@@ -1684,8 +1684,8 @@ def physics_table_root(family: str, root=None) -> Path:
     manifest_path = root / "MANIFEST.json"
     if not manifest_path.is_file():
         raise MissingTableAssets(f"{family} physics tables need {manifest_path}")
-    manifest = json.loads(manifest_path.read_text())
-    pinned = json.loads((Path(__file__).parent / "data" / family / "MANIFEST.json").read_text())
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pinned = json.loads((Path(__file__).parent / "data" / family / "MANIFEST.json").read_text(encoding="utf-8"))
     if manifest != pinned:
         raise TableAssetError(f"{family} table manifest differs from the package pin")
     for name, expected in pinned["assets"].items():

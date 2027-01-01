@@ -965,7 +965,26 @@ void ieva_solve_w(float* __restrict__ tend,
 }
 
 #ifdef IEVA_LIST
-// ieva_solve_s with flux, update and no base state, for a list of scalars, in a unit of its own.
+// ieva_solve_s with flux, update and no base state, for a list of scalars, in a unit of its own. First the columns that
+// carry an implicit flux are gathered; then a thread takes one scalar of one of them at a time. A storm-scale step has a
+// handful of such columns, and one thread that walks through all scalars of its column holds the card for that long.
+//
+// cols[0] counts the columns; column n stands in cols[1 + 2n], its lowest and highest level beside an implicit flux in cols[2 + 2n].
+extern "C" __global__
+void ieva_update_columns(const float* __restrict__ rom, unsigned* __restrict__ cols, int nz, int ny, int nx, int ring)
+{
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x, st = (size_t)ny * nx;
+    if (c >= st || !implicit_flux(rom, st, c, nz)) return;
+    const int j = (int)(c / nx), i = (int)(c - (size_t)j * nx);
+    if (i < ring || j < ring || i >= nx - ring || j >= ny - ring) return;
+    int low = nz, high = 0;
+    for (int k = 0; k < nz; ++k)
+        if (rom[(size_t)k * st + c] != 0.0f || rom[(size_t)(k + 1) * st + c] != 0.0f) { if (k < low) low = k; high = k; }
+    const unsigned n = atomicAdd(cols, 1u);
+    cols[1 + 2 * (size_t)n] = (unsigned)c;
+    cols[2 + 2 * (size_t)n] = (unsigned)high << 16 | (unsigned)low;
+}
+
 struct IevaList { float* q[IEVA_LIST]; };
 #if __CUDA_ARCH__ >= 700
 #define IEVA_LIST_PARAM const __grid_constant__ IevaList
@@ -973,42 +992,60 @@ struct IevaList { float* q[IEVA_LIST]; };
 #define IEVA_LIST_PARAM const IevaList
 #endif
 extern "C" __global__
-void ieva_update_list(IEVA_LIST_PARAM list, int count,
+void ieva_update_list(IEVA_LIST_PARAM list, int count, const unsigned* __restrict__ cols,
                       const float* __restrict__ rom,
                       const float* __restrict__ c1h, const float* __restrict__ c2h,
                       const float* __restrict__ mut_new, const float* __restrict__ rdnw,
                       float dt, const float* __restrict__ msft, int has_msf,
-                      int nz, int ny, int nx, int ring)
+                      int nz, int ny, int nx)
 {
-    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x, st = (size_t)ny * nx;
-    if (c >= st || !implicit_flux(rom, st, c, nz)) return;
-    const int j = (int)(c / nx), i = (int)(c - (size_t)j * nx);
-    if (i < ring || j < ring || i >= nx - ring || j >= ny - ring) return;
+    const size_t st = (size_t)ny * nx, found = cols[0], all = found * count, stride = (size_t)gridDim.x * blockDim.x;
     double gam[IEVA_KMAX], bb[IEVA_KMAX];
-    const float mn = mut_new[c], msf = has_msf ? msft[c] : 1.0f;
-    for (int n = 0; n < count; ++n) {
-        float* q = list.q[n];
-        double bet = 0.0, ct_prev = 0.0;
+    #pragma unroll 1
+    for (size_t n = (size_t)blockIdx.x * blockDim.x + threadIdx.x; n < all; n += stride) {
+        const size_t column = n % found, c = cols[1 + 2 * column];
+        float* q = list.q[n / found];
+        int low = (int)(cols[2 + 2 * column] & 0xffffu), high = (int)(cols[2 + 2 * column] >> 16);
+        // A row beside no implicit flux keeps its value but for the floor, and hands zeros to its neighbours. A value whose
+        // product with a zero is no zero, or a zero with a sign, needs the sums themselves: such a column takes every row.
+        bool some = false, odd = false;
+        #pragma unroll 1
         for (int k = 0; k < nz; ++k) {
-            const size_t p = (size_t)k * st + c;
-            const float mass = f_add(f_mul(c1h[k], mn), c2h[k]);
-            double at, bt, ct;
-            flux_row(rom[p], rom[p + st], rdnw[k], msf, dt, mass, at, bt, ct);
-            thomas_forward(k, 0, at, bt, ct_prev, (double)mass * (double)q[p], bet, gam, bb);
-            ct_prev = ct;
+            const float x = q[(size_t)k * st + c];
+            some |= __float_as_uint(x) != 0u;
+            odd |= !(fabsf(x) < 1e30f) || __float_as_uint(x) == 0x80000000u;
         }
-        thomas_backward(0, nz - 1, gam, bb);
-        for (int k = 0; k < nz; ++k) {
-            const size_t p = (size_t)k * st + c;
-            const double rb = rom[p], rt = rom[p + st], rd = rdnw[k];
-            const double xb = rb * rd > 0.0 ? (k > 0 ? bb[k - 1] : bb[k]) : bb[k];
-            const double xt = rt * rd > 0.0 ? bb[k] : (k + 1 < nz ? bb[k + 1] : bb[k]);
-            // the net flux as the compiler fuses it in ieva_solve_s: in binary32 (gpuwm.fp32) another way moves last bits
-            const double net = __fma_rn(rt, xt, -__dmul_rn(rb, xb));
-            const float mass = f_add(f_mul(c1h[k], mn), c2h[k]);
-            const float x = __double2float_rn((double)q[p]
-                - (double)dt * (double)msf * rd * net / (double)mass);
-            q[p] = x < 0.0f ? 0.0f : x;
+        if (some) {
+            if (odd) { low = 0; high = nz - 1; }
+            const float mn = mut_new[c], msf = has_msf ? msft[c] : 1.0f;
+            double bet = 0.0, ct_prev = 0.0;
+            #pragma unroll 1
+            for (int k = low; k <= high; ++k) {
+                const size_t p = (size_t)k * st + c;
+                const float mass = f_add(f_mul(c1h[k], mn), c2h[k]);
+                double at, bt, ct;
+                flux_row(rom[p], rom[p + st], rdnw[k], msf, dt, mass, at, bt, ct);
+                thomas_forward(k, low, at, bt, ct_prev, (double)mass * (double)q[p], bet, gam, bb);
+                ct_prev = ct;
+            }
+            thomas_backward(low, high, gam, bb);
+            #pragma unroll 1
+            for (int k = 0; k < nz; ++k) {
+                const size_t p = (size_t)k * st + c;
+                if (k < low || k > high) {
+                    if (!(q[p] >= 1.17549435e-38f)) q[p] = 0.0f;      // the subtraction flushes what is below the normal range
+                } else {
+                    const double rb = rom[p], rt = rom[p + st], rd = rdnw[k];
+                    const double xb = rb * rd > 0.0 ? (k > low ? bb[k - 1] : bb[k]) : bb[k];
+                    const double xt = rt * rd > 0.0 ? bb[k] : (k < high ? bb[k + 1] : bb[k]);
+                    // the net flux as the compiler fuses it in ieva_solve_s: in binary32 (gpuwm.fp32) another way moves last bits
+                    const double net = __fma_rn(rt, xt, -__dmul_rn(rb, xb));
+                    const float mass = f_add(f_mul(c1h[k], mn), c2h[k]);
+                    const float x = __double2float_rn((double)q[p]
+                        - (double)dt * (double)msf * rd * net / (double)mass);
+                    q[p] = x < 0.0f ? 0.0f : x;
+                }
+            }
         }
     }
 }

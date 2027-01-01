@@ -1516,6 +1516,9 @@ class _PostedMappedSource:
                     "route fetches such a supplement with its first lead "
                     "group, so this window cannot be decoded as it posts")
             supplements[role] = paths
+            if self.moving_grid:
+                from gpuwm import authority_digests
+                authority_digests.shared_donors(paths)
         return primary, supplements
 
     def _decode_runs(self, start: int, end: int) -> list[tuple[int, int]]:
@@ -3130,7 +3133,7 @@ def prepare_mapped_wrf(
                     # clamped inside read: the anomaly is a field over the domain.
                     anomaly_lat, anomaly_lon = grid.latlon_mass()
                     met = anomaly.apply(met, anomaly_lat, anomaly_lon, start_time=times[0],
-                                        rotation=grid.rotation_m())
+                                        rotation=grid.wind_rotation())
                     anomaly.write_receipt()
             else:
                 if source_override is not None:

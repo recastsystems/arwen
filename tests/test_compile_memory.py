@@ -260,6 +260,33 @@ def test_a_kernel_whose_second_process_dies_too_is_left_to_the_run(tmp_path):
         kernel_plan._drop_all_at_exit(p, None, p._result_queue)
 
 
+def test_exit_after_replacing_a_dead_compile_worker():
+    """A dead worker left the first executor attached to its manager through module teardown."""
+    import subprocess
+    import sys
+    case = """
+import concurrent.futures
+import os
+import time
+from gpuwm import kernel_plan
+
+pool = kernel_plan.compiler_pool(1)
+dead = pool.submit(os._exit, 11)
+pending = pool.submit(time.sleep, 60)
+assert isinstance(dead.exception(timeout=30), concurrent.futures.BrokenExecutor)
+deadline = time.monotonic() + 30
+while not any(processes for _, processes, _ in list(pool.compile_apart.values())):
+    assert time.monotonic() < deadline
+    time.sleep(.01)
+assert not pending.done()
+print("first manager released", getattr(pool, "_executor_manager_thread", None) is None)
+"""
+    result = subprocess.run([sys.executable, "-c", case], capture_output=True, text=True, timeout=50)
+    assert result.returncode == 0, result.stderr
+    assert "weakref_cb" not in result.stderr
+    assert "first manager released True" in result.stdout
+
+
 def test_the_pool_of_a_compile_that_died_is_let_go_on_the_spawner_thread(tmp_path):
     """THE BREAKAGE (25 Dec 2026): the pool was let go on its own manager thread, which holds the pool's lock while it
     fails the requests; Python 3.12.3 takes that lock again there and the run waited for ever.  The thread that lets go is
@@ -303,6 +330,27 @@ def test_a_compile_whose_process_died_is_not_started_again_once_the_pool_is_clos
     while jobs:
         jobs.pop(0)()
     assert isinstance(died.exception(timeout=0), concurrent.futures.BrokenExecutor) and len(calls) == 1
+
+
+def test_the_spawner_closes_the_pool_before_waking_shutdown(monkeypatch):
+    """A waiting shutdown can immediately reenter the executor as soon as the gate signals it."""
+    from types import SimpleNamespace
+    jobs, closes = [], []
+    inner = concurrent.futures.Future()
+    drained = threading.Event()
+    monkeypatch.setattr(cm, "threading", SimpleNamespace(
+        Condition=threading.Condition, Lock=threading.Lock, Event=lambda: drained))
+    executor = SimpleNamespace(submit=lambda *a: inner, shutdown=lambda wait: closes.append(drained.is_set()))
+    pool = cm.gate_pool(executor, 1, jobs.append)
+    result = pool.submit(len, "a")
+    pool.shutdown(wait=False)
+    jobs.pop(0)()  # the last queued compile starts, then the spawner closes the executor
+    assert drained.is_set() and closes == [False]
+    inner.set_result(1)
+    while jobs:
+        jobs.pop(0)()
+    assert result.result(timeout=0) == 1
+    assert closes == [False]  # completion and shutdown both posted pumps
 
 
 def test_a_compile_that_dies_takes_no_lock_of_ours_on_the_manager_thread():

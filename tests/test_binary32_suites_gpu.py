@@ -35,6 +35,18 @@ SUITES = {
     "mp6-ysu-noah-legacy": dict(mp_physics=6, **YSU, **NOAH, **LEGACY),
     "mp18-ysu-noah-rte": dict(mp_physics=18, **YSU, **NOAH, **RTE),
 }
+#: The suites of the schemes that computed in 64 bits up to 3.1.4 (gpuwm.fp32_named.SCHEMES), by the scheme's name.  The
+#: spectral bins have a test of their own (test_fast_sbm_short.py): they refuse the steps these made-up columns ask of them.
+SCHEME_SUITES = {
+    "wsm7": dict(mp_physics=24, **YSU, **NOAH, **RTE),
+    "uwshcu": dict(mp_physics=8, bl_pbl_physics=9, sf_sfclay_physics=1, shcu_physics=2, **NOAH, **RTE),
+    "cammgmp": dict(mp_physics=11, **YSU, **NOAH, **RTE),
+    "gsfcgce": dict(mp_physics=97, **YSU, **NOAH, **RTE),
+    "rcon": dict(mp_physics=29, **YSU, **NOAH, **RTE),
+    "sase": dict(mp_physics=8, bl_pbl_physics=900, sf_sfclay_physics=1, km_opt=0, **NOAH, **RTE),
+    "milbrandt2": dict(mp_physics=9, **YSU, **NOAH, **RTE),
+}
+SUITES.update(SCHEME_SUITES)
 #: The largest difference allowed on average over the columns (root mean square), by the carrier's name.
 LIMITS = {"thp": 0.02, "qv": 2e-5, "u": 0.05, "v": 0.05, "qc": 5e-6, "qr": 5e-6, "qi": 2e-6, "qs": 5e-6, "qg": 5e-6}
 
@@ -47,7 +59,7 @@ def _step_the_suites(out: str) -> None:
     from tilestream.test_gate import hold_the_run_doors_workspace
     regional_speed.arwen_door_scope()
     for name, options in SUITES.items():
-        cfg = harness.make_config(40, 36, 40, moist=True, ztop=20000.0, km_opt=4, **options)
+        cfg = harness.make_config(40, 36, 40, **{"moist": True, "ztop": 20000.0, "km_opt": 4, **options})
         state, _ = physics_inventory.default_builder(cfg, 7)
         hold_the_run_doors_workspace(state, cfg)
         prime_lazy_carriers(state, cfg)
@@ -74,6 +86,13 @@ def both(tmp_path_factory):
         assert done.returncode == 0, done.stderr[-3000:]
     assert json.loads((folders["binary32"] / "record.json").read_text(encoding="utf-8"))["units_rewritten"] > 20
     return folders
+
+
+def test_each_scheme_of_the_list_has_a_suite():
+    from gpuwm.fp32_named import SCHEMES
+    assert set(SCHEME_SUITES) == {name for name, scheme in SCHEMES.items() if scheme.kernels}
+    for name, scheme in SCHEMES.items():
+        assert not scheme.kernels or SCHEME_SUITES[name][scheme.setting] == scheme.value
 
 
 @pytest.mark.parametrize("suite", sorted(SUITES))

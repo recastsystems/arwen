@@ -402,6 +402,7 @@ _DOMAIN_RUN_OVERRIDES = (
     # namelist spelling (stock 4.6.1's boundary perturbation is the
     # stoch-package perturb_bdy pattern route, not a cell-perturbation
     # column; PROVENANCE.md D10).
+    "nest_storm_start",
     "inflow_perturbation", "inflow_perturbation_seed",
     "inflow_perturbation_amplitude_scale", "inflow_perturbation_faces",
     # The adaptive-timestep keys WRF declares `max_domains`
@@ -1633,6 +1634,12 @@ class ExperimentConfig:
     #: trajectory.  Last field on purpose: a mid-dataclass field would move
     #: every positional construction after it.
     physics_params: object | None = None
+    #: Who chose ``column_chunk``: "default", "config" (the file names it) or
+    #: "card" (:func:`gpuwm.core.streaming.radiation_pieces_that_run`, which
+    #: leaves a number from the file alone). A LABEL like ``auto_epssm``: the
+    #: number of columns the radiation takes at once changes no word, so a
+    #: width the card chose is not part of what a checkpoint is bound to.
+    column_chunk_by: str = "default"
 
     def __post_init__(self):
         if self.feedback not in FEEDBACK_OPTIONS:
@@ -5115,6 +5122,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         smooth_cg_topo=smooth_cg_topo,
         restart_interval_s=restart_interval_s, domains=tuple(domains),
         column_chunk=column_chunk,
+        column_chunk_by="config" if "column_chunk" in exp else "default",
         acknowledgements=tuple(acknowledgements),
         constant_glw_wm2=raw_constant_glw,
         relocation=relocation,
@@ -6239,6 +6247,8 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
     # off, the parent's totals on new ground, is the default and what every
     # document before 2.9.7 ran: absent there, by the checkpoint echo's rule
     # (gpuwm.io.restart._drop_inert_nest_archive).
+    if not run_document.get("nest_storm_start", False):
+        run_document.pop("nest_storm_start", None)
     if (not run_document.get("nested")
             or not run_document.get("nest_accumulation_archive", False)):
         run_document.pop("nest_accumulation_archive", None)
@@ -6410,6 +6420,9 @@ def _nudging_from_tables(raw, domains):
 def experiment_config_document(exp: ExperimentConfig) -> dict[str, object]:
     """Resolved experiment fields, preserving the domain document contract."""
     document = _public_config_value(exp)
+    if document.pop("column_chunk_by", None) == "card":
+        # A checkpoint written on this card resumes on one that takes the default.
+        document["column_chunk"] = DEFAULT_COLUMN_CHUNK
     if getattr(exp, 'nudging', None) is None:
         document.pop("nudging", None)
     # A newly introduced execution control stays absent when off, so default

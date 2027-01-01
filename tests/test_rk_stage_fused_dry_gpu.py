@@ -126,7 +126,11 @@ def test_a_scheme_nobody_has_run_keeps_its_launches():
     assert "mp_physics = 29" in rk_stage_fused_dry.refuses(state, dataclasses.replace(cfg, mp_physics=29))
 
 
-@pytest.mark.parametrize("mp, more", [(8, {}), (18, dict(w_damping=0)), (28, dict(diff_opt=1))])
+@pytest.mark.parametrize("mp, more", [
+    (8, {}), (18, dict(w_damping=0)), (28, dict(diff_opt=1)),
+    pytest.param(8, dict(FIFTH, dx=1000., dy=1000.), id="fifth-thompson"),
+    pytest.param(18, dict(FIFTH, dx=1000., dy=1000.), id="fifth-nssl"),
+])
 def test_a_nest_of_moist_theta_takes_the_other_joined_stage_with_the_same_words(mp, more, monkeypatch):
     """Nests were turned away by ``rk_stage_fused`` until its gate and its frame knew their w."""
     import cupy as cp
@@ -143,6 +147,38 @@ def test_a_nest_of_moist_theta_takes_the_other_joined_stage_with_the_same_words(
     new = _arrays(_steps(cfg))
     assert len(taken) == 4 and None not in taken[2:], "the nest kept its ordinary launches"
     assert old.keys() == new.keys() and np.isfinite(new["w"]).all() and np.abs(new["w"]).max() > 0
+    assert not [key for key, a in old.items() if a.tobytes() != new[key].tobytes()]
+
+
+@pytest.mark.parametrize("vsca, vmom, implicit", [(5, 5, 0), (5, 5, 1), (5, 3, 1), (3, 5, 0)])
+def test_mapped_moist_advection_uses_the_vertical_order_of_each_wind(vsca, vmom, implicit, monkeypatch):
+    """Compare a nest's step with and without mapped transport. Theta and w use vsca, u and v use vmom."""
+    import cupy as cp
+    from gpuwm.core import arwen_plus_advection
+
+    monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", "0")
+    more = dict(NEST, use_theta_m=1, dx=1000., dy=1000., v_sca_adv_order=vsca, v_mom_adv_order=vmom,
+                zadvect_implicit=implicit)
+    full = vsca == vmom == 5 and not implicit
+    cfg = _config(8, more, (210, 210) if full else (48, 40), levels=49 if full else 30)
+    taken, launch = [], arwen_plus_advection.launch_moist
+
+    def advance(enabled):
+        def attempt(*args, **kw):
+            taken.append(enabled and launch(*args, **kw))
+            return taken[-1]
+
+        monkeypatch.setattr(arwen_plus_advection, "launch_moist", attempt)
+        state = _steps(cfg, count=1)
+        return {key: cp.asnumpy(getattr(state, key)) for key in ("u", "v", "w", "thp", "mup", "php", "qv",
+                                                                 "ru_t", "rv_t", "rw_t", "rth_t")}
+
+    old = advance(False)
+    assert taken == [False] * 3
+    taken.clear()
+    new = advance(True)
+    assert taken == [True] * 3
+    assert np.isfinite(new["w"]).all() and np.abs(new["w"]).max() > 0
     assert not [key for key, a in old.items() if a.tobytes() != new[key].tobytes()]
 
 

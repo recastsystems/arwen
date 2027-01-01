@@ -13,6 +13,7 @@ import argparse
 import inspect
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = ("docs/adjoint.md", "docs/adjoint-exact-against-held.md", "docs/adjoint-linear-window.md",
@@ -47,6 +48,17 @@ def test_every_default_the_pages_name_is_the_code_s():
             wrong.append(f"{page}:{line}: {name}={value!r} is called the default; Adjoint's is {signature[name]!r}")
     assert not wrong, "\n".join(wrong)
     assert checked >= 3, checked          # rain_water, tke, cloud_water at least (held_radiation is no switch now)
+
+
+def test_thompson_trace_default_in_the_guides_matches_sensitivity():
+    from gpuwm.ad.regional.options import Regularisation, sensitivity_default
+    actual = sensitivity_default(None, SimpleNamespace(mp_physics=8))
+    for page in ("docs/adjoint.md", "docs/adjoint-exact-against-held.md"):
+        text = (ROOT / page).read_text(encoding="utf-8")
+        defaults = re.findall(r"`gpuwm sensitivity` defaults to `--trace-(\w+) ([^\s`]+)`", text)
+        assert defaults, page
+        for name, amount in defaults:
+            assert Regularisation(**{"trace_" + name: float(amount)}) == actual, page
 
 
 def test_the_command_runs_a_held_radiation_window_as_adjoint_does():

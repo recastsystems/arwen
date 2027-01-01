@@ -78,6 +78,54 @@ def test_compile_boundary_hook(monkeypatch):
     assert seen == [("cache", ("-std=c++17",)), ("program", ("--ftz=false",))]
 
 
+def test_cached_compile_retry_keeps_the_thompson_graupel_search_safe(monkeypatch):
+    """A binary32 refusal used to restore the early break on just the first binary64 compile."""
+    from gpuwm import fp32, fp32_source
+    from gpuwm.core import kernels, regional_speed
+
+    numerics = _fresh(monkeypatch, GPUWM_FAST_DEFAULTS="1", GPUWM_BINARY32="1", CUPY_CACHE_IN_MEMORY="1")
+    numerics._STATE["images_installed"] = True
+    monkeypatch.setattr(regional_speed, "_SLOW_PATHS", {})
+    monkeypatch.setattr(regional_speed, "_DEFAULT_TAKEN", set())
+    monkeypatch.setattr(fp32, "_HELD", [])
+    for name in ("_CACHE", "_GIVEN", "_REPORT", "_FORMED"):
+        monkeypatch.setattr(fp32, name, {})
+
+    class CompileException(Exception):
+        pass
+
+    class Program:
+        def compile(self, options=(), log_stream=None):
+            pass
+
+    attempts = []
+
+    def compile_cached(text, options, *, arch):
+        attempts.append((text, options, arch))
+        if len(attempts) == 1:
+            raise CompileException("thompson.cu: error: rejected binary32 form")
+        return text
+
+    compiler = types.SimpleNamespace(_compile_with_cache_cuda=compile_cached, _NVRTCProgram=Program)
+    numerics.install(compiler)
+    source = kernels.module_source("thompson")
+    options = kernels.module_options("thompson")
+    symbol = "void thompson_graupel_sediment_levels_64_with_density_and_column_mask_and_shadow("
+
+    def body(text):
+        return text.split(symbol, 1)[1].split("\n}", 1)[0]
+
+    assert "break;" in body(source)
+    retry = compiler._compile_with_cache_cuda(source, options, arch="89")
+    later = compiler._compile_with_cache_cuda(source, options, arch="89")
+    assert len(attempts) == 3
+    assert fp32_source.MARKER in attempts[0][0] and fp32_source.MARKER not in retry
+    for text, controls, arch in attempts:
+        assert controls == numerics.effective_options(options) and arch == "89"
+        assert "above < nz && !found" in body(text) and "break;" not in body(text)
+    assert retry == later
+
+
 def test_an_engine_process_sends_its_first_cupy_compile_through_the_image_bridge(monkeypatch):
     """CuPy's own kernels that building a domain's state compiles (fill, not_equal, CUB any) ran before the engine's
     first kernel installed the prebuilt-image bridge, so they compiled at every first run although the images held

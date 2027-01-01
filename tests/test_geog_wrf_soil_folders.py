@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from gpuwm import geog_area, geog_assets
 from gpuwm.doctor import _short_geog_datasets
 from gpuwm.geog_assets import (GEOG_CONSUMER_WRF, parse_children, parse_datasets, part_sizes,
@@ -44,7 +46,7 @@ def _fake_fetch(tiles, fetched):
             path = Path(folder) / name
             path.parent.mkdir(parents=True, exist_ok=True)
             if name.endswith("/index"):
-                path.write_text(tiles.index_text[name], encoding="utf-8")
+                path.write_text(tiles.index_text[name], encoding="utf-8", newline="\n")
             else:
                 with open(path, "wb") as sink:  # sparse, at the member's own size
                     sink.truncate(tiles.members[name][1])
@@ -77,6 +79,74 @@ def test_fetch_geog_wrf_stages_the_two_folders_with_a_receipt(tmp_path, monkeypa
     assert not fetched
     # gpuwm doctor does not call the two folders a short soil tree.
     assert not [line for line in _short_geog_datasets(root) if line.startswith("soilgrids")]
+
+
+def _stage_wrf_soil(root, monkeypatch):
+    tiles = geog_area.table("soilgrids.tar.bz2")
+    monkeypatch.setattr(geog_area, "fetch_members", _fake_fetch(tiles, []))
+    options = dict(root=root, datasets=("soilgrids",), source="hf", progress=lambda line: None)
+    assert geog_assets.fetch_geog(**options, children=parse_children("wrf")) == 1
+    return tiles, options
+
+
+def test_a_temporary_dedupe_link_is_neither_an_extra_tile_nor_a_replacement(tmp_path, monkeypatch):
+    tiles, options = _stage_wrf_soil(tmp_path, monkeypatch)
+    tile = next(tmp_path / name for name in tiles.members
+                if "/texture_top/" in name and not name.endswith("/index"))
+    temporary = tile.with_name(tile.name + ".dedupe-tmp")
+    temporary.hardlink_to(tile)
+    monkeypatch.setattr(geog_area, "fetch_members", lambda *a, **kw: pytest.fail("downloaded again"))
+    assert geog_assets.fetch_geog(**options, children=parse_children("wrf")) == 0
+    assert temporary.samefile(tile)
+    tile.unlink()
+    assert not validate_dataset_dir(tmp_path, "soilgrids", children=WRF)[0]
+
+
+def test_the_whole_soil_archive_keeps_the_two_installed_folders(tmp_path, monkeypatch):
+    tiles, options = _stage_wrf_soil(tmp_path, monkeypatch)
+    existing = tmp_path / "soilgrids" / "texture_top" / "index"
+    previous = existing.stat()
+    archive = geog_assets.archive_for("soilgrids")
+
+    def download(url, dest, **kwargs):
+        dest.write_bytes(b"archive")
+        return {"sha256": archive.archive_sha256}
+
+    def unpack(kind, *, output, **kwargs):
+        assert kind == "unpack"
+        _fake_fetch(tiles, [])(tiles, tiles.members, output, [archive.filename])
+        files, total = geog_assets.dataset_corpus(output, "soilgrids")
+        return {"soilgrids": {"files": files, "bytes": total}}
+
+    monkeypatch.setattr(geog_assets, "download_archive", download)
+    monkeypatch.setattr(geog_assets, "_rw_asset", unpack)
+    assert geog_assets.fetch_geog(**options) == 1
+    assert not list(tmp_path.glob("soilgrids.rejected-*"))
+    assert existing.stat().st_ino == previous.st_ino
+    assert geog_assets.dataset_corpus(tmp_path, "soilgrids") == (len(tiles.members), archive.extracted_bytes)
+    assert validate_dataset_dir(tmp_path, "soilgrids")[0]
+    assert geog_assets.fetch_geog(**options) == 0
+
+
+def test_an_unrecorded_soil_folder_is_left_alone_before_download(tmp_path, monkeypatch):
+    _, options = _stage_wrf_soil(tmp_path, monkeypatch)
+    own = tmp_path / "soilgrids" / "soilcomp"
+    own.mkdir()
+    (own / "notes").write_bytes(b"keep")
+    monkeypatch.setattr(geog_assets, "download_archive", lambda *a, **kw: pytest.fail("downloaded"))
+    with pytest.raises(geog_assets.GeogFetchError, match="left it in place"):
+        geog_assets.fetch_geog(**options)
+    assert (own / "notes").read_bytes() == b"keep"
+
+
+def test_failed_extension_removes_only_its_own_additions(tmp_path):
+    staged, final = tmp_path / "staged", tmp_path / "soilgrids"
+    (staged / "soilcomp").mkdir(parents=True)
+    (final / "texture_top").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError):
+        geog_assets._publish_extracted(staged, final, ("soilcomp", "texture_layer1"), print, "soilgrids")
+    assert list(final.iterdir()) == [final / "texture_top"]
+    assert (staged / "soilcomp").is_dir()
 
 
 def test_an_era5_run_starts_on_what_the_wrf_set_stages(tmp_path, monkeypatch):

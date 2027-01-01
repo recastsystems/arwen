@@ -236,10 +236,26 @@ def test_the_locks_of_objects_that_are_gone_go_and_a_waiting_fetch_takes_the_new
 
 def test_the_default_store_sits_on_the_fetch_folder_s_own_file_system(tmp_path, monkeypatch):
     monkeypatch.delenv(fetch_store.STORE_ENV, raising=False)
+    # On hosted Windows, the user's local data may live on another drive.
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     root = fetch_store.store_root(tmp_path / "runs" / "m5c-go" / "downloads" / "x")
     assert root is not None and root.name in (fetch_store.STORE_NAME, "fetch-store")
-    assert root.parent.stat().st_dev == tmp_path.stat().st_dev
-    assert tmp_path.resolve().is_relative_to(root.parent.resolve()) or os.name == "nt"
+    # Finding the default does not create the gpuwm folder.
+    assert fetch_store._nearest_existing(root.parent).stat().st_dev == tmp_path.stat().st_dev
+    assert (tmp_path.resolve().is_relative_to(root.parent.resolve())
+            or root == tmp_path / "gpuwm" / "fetch-store")
+
+
+def test_windows_declines_a_default_store_on_another_drive(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    drive = Path(tmp_path.anchor)
+    other_drive = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=drive.stat().st_dev + 1))
+    local = tmp_path / "local"
+    monkeypatch.setattr(fetch_store, "os", SimpleNamespace(name="nt", environ={"LOCALAPPDATA": str(local)}))
+    monkeypatch.setattr(fetch_store, "_nearest_existing",
+                        lambda path: other_drive if path.is_relative_to(local) else drive)
+    assert fetch_store.store_root(tmp_path / "downloads") is None
 
 
 def test_a_busy_box_does_not_shrink_a_default_pool_to_one_file(monkeypatch):

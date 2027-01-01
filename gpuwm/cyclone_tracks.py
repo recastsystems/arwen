@@ -166,7 +166,7 @@ def early_start_fix(fixes, start, member):
     The live nest follower subsequently diagnoses centres from its own fields.
     """
     from gpuwm.cyclone_search import TABLE
-    policy = json.loads(TABLE.read_text())["early_start"]
+    policy = json.loads(TABLE.read_text(encoding="utf-8"))["early_start"]
     if not member.get("init") or start < _time(member["init"]):
         return None, {}
     indices = [i for i,f in enumerate(fixes) if f is not None and f["lat"] is not None]
@@ -439,7 +439,7 @@ def acquire_tracks(*, storm, start, source="auto", cache=None):
     from gpuwm import offline
     cache = Path(cache or os.environ.get("XDG_CACHE_HOME", str(Path.home()/".cache"))) / "gpuwm/cyclone-best-tracks"
     cache.mkdir(parents=True, exist_ok=True)
-    sources = json.loads(Path(__file__).with_name("authorities").joinpath("cyclone-track-sources.v1.json").read_text())
+    sources = json.loads(Path(__file__).with_name("authorities").joinpath("cyclone-track-sources.v1.json").read_text(encoding="utf-8"))
     request = dict(storm=storm or "auto", start=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
                    source=("ibtracs" if source == "auto" and (storm or "auto") == "auto" else source), cache=str(cache), sources=sources)
     # Every invocation owns its request and normalized output. Concurrent setup
@@ -449,7 +449,7 @@ def acquire_tracks(*, storm, start, source="auto", cache=None):
         output = directory/"tracks.json"
         request["output"] = str(output)
         path = directory/"request.json"
-        path.write_text(json.dumps(request))
+        path.write_text(json.dumps(request), encoding="utf-8")
         result = offline.run([native_track_binary("cyclone-tracks"), "cyclone-tracks", "--request", str(path)],
                                 program="rw_fetch", error=ValueError,
                                 what=f"the observed track of storm {request['storm']} ({request['source']}, kept in {cache})",

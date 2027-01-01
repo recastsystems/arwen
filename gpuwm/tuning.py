@@ -282,7 +282,7 @@ def run(packet, shared, output, devices, timeout, split, day=None):
     stage_name = split if day is None else f"{split}-{day}"
     write_json(output / f"{stage_name}-scheduler.json", {"schema": SCHEMA, "runs": results,
         "all_succeeded": all(result["status"] == "succeeded" for result in results)})
-    (output / f"{stage_name}-DONE").write_text("0\n" if all(r["status"] == "succeeded" for r in results) else "1\n")
+    (output / f"{stage_name}-DONE").write_text("0\n" if all(r["status"] == "succeeded" for r in results) else "1\n", encoding="utf-8")
     return results
 
 

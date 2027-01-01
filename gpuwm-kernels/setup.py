@@ -29,10 +29,12 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 
 from setuptools import setup
+from setuptools.command.bdist_wheel import bdist_wheel as _Wheel
 from setuptools.command.build_py import build_py as _BuildPy
 from setuptools.command.sdist import sdist as _Sdist
 
@@ -122,4 +124,15 @@ class Sdist(_Sdist):
         check(destination)
 
 
-setup(cmdclass={"build_py": BuildPy, "sdist": Sdist})
+class KernelWheel(_Wheel):
+    def run(self):
+        if "SOURCE_DATE_EPOCH" in os.environ:
+            return super().run()
+        os.environ["SOURCE_DATE_EPOCH"] = "315532800"  # first date representable in a ZIP
+        try:
+            return super().run()
+        finally:
+            del os.environ["SOURCE_DATE_EPOCH"]
+
+
+setup(cmdclass={"build_py": BuildPy, "sdist": Sdist, "bdist_wheel": KernelWheel})

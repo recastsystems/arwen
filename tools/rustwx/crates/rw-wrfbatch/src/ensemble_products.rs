@@ -1287,6 +1287,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                 let end = (first + 16).min(members); let columns = (end - first).min(4);
                 let rows = (end - first + columns - 1) / columns;
                 let mut stamps: Vec<image::RgbaImage> = Vec::new();
+                let mut captions = Vec::new();
                 let mut parts = Vec::new();
                 let slug = format!("ens_postage_{}_page_{}", safe_component(&field, "field"), first / 16 + 1);
                 for member in first..end {
@@ -1295,7 +1296,8 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                     let part_slug = format!("{slug}_member_{}", member + 1);
                     rustwx_products::plot_design::name_unit_pair(&part_slug, drawn_unit_pair(&field, &units));
                     let (label, family) = member_titles.get(member).cloned().unwrap_or((None, None));
-                    let title = stamp_title_words(member, &short_words, label.as_deref());
+                    let (title, caption) = stamp_heading(member, &short_words, label.as_deref());
+                    captions.extend(caption);
                     let lines = stamp_member_lines(&valid, family.as_deref());
                     let part = stamp_lines(&mut stamp_lines_cut, &lines, |subtitles| plane(out, domain, &valid, subtitles,
                         &latitude, &longitude, ny, nx, projection.as_ref(), part_slug.clone(), title.clone(),
@@ -1307,6 +1309,7 @@ pub fn render(path: &Path, out: &Path, fields: &[String], domain: &str,
                     &format!("{slug}_{}", safe_component(&valid, "valid")));
                 if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
                 let page = postage_sheet(columns, rows, &stamps).ok_or("a postage page drew no member")?;
+                let page = if captions.is_empty() { page } else { with_stamp_captions(page, &captions) };
                 let page = if fitted { with_footer(page, FITTED_COLOURS) } else { page };
                 page.save(&target).map_err(|e| e.to_string())?;
                 for part in parts {
@@ -1886,10 +1889,21 @@ fn stamp_title_with_label(member: usize, field: &str, member_label: Option<&str>
 
 /// [`stamp_title_with_label`] with the field's words given (a total names its period: [`field_words`]'s short form,
 /// "Member 3 24 h total precipitation").
+#[cfg(test)]
 fn stamp_title_words(member: usize, words: &str, member_label: Option<&str>) -> String {
+    stamp_heading(member, words, member_label).0
+}
+
+/// A recipe in the member label could take three rows above a 480 px map.
+/// Keep names that fit the usual member slot and key longer ones below the page.
+fn stamp_heading(member: usize, words: &str, member_label: Option<&str>) -> (String, Option<String>) {
     match member_label.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(label) => format!("{label} {words}"),
-        None => format!("Member {} {words}", member + 1),
+        Some(label) if rustwx_render::text_width(label, 2) <= rustwx_render::text_width("Member 99", 2) =>
+            (format!("{label} {words}"), None),
+        label => {
+            let id = format!("Member {}", member + 1);
+            (format!("{id} {words}"), label.map(|name| format!("{id} | {name}")))
+        }
     }
 }
 
@@ -1944,14 +1958,35 @@ const FITTED_COLOURS: &str =
 fn with_footer(page: image::RgbaImage, words: &str) -> image::RgbaImage {
     // As large as the stamps' own second line where the page is wide enough for it.
     let scale = (1..=3).rev().find(|&size| rustwx_render::text_width(words, size) + 32 <= page.width()).unwrap_or(1);
-    let strip = 14 * scale + 8;
+    with_footer_lines(page, &[words], scale)
+}
+
+fn stamp_caption_lines(captions: &[String], width: u32) -> Vec<String> {
+    use rustwx_render::line_key::{KeyFace, wrap_breaking};
+    let face = KeyFace {
+        width: &|text, size| rustwx_render::text_width(text, size as u32),
+        line_h: &|size| 14 * size as u32,
+    };
+    captions.iter().flat_map(|text| wrap_breaking(text, width.saturating_sub(32), 2.0, &face)).collect()
+}
+
+fn with_stamp_captions(page: image::RgbaImage, captions: &[String]) -> image::RgbaImage {
+    let lines = stamp_caption_lines(captions, page.width());
+    with_footer_lines(page, &lines, 2)
+}
+
+fn with_footer_lines(page: image::RgbaImage, lines: &[impl AsRef<str>], scale: u32) -> image::RgbaImage {
+    let strip = 14 * scale * lines.len() as u32 + 8;
     let corner = page.get_pixel(0, 0).0;
     let mut whole = image::RgbaImage::from_pixel(page.width(), page.height() + strip,
                                                  image::Rgba([corner[0], corner[1], corner[2], 255]));
     image::imageops::overlay(&mut whole, &page, 0, 0);
     let dark = corner[..3].iter().map(|c| u32::from(*c)).sum::<u32>() < 384;
     let ink = if dark { rustwx_render::Color::rgba(225, 230, 236, 255) } else { rustwx_render::Color::rgba(55, 62, 72, 255) };
-    rustwx_render::draw_text(&mut whole, words, 16, (page.height() + 2 * scale) as i32, ink.into(), scale);
+    for (row, line) in lines.iter().enumerate() {
+        let y = page.height() + (2 + 14 * row as u32) * scale;
+        rustwx_render::draw_text(&mut whole, line.as_ref(), 16, y as i32, ink.into(), scale);
+    }
     whole
 }
 
@@ -2346,6 +2381,15 @@ mod tests {
     #[test] fn a_stamp_title_names_the_member_and_field_without_units() {
         assert_eq!(stamp_title(13, "refl"), format!("Member 14 {}", field_title("refl")));
         assert!(!stamp_title(13, "refl").contains('('));
+    }
+    #[test] fn a_long_member_description_stays_out_of_the_stamp_title() {
+        let label = "m3 HRRR start, start and edges nudged toward a global ensemble member";
+        assert_eq!(stamp_title_with_label(2, "refl", Some(label)), "Member 3 composite reflectivity");
+        let caption = stamp_heading(2, field_title("refl"), Some(label)).1.unwrap();
+        let lines = stamp_caption_lines(&[caption], STAMP.0);
+        assert_eq!(lines.join(" "), format!("Member 3 | {label}"));
+        assert!(lines.iter().all(|line| rustwx_render::text_width(line, 2) <= STAMP.0 - 32));
+        assert!(stamp_heading(3, "temperature", Some("m004")).1.is_none());
     }
     #[test] fn postage_stamp_titles_name_the_member_and_the_subtitle_its_family() {
         let id = |f: Option<&str>, l: Option<&str>| stamp_identity(f, l);

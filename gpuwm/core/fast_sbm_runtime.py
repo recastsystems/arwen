@@ -69,7 +69,11 @@ def apply(state,cfg,dt,*,refl_10cm_due=False):
         # The receipt goes to the run log only: a DomainState attribute
         # would be unclassified state to the restart manifest, which
         # refuses every checkpoint write that carries one.
+        # The ring guard keeps no copy of the bins (physics_inventory.ring_kept_fields): this start alone reaches into the ring.
+        from gpuwm.core.microphysics import _ring_guard_slices
+        ring=[(part,state.fast_sbm_bins[part].copy()) for part in _ring_guard_slices(state,cfg) or ()]
         receipt=start_bins_from_bulk(state,driver.fields["xland"])
+        for part,before in ring: state.fast_sbm_bins[part]=before
         if receipt.get("cells_filled"):
             import sys
             print(f"FAST_SBM bulk-to-bin start: {receipt}",file=sys.stderr,flush=True)
@@ -137,7 +141,10 @@ def apply(state,cfg,dt,*,refl_10cm_due=False):
     if prior is None: prior=1 if domain_elapsed(state)>0 else 0
     step=int(prior)+1
     save_pre_mp_theta(state)
-    launch(step,dt,cfg.dx,cfg.dy,dims,packed,state.scratch,grid_id=getattr(cfg,"grid_id",None),masses=False,columns=(nx-2*width)*(ny-2*width))
+    from gpuwm.core.fast_sbm_room import Loan,scheme_bytes
+    scratch=Loan(state,cfg,"fast_sbm",scheme_bytes(cfg))
+    try: launch(step,dt,cfg.dx,cfg.dy,dims,packed,scratch,grid_id=getattr(cfg,"grid_id",None),masses=False,columns=(nx-2*width)*(ny-2*width))
+    finally: scratch.close()
     state.fast_sbm_itimestep=step
     written=("qv","qc","qr","qi","qs","qg","th_old","qv_old","th",*NUMBER_MAP)
     if placed:

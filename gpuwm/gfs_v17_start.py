@@ -705,7 +705,7 @@ def remap_gauss_masked_cpu(clat: np.ndarray, clon: np.ndarray, want: np.ndarray,
 # ------------------------------------------------------------------------------------------------ noahmptable.tbl
 def read_noahmp_table(path):
     """The values the cold start reads, from noahmptable.tbl's MODIS (IGBP) and STATSGO groups, as noahmp_tables reads them."""
-    text = Path(path).read_text()
+    text = Path(path).read_text(encoding="utf-8")
     groups = {}
     for m in re.finditer(r"&(\w+)(.*?)\n\s*/", text, re.S):
         body = "\n".join(line.split("!")[0] for line in m.group(2).splitlines())
@@ -944,7 +944,7 @@ def decode_ozone(grib, workdir, met_intermediate, date):
     workdir = Path(workdir); workdir.mkdir(parents=True, exist_ok=True)
     token = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
     vt = workdir / f"Vtable.GFS-O3MR.{token}"
-    vt.write_text(O3_VTABLE)
+    vt.write_text(O3_VTABLE, encoding="utf-8")
     out = workdir / f"O3:{date[:13]}"
     tmp = workdir / f".O3:{date[:13]}.{token}.part"
     try:
@@ -1402,7 +1402,7 @@ def main(argv=None):
             _shutil.rmtree(private_decode_dir, ignore_errors=True)
     receipt["stage_seconds"]["decode_ozone_rust_s"] = round(decode_s, 3)
     path = Path(a.receipt or (str(a.out) + ".gfs_v17_start.json"))
-    path.write_text(json.dumps(receipt, indent=1) + "\n")
+    path.write_text(json.dumps(receipt, indent=1) + "\n", encoding="utf-8")
     print(path)
 
 

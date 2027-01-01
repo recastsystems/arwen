@@ -56,6 +56,7 @@ def test_a_level_left_empty_follows_a_late_history_like_an_unset_one(room, monke
 def _pair(q, first, landed, writes):
     q._pace = history_pacing.HistoryPace()
     q._price = 1024
+    q._more = lambda: False                 # two frames are all the memory holds
     q._enqueue(first, lambda: landed.append(0))
     q.before_frame(False)
     frame = np.arange(8, dtype="f")
@@ -232,10 +233,10 @@ def test_stop_during_normal_final_drain_signals_every_domain(room, tmp_path, mon
 def test_full_then_light_still_charges_the_full_frame(room, monkeypatch):
     with ChildHistory() as q:
         q._price = 4
-        assert not q._second_slot({"large": np.ones(2048, dtype="f")})
+        assert q._slot({"large": np.ones(2048, dtype="f")})     # nothing is held
         q._enqueue(lambda: None, lambda: None)
         monkeypatch.setenv("GPUWM_HISTORY_QUEUE_BYTES", "4096")
-        assert not q._second_slot({"small": np.ones(2, dtype="f")})
+        assert not q._slot({"small": np.ones(2, dtype="f")})
         assert q._price >= 8192
 
 
@@ -381,3 +382,237 @@ def test_stop_reaches_the_file_a_checkpoint_is_waiting_for(room, tmp_path, monke
         raise KeyboardInterrupt
     publisher.wait()
     assert landed.is_set() and writer.paths == [path] and not abort.is_set()
+
+
+def _held_writer(monkeypatch, abort=None):
+    """A writer whose frames wait for ``release``, as on a disk that is busy."""
+    release = Event()
+    original = wrfout.WrfoutWriter.__init__
+
+    def hold(tape, *args, **kw):
+        release.wait()
+        original(tape, *args, **kw)
+
+    monkeypatch.setattr(wrfout.WrfoutWriter, "__init__", hold)
+    writer = _manual_async_writer(Event() if abort is None else abort)
+    writer._pace = history_pacing.HistoryPace()
+    return writer, release
+
+
+def test_more_than_two_frames_stand_in_memory_that_has_room(room, tmp_path, monkeypatch):
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 64 << 30)
+    writer, release = _held_writer(monkeypatch)
+    paths = [tmp_path / f"frame-{n}" for n in range(6)]
+    try:
+        for n, path in enumerate(paths):
+            writer._before_history(64, path, from_card=True)        # waits for ever where two are the limit
+            assert writer._beyond == (n > 1)
+            _queue_cpu_ticket(writer, path)
+        assert writer.pending == 6 and writer._capacity_wait_s == 0
+        # What a checkpoint waits for now is every one of them.
+        target = writer.durability_target()
+        assert target - writer._landed_total == 6
+        landed = Thread(target=writer.wait_landed, args=(target,))
+        landed.start()
+        landed.join(0.2)
+        assert landed.is_alive()
+        release.set()
+        landed.join(60)
+        assert not landed.is_alive() and all(path.exists() for path in paths)
+    finally:
+        release.set()
+        writer.close()
+    assert writer.paths == paths
+
+
+@pytest.mark.parametrize("why", ["memory", "container", "tiles", "budget"])
+def test_a_third_frame_waits_where_memory_has_no_room(room, tmp_path, monkeypatch, why):
+    from tilestream import autoplan, hoststore
+    monkeypatch.setattr(hoststore, "_host_memory_uncapped", lambda: dict.fromkeys(
+        ("total", "available", "free"), (9 if why == "memory" else 256) << 30))
+    monkeypatch.setattr(autoplan, "_cgroup_memory_limits",
+                        lambda: [(16 << 30, 9 << 30)] if why == "container" else [])
+    assert history_pacing.another_fits(128, 64, 1 << 30) == (why in ("tiles", "budget"))
+    writer, release = _held_writer(monkeypatch)
+    waiting = Event()
+    checked = writer._check_admission_liveness
+    try:
+        for n in range(2):
+            writer._before_history(64, tmp_path / str(n), from_card=True)
+            _queue_cpu_ticket(writer, tmp_path / str(n))
+        if why == "tiles":
+            # Another domain of the run: the domains share the stop event.
+            history_pacing.HistoryPace(writer._pace.stop_event).in_tiles()
+        if why == "budget":
+            monkeypatch.setenv("GPUWM_HISTORY_QUEUE_BYTES", "1")
+        monkeypatch.setattr(writer, "_check_admission_liveness", lambda: (waiting.set(), checked()))
+        third = Thread(target=writer._before_history, args=(64, tmp_path / "2"), kwargs={"from_card": True})
+        third.start()
+        assert waiting.wait(10)
+        third.join(0.2)
+        assert third.is_alive() and writer.pending == 2
+        release.set()
+        third.join(60)
+        assert not third.is_alive() and not writer._beyond and writer._capacity_wait_s > 0
+    finally:
+        release.set()
+        writer.close()
+
+
+def test_a_full_disk_stops_the_run_at_the_next_frame_with_many_waiting(room, tmp_path, monkeypatch):
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 64 << 30)
+    release = Event()
+
+    def full(*_args, **_kw):
+        release.wait()
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(wrfout.WrfoutWriter, "__init__", full)
+    writer = _manual_async_writer(Event())
+    writer._pace = history_pacing.HistoryPace()
+    for n in range(4):
+        writer._before_history(64, tmp_path / str(n), from_card=True)
+        _queue_cpu_ticket(writer, tmp_path / str(n))
+    release.set()
+    writer._thread.join(1)
+    for _ in range(200):
+        if writer._failure is not None:
+            break
+        Event().wait(0.05)
+    with pytest.raises(RuntimeError, match="No space left"):
+        writer._before_history(64, tmp_path / "next", from_card=True)
+    with pytest.raises(RuntimeError, match="No space left"):
+        writer.close()
+    assert not any((tmp_path / str(n)).exists() for n in range(4))
+
+
+def test_a_store_short_of_memory_gets_the_frames_beyond_the_second(room, tmp_path, monkeypatch):
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 64 << 30)
+    writer, release = _held_writer(monkeypatch)
+    try:
+        for n in range(4):
+            writer._before_history(64, tmp_path / str(n), from_card=True)
+            _queue_cpu_ticket(writer, tmp_path / str(n))
+        assert writer.nbytes == writer._pending_bytes // 2 > 0
+        asked = Thread(target=writer.release)
+        asked.start()
+        asked.join(0.2)
+        assert asked.is_alive()
+        release.set()
+        asked.join(60)
+        assert not asked.is_alive() and writer.unread <= 2 and writer.nbytes == 0
+    finally:
+        release.set()
+        writer.close()
+
+
+def test_the_log_says_once_in_a_run_that_the_steps_wait_for_the_disk(room, tmp_path, capsys):
+    stop = Event()
+    first, second = history_pacing.HistoryPace(stop), history_pacing.HistoryPace(stop)
+    first.waited(6.0, tmp_path)
+    assert capsys.readouterr().err == ""
+    second.waited(5.0, tmp_path)
+    said = capsys.readouterr().err
+    assert "waited 11 s" in said and str(tmp_path) in said
+    first.waited(50.0, tmp_path)
+    assert capsys.readouterr().err == ""
+
+
+def _busy_child(q, count, seen, release, first=None):
+    """``count`` frames of a downscaled child while the disk is busy; each is written after ``release``."""
+    q._pace = history_pacing.HistoryPace()
+    q._price = 1024
+
+    def write(data, n):
+        release.wait(30)
+        if n == 0 and first is not None:
+            first()
+        seen.append(float(data["T"][0]))
+
+    for n in range(count):
+        q.before_frame(False)
+        frame = np.full(8, n, dtype="f")
+        q.submit({"T": frame}, lambda data, n=n: write(data, n), lambda n=n: seen.append(("landed", n)))
+        frame.fill(-1)                      # the model goes on
+
+
+def test_frames_of_a_child_stand_in_memory_that_has_room(room, monkeypatch):
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 64 << 30)
+    release, seen = Event(), []
+    with ChildHistory() as q:
+        try:
+            _busy_child(q, 6, seen, release)
+            assert q._held() == 6 and not seen
+        finally:
+            release.set()
+    assert seen == [row for n in range(6) for row in (float(n), ("landed", n))]
+
+
+def test_a_third_frame_of_a_child_waits_where_memory_has_no_room(room, tmp_path, monkeypatch, capsys):
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 0)
+    release, seen = Event(), []
+    with ChildHistory() as q:
+        try:
+            _busy_child(q, 2, seen, release)
+            q._folder, q._pace.stop_event.waited_s = tmp_path, 10.0
+            third = Thread(target=q.before_frame, args=(False,))
+            third.start()
+            third.join(0.2)
+            assert third.is_alive() and q._held() == 2
+        finally:
+            release.set()
+        third.join(10)
+        assert not third.is_alive() and q._held() == 1
+    assert seen[:2] == [0.0, ("landed", 0)]
+    assert capsys.readouterr().err.count("the steps have waited") == 1
+
+
+@pytest.mark.parametrize("beside", [False, True])
+def test_a_checkpoint_of_a_child_comes_after_every_frame_before_it(room, tmp_path, monkeypatch, beside):
+    """A run ended by the system goes on from it, and its history must have no hole."""
+    from concurrent.futures import ThreadPoolExecutor
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 64 << 30)
+    release, seen, final = Event(), [], tmp_path / "checkpoint.npz"
+    with ThreadPoolExecutor(2) as pool, ChildHistory() as q:
+        _busy_child(q, 4, seen, release)
+        if beside:
+            joined = pool.submit(q.staged_checkpoint(
+                final, lambda private: lambda: private.write_bytes(b"state"), drained_later=True))
+        else:
+            pool.submit(lambda: (Event().wait(0.2), release.set()))
+            joined = pool.submit(q.after_history(lambda: (seen.append("checkpoint"), final.write_bytes(b"state"))))
+        assert not final.exists() or 3.0 in seen
+        release.set()
+        q.finish()
+        joined.result(10)
+        assert final.exists() and [row for row in seen if isinstance(row, float)] == [0.0, 1.0, 2.0, 3.0]
+        assert beside or seen.index("checkpoint") > seen.index(3.0)
+
+
+def test_a_full_disk_drops_every_frame_of_a_child_behind_the_one_that_failed(room, tmp_path, monkeypatch):
+    from tilestream import hoststore
+    monkeypatch.setattr(hoststore, "spare_room", lambda: 64 << 30)
+    release, seen, final = Event(), [], tmp_path / "checkpoint.npz"
+
+    def full():
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with pytest.raises(OSError, match="disk full"), ChildHistory() as q:
+        _busy_child(q, 5, seen, release, first=full)
+        publish = q.staged_checkpoint(final, lambda private: lambda: private.write_bytes(b"state"), drained_later=True)
+        release.set()
+        try:
+            while True:
+                q.poll()                    # the next steps
+        except OSError as error:
+            q.finish_followed(error)
+            with pytest.raises((OSError, RuntimeError)):
+                publish()                   # told, never left waiting
+            raise
+    assert not seen and not final.exists() and not list(tmp_path.glob(".checkpoint*"))

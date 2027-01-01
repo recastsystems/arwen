@@ -24,7 +24,7 @@ class SuiteLedger:
         self.snapshot = self.root / "ledger-snapshot.json"
 
     def _snapshot(self):
-        return json.loads(self.snapshot.read_text()) if self.snapshot.exists() else {"seq": -1, "jobs": [], "halted": {}, "configuration": None, "watermarks": {}}
+        return json.loads(self.snapshot.read_text(encoding="utf-8")) if self.snapshot.exists() else {"seq": -1, "jobs": [], "halted": {}, "configuration": None, "watermarks": {}}
 
     def _read(self):
         if not self.path.exists():
@@ -58,7 +58,7 @@ class SuiteLedger:
 
     def _settle(self):
         records, tail = self._read()
-        staged = json.loads(self.staged.read_text()) if self.staged.exists() else None
+        staged = json.loads(self.staged.read_text(encoding="utf-8")) if self.staged.exists() else None
         if tail:
             expected = (json.dumps(staged, sort_keys=True) + "\n").encode() if staged else b""
             if not expected.startswith(tail):
@@ -166,7 +166,7 @@ def halt_row(root, row, reason, suite_hash=None):
             if not work.resolve().is_relative_to(ledger.root):
                 raise ValueError("suite_worker_outside_owner: refusing to signal an external worker")
             path = work / "worker.json"
-            info = json.loads(path.read_text()) if path.exists() else {}
+            info = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
             proc_identity.signal_process(info.get("child"), signal.SIGTERM, tree=True)
             stopped = proc_identity.signal_process(info.get("worker", state.get("worker")), signal.SIGTERM, tree=True)
         ledger.append("phase", row=row_id, cycle=cycle, suite_hash=state["suite_hash"],

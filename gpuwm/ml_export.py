@@ -118,7 +118,7 @@ class Binary:
         try:
             result = subprocess.run(
                 [str(path), "--abi"], capture_output=True, text=True,
-                errors="replace", timeout=_PROBE_TIMEOUT_S)
+                errors="replace", timeout=_PROBE_TIMEOUT_S, encoding="utf-8")
         except (OSError, subprocess.SubprocessError) as error:
             return False, f"{path} did not run: {error}"
         if result.returncode != 0:
@@ -491,7 +491,7 @@ def run_binary(exe: Path, request: dict, *, as_json: bool, stream=None) -> int:
         path.write_text(json.dumps(request, indent=1), encoding="utf-8")
         process = subprocess.Popen(
             [str(exe), "--request", str(path)], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, errors="replace")
+            stderr=subprocess.PIPE, text=True, errors="replace", encoding="utf-8")
         assert process.stdout is not None
         last = None
         for line in process.stdout:

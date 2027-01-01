@@ -12667,8 +12667,20 @@ _MICROPHYSICS_ARM_SIBLINGS = (
      ("Lin has strict 72-column oracle evidence; the coupled suite has no observation qualification.",),
      ("tools.hrrr_single_domain_benchmark",),
      ("tools.prepared_single_domain_forecast",)),
-    # NOAA's RRFS v2 storm-scale set: TEMPO, MYNN and RUC. First of the RUC rows, so that the Thompson row below is
-    # inserted before it and stays the one right after its WSM6 base.
+    # These rows are inserted in reverse order after WSM6. The existing
+    # Thompson and TEMPO profiles keep their places ahead of NSSL.
+    (
+        "nssl2-mp18-mynn-mynn-ruc-rte-rrtmgp-v1",
+        "wsm6-mynn-mynn-ruc-rte-rrtmgp-v1",
+        "nssl2-mp18",
+        "implemented-unverified",
+        "NSSL two-moment + MYNN + RUC + RTE+RRTMGP",
+        ("Experimental. Use the same nine soil levels on every grid.",),
+        ("tools.hrrr_single_domain_benchmark",),  # No native replay for this combination.
+        (),
+        False,  # The old WSM6 notes describe different runs and obsolete soil limits.
+    ),
+    # NOAA's RRFS v2 storm-scale set: TEMPO, MYNN and RUC.
     (
         "tempo-mynn-mynn-ruc-rte-rrtmgp-v1",
         "wsm6-mynn-mynn-ruc-rte-rrtmgp-v1",
@@ -12979,12 +12991,14 @@ def _microphysics_arm_siblings(registry: dict) -> None:
                 "states a rank its components do not reach is a false claim "
                 "every door would repeat")
         template["maturity"] = maturity
-        inherited = [
-            warning for warning in base.get("warnings", [])
-            if not warning.startswith(_BASE_DESCRIBING_WARNING_PREFIXES)
-            and warning != NO_RADIATION_NAME_WARNING
-        ]
-        template["warnings"] = [*warnings, *inherited]
+        inherit_warnings = row[8] if len(row) > 8 else True
+        template["warnings"] = list(warnings)
+        if inherit_warnings:
+            template["warnings"].extend(
+                warning for warning in base.get("warnings", [])
+                if not warning.startswith(_BASE_DESCRIBING_WARNING_PREFIXES)
+                and warning != NO_RADIATION_NAME_WARNING
+            )
         templates[template_id] = template
         for route in routes.values():
             for declared in route.get("source_template_ids", {}).values():

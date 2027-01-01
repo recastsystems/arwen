@@ -807,6 +807,35 @@ def _install_prepare_fakes(
     return args, calls, expected
 
 
+def test_member_anomaly_turns_with_the_grid_in_strict_southern_runs(monkeypatch, tmp_path):
+    """A strict file stores geogrid's sine, opposite to the wind's south of the equator."""
+    from gpuwm import numerics
+    from gpuwm.ensemble import roster_anomaly
+    from gpuwm.static.lambert import LambertGrid
+
+    monkeypatch.setattr(numerics, "_mode", "strict")
+    args, _, expected = _install_prepare_fakes(monkeypatch, tmp_path, domain_count=1, backend="cpu")
+    grid = LambertGrid(-35., -60., -30., -60., -65., 3000., 3000., 245, 235)
+    target = expected.grids[0]
+    target.latlon_mass = grid.latlon_mass
+    target.rotation_m = grid.rotation_m
+    target.wind_rotation = grid.wind_rotation
+    rotations = []
+
+    def apply(met, lat, lon, *, start_time, rotation):
+        rotations.append(rotation)
+        return met
+
+    anomaly = SimpleNamespace(identity={}, apply=apply, write_receipt=lambda: None)
+    monkeypatch.setattr(roster_anomaly, "open_member_anomaly", lambda _: anomaly)
+    mapped_direct.prepare_mapped_wrf(**args, member_anomaly="pattern.json")
+    assert len(rotations) == len(expected.snapshots)
+    assert not np.allclose(grid.rotation_m()[0], grid.wind_rotation()[0])
+    for sine, cosine in rotations:
+        np.testing.assert_array_equal(sine, grid.wind_rotation()[0])
+        np.testing.assert_array_equal(cosine, grid.wind_rotation()[1])
+
+
 def test_single_domain_preserves_configured_physics_in_direct_export(monkeypatch, tmp_path):
     args, calls, expected = _install_prepare_fakes(
         monkeypatch, tmp_path, domain_count=1, backend="cpu",

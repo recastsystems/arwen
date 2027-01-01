@@ -620,7 +620,7 @@ def cli_main(args):
         return 0
     if not args.point:
         raise ValueError("--point is required (or --columns DIR to write the column store)")
-    stations = {} if args.stations is None else {k.upper(): v for k, v in json.loads(args.stations.read_text()).items()}
+    stations = {} if args.stations is None else {k.upper(): v for k, v in json.loads(args.stations.read_text(encoding="utf-8")).items()}
     if args.interval_minutes <= 0 or (args.threads is not None and args.threads <= 0):
         raise ValueError("interval-minutes and threads must be positive")
     settings = {}

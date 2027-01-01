@@ -27,7 +27,7 @@ def test_native_go_dry_run_uses_the_native_importer(monkeypatch,capsys):
     assert receipt['route']=='native-wrf'
     assert receipt['run_seconds']==10800.
     assert receipt['grid_ids']==[1]
-    assert receipt['namelist_input']=='native/namelist.input'
+    assert Path(receipt['namelist_input'])==Path('native/namelist.input')
 
 
 def test_native_go_refuses_ignored_source_controls():

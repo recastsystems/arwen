@@ -49,7 +49,19 @@ def test_a_nam218_go_prints_them(tmp_path, monkeypatch, capsys, where):
         "verdict": "fits", "refuse": False, "warn": False, "free_bytes": 30 * 1024 ** 3})
     monkeypatch.setattr(go_cli, "render_extra_missing", lambda: None)
 
+    from gpuwm import kernel_images
+    from gpuwm.experiment import load_experiment
+    from gpuwm.kernel_compile_notice import COMPILE_PROGRESS_CODE, COMPILE_PROGRESS_LABEL
+    levels = load_experiment(config).root.run.nz
+    monkeypatch.setattr(kernel_images, "_SAID", set())
+
     def execute(plan, *, events):
+        # A fresh plan announces the build before the first completion.
+        # A replay can report a cache miss through the events alone.
+        if where == "www":
+            kernel_images.announce_compile([levels])
+        for _ in range(2):
+            events.emit("warning", code=COMPILE_PROGRESS_CODE, message=COMPILE_PROGRESS_LABEL)
         events.emit("first_products_ready", domain=1)
         page = events.path.parent / where / "index.html"
         page.parent.mkdir(parents=True)
@@ -61,8 +73,10 @@ def test_a_nam218_go_prints_them(tmp_path, monkeypatch, capsys, where):
     capsys.readouterr()
     rc = main(["go", str(config), "--outdir", str(tmp_path / "run"),
                "--geog-root", str(geog), "--no-memory-gate"])
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     assert rc == 0, out
+    assert COMPILE_PROGRESS_LABEL not in err
+    assert err.count(f"Compiling GPU code for {levels} levels") == 1
     lines = [line for line in out.splitlines() if line.startswith("go: ")]
     assert "go: nam218, 1 domain(s); fetch -> prepare -> forecast -> render" in lines
     # The page that shows the maps is named last.

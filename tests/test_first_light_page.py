@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import without_switches
+
 PAGE = Path(__file__).parents[1] / "docs" / "public" / "FIRST-LIGHT.md"
 TEXT = PAGE.read_text(encoding="utf-8")
 
@@ -65,7 +67,7 @@ def test_the_printed_table_is_this_releases(tmp_path, capsys):
     first[first.index("--out") + 1] = str(tmp_path / "page.toml")
     # A process of its own, with no switch set, as a reader runs it: a test session turns the fast parts off, and they
     # change the price.
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("GPUWM_", "ARWEN_"))}
+    env = without_switches()
     env.update(GPUWM_NO_LOCAL_GPU="1", PYTHONPATH=str(PAGE.parents[2]))
     printed = subprocess.run([sys.executable, "-m", "gpuwm", *first], env=env, cwd=tmp_path, capture_output=True,
                              text=True, timeout=600).stdout

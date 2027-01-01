@@ -28,7 +28,7 @@ def test_ring_is_persistent_and_not_shared_scratch_or_state(monkeypatch):
     off = pf.estimate_domain(domain)
     on = pf.estimate_domain(domain, cfl_recording=True)
     ring, = [item for item in on.items if item.category == 'diagnostic']
-    assert (ring.shape, ring.dtype, ring.nbytes) == (WRF_CFL_SHAPE, 'uint32', 4718592)
+    assert (ring.shape, ring.dtype, ring.nbytes) == (WRF_CFL_SHAPE, 'uint32', 4849664)
     assert on.resident_bytes - off.resident_bytes == WRF_CFL_BYTES
     assert on.transient_bytes == off.transient_bytes
     assert on.arena_scratch_bytes == off.arena_scratch_bytes

@@ -15,6 +15,7 @@
     "flashes s^-1 cell^-1": "flashes per second per cell",
     "hPa m s^-1": "hPa m/s",
     "10^-5 s^-1": "10⁻⁵ s⁻¹",
+    "10^-2 s^-1": "10⁻² s⁻¹",
     "J/kg": "J/kg",
     "J kg-1": "J/kg",
     "flashes/km^2/min": "flashes/km²/min",

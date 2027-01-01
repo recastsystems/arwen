@@ -944,6 +944,16 @@ def ring_guard_state_fields() -> tuple[str, ...]:
     return tuple(names)
 
 
+def ring_kept_fields() -> frozenset[str]:
+    """State arrays of the ring guard's rows that need no copy: a scheme writes them, but never in the ring.
+
+    Fast SBM's launches take the interior's cells and columns alone, and the start of its 142 bins from a bulk
+    analysis puts the ring back itself (gpuwm/core/fast_sbm_runtime.py).
+    """
+    from gpuwm.core.fast_sbm_contract import BIN_SPECIES
+    return frozenset(BIN_SPECIES)
+
+
 def spec_zone_ring_slices(ny: int, nx: int, sz: int):
     """Non-overlapping index tuples covering exactly the ring WRF's
     clipped microphysics tiles exclude.
@@ -1003,7 +1013,8 @@ def spec_zone_ring_save_slots(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
     # under-priced and its nine number/volume moments were left advancing
     # in the ring WRF's clipped tiles never touch.
     ring = ring_guard_row(int(cfg.mp_physics))
-    fields = list(ring["state_fields"])
+    kept = ring_kept_fields()
+    fields = [name for name in ring["state_fields"] if name not in kept]
     # Every scheme (Kessler's rain-only fallback included) stashes due
     # reflectivity into the same persistent refl_10cm slot, and the guard
     # captures that slot unconditionally once it exists -- so the family

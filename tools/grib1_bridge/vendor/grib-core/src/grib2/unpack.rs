@@ -517,6 +517,179 @@ pub struct StoredRect {
     pub columns: (usize, usize),
 }
 
+/// A stored-order crop and the extrema of the **whole** source field.
+pub struct DenseRect {
+    pub values: Vec<f64>,
+    pub minimum: f64,
+    pub maximum: f64,
+}
+
+/// Decode dense second-order spatial packing in one pass using a row of
+/// scratch. The first two codes occupy bits like the others, but the
+/// initial descriptors supply the values there. The two integer prefix
+/// sums continue across group, row and crop boundaries.
+///
+/// Returns None when the caller needs the general decoder, including for
+/// malformed encodings (so it still reports the precise validation error).
+/// A bitmap or in-band missing code needs the full donor/missing path.
+pub fn try_unpack_dense_rect(msg: &Grib2Message, rect: StoredRect) -> Option<DenseRect> {
+    let dr = &msg.data_rep;
+    let nx = msg.grid.nx as usize;
+    let ny = msg.grid.ny as usize;
+    let count = nx.checked_mul(ny)?;
+    let (left, right) = rect.columns;
+    let (top, bottom) = rect.rows;
+    if msg.grid.is_reduced || msg.bitmap.is_some() || count > 100_000_000
+        || dr.section5_num_data_points as usize != count
+        || (msg.grid.num_data_points != 0 && msg.grid.num_data_points as usize != count)
+        || left >= right || right > nx || top >= bottom || bottom > ny
+        || !dr.reference_value.is_finite() || refuse_without_time_range(msg).is_err()
+    {
+        return None;
+    }
+    let area = (right - left) * (bottom - top);
+    let r = dr.reference_value as f64;
+    if dr.template == 0 && dr.bits_per_value == 0 && msg.raw_data.is_empty() {
+        return Some(DenseRect { values: vec![r; area], minimum: r, maximum: r });
+    }
+    if dr.template != 3 || dr.spatial_diff_order != 2 || nx < 2
+        || !(1..=3).contains(&dr.spatial_diff_bytes) || dr.missing_value_management != 0
+        || dr.num_groups == 0 || dr.num_groups as usize > count
+        || dr.bits_per_value > 24 || dr.group_width_bits > 8 || dr.group_length_bits > 24
+    {
+        return None;
+    }
+    let two_e = 2.0_f64.powf(dr.binary_scale as f64);
+    let ten_neg_d = 10.0_f64.powf(-(dr.decimal_scale as f64));
+    if !two_e.is_finite() || !ten_neg_d.is_finite() {
+        return None;
+    }
+    // Same binary64 operations as unpack_complex_spatial. Each is monotone
+    // in the raw integer, so the two endpoints also check finiteness and
+    // determine the field-wide magnitude and whether any cell is positive.
+    let scale = |raw: i64| (r + raw as f64 * two_e) * ten_neg_d;
+    let mut descriptors = BitReader::new(&msg.raw_data);
+    let bits = dr.spatial_diff_bytes as usize * 8;
+    let first = descriptors.read_bits_checked(bits).ok()? as i64;
+    let second = descriptors.read_bits_checked(bits).ok()? as i64;
+    let sign = descriptors.read_bits_checked(1).ok()?;
+    let magnitude = descriptors.read_bits_checked(bits - 1).ok()? as i64;
+    let minimum = if sign == 1 { -magnitude } else { magnitude };
+    // Each metadata table occupies an integral number of bytes, including
+    // all length codes even though the last length comes from Section 5.
+    // Read the three columns together, without materializing them.
+    let ng = dr.num_groups as usize;
+    let mut reader = BitReader::new(&msg.raw_data[descriptors.bit_pos / 8..]);
+    let mut refs = reader.take_table(ng, dr.bits_per_value)?;
+    let mut widths = reader.take_table(ng, dr.group_width_bits)?;
+    let mut lengths = reader.take_table(ng, dr.group_length_bits)?;
+    let mut values = Vec::with_capacity(area);
+    let mut row = vec![0_i64; nx];
+    let (mut x, mut y) = (0, 0);
+    let mut current = second;
+    let mut delta = second - first;
+    let mut lo = first.min(second);
+    let mut hi = first.max(second);
+    // The unmodified decoder checks 2*previous - previous_previous + d2
+    // for overflow at every cell. Bound all those intermediates once per
+    // group. The initial straight line is below 2^24 * 10^8. The weighted
+    // sum of second differences adds at most n*(n-1)/2 * limit, keeping
+    // even three times the largest absolute value inside i64.
+    let n = count as i64;
+    let limit = (i64::MAX / 4) / (n * (n - 1) / 2);
+    let mut remaining = count;
+    for group in 0..ng {
+        let base = refs.read_short(dr.bits_per_value as usize) + minimum;
+        let width = widths.read_short(dr.group_width_bits as usize) as usize
+            + dr.group_width_ref as usize;
+        let length = if group + 1 == ng {
+            dr.last_group_length as u64
+        } else {
+            lengths.read_short(dr.group_length_bits as usize) as u64
+                * dr.group_length_inc as u64 + dr.group_length_ref as u64
+        };
+        if length > remaining as u64 {
+            return None;
+        }
+        let length = length as usize;
+        remaining -= length;
+        if width > 24 || base < -limit || base + (1_i64 << width) - 1 > limit
+            || length * width > reader.remaining_bits()
+        {
+            return None;
+        }
+        let mut left_in_group = length;
+        if y == 0 && x < 2 {
+            let skip = (2 - x).min(length);
+            row[..2].copy_from_slice(&[first, second]);
+            x += skip;
+            reader.bit_pos += width * skip;
+            left_in_group -= skip;
+        }
+        while left_in_group > 0 || x == nx {
+            if x == nx {
+                if (top..bottom).contains(&y) {
+                    values.extend(row[left..right].iter().copied().map(scale));
+                }
+                x = 0;
+                y += 1;
+                continue;
+            }
+            let take = left_in_group.min(nx - x);
+            let span = &mut row[x..x + take];
+            if width == 0 && base == 0 && delta == 0 {
+                span.fill(current);
+            } else {
+                for slot in span {
+                    let d2 = base + reader.read_short(width);
+                    delta += d2;
+                    current += delta;
+                    lo = lo.min(current);
+                    hi = hi.max(current);
+                    *slot = current;
+                }
+            }
+            x += take;
+            left_in_group -= take;
+        }
+    }
+    let (minimum, maximum) = (scale(lo), scale(hi));
+    if remaining != 0 || !minimum.is_finite() || !maximum.is_finite() {
+        return None;
+    }
+    Some(DenseRect { values, minimum, maximum })
+}
+
+impl<'a> BitReader<'a> {
+    /// Obtain a byte-aligned metadata table, including the final pad bits.
+    /// The caller limits ng to 100 million and width to 24.
+    fn take_table(&mut self, ng: usize, width: u8) -> Option<Self> {
+        let start = self.bit_pos / 8;
+        let end = start.checked_add((ng * width as usize + 7) / 8)?;
+        let data = self.data.get(start..end)?;
+        self.bit_pos = end.checked_mul(8)?;
+        Some(Self::new(data))
+    }
+
+    /// The table or group has already been checked to fit. At 1..=24
+    /// bits the code fits in a big-endian word even at bit offset seven.
+    #[inline]
+    fn read_short(&mut self, width: usize) -> i64 {
+        if width == 0 {
+            return 0;
+        }
+        let start = self.bit_pos / 8;
+        if let Some(bytes) = self.data.get(start..start + 4) {
+            let word = u32::from_be_bytes(bytes.try_into().unwrap());
+            let aligned = word << (self.bit_pos % 8);
+            self.bit_pos += width;
+            (aligned >> (32 - width)) as i64
+        } else {
+            self.read_bits(width) as i64
+        }
+    }
+}
+
 /// Whether a raw J2K codestream's main header declares the reversible
 /// 5/3 wavelet for its one component: a COD whose transform octet is 1
 /// and no COC that could restate it.  Only then does an area decode

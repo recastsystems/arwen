@@ -8,12 +8,16 @@ from conftest import requires_gpu
 from gpuwm.core.devices import DevicesRefused, validate_ranked_physics
 
 
-def test_ranked_chemistry_refuses_before_any_device_allocation():
+def test_ranked_chemistry_checks_the_processes_before_device_allocation(monkeypatch):
     # A split grid runs the chemistry processes a rank gate proved
     # (tilestream.sfire_smoke.RANKED_PROCESSES); a set that runs another is
     # refused before any card is touched, naming those processes.
+    from tilestream import sfire_smoke
+    cfg = SimpleNamespace(grid_id=3, chem_sets="gocart_simple", chem_sources="cams-oxidants")
+    validate_ranked_physics(cfg)
+    monkeypatch.setattr(sfire_smoke, "RANKED_PROCESSES", sfire_smoke.RANKED_PROCESSES - {"chem.sulfur"})
     with pytest.raises(DevicesRefused, match="chem.sulfur: no rank gate"):
-        validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="gocart_simple"))
+        validate_ranked_physics(cfg)
     validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="cams_aq"))
     validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="tracer_test"))
     validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets=""))
@@ -85,3 +89,13 @@ def test_chem_ieva_matches_existing_qv_transport_on_card(variant, vorder):
     run_steps(state, cfg, 8)
     assert float(cp.abs(state.w).max()) > 0.5
     assert cp.asnumpy(state.chem_passive_1).tobytes() == cp.asnumpy(state.qv).tobytes()
+
+
+def test_ranked_chemistry_refuses_before_any_device_allocation(monkeypatch):
+    from tilestream import sfire_smoke
+    monkeypatch.setattr(sfire_smoke, "RANKED_PROCESSES", sfire_smoke.RANKED_PROCESSES - {"chem.sulfur"})
+    with pytest.raises(DevicesRefused, match="chem.sulfur: no rank gate"):
+        validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="gocart_simple"))
+    validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="cams_aq"))
+    validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="tracer_test"))
+    validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets=""))

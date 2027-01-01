@@ -54,11 +54,11 @@ def replay_source(strict):
     prefix = ""
     if strict:
         prefix = ("#define GPUWM_MC_STRICT\n#define GPUWM_NEXTGEN_RESERVOIR_STRICT 1\n"
-                  + (core / "glibc_flt32.cuh").read_text() + "\n")
-    return (prefix + (root / "kernels/troute_mc.cu").read_text() + "\n"
-            + (core / "nextgen_reservoirs.cuh").read_text() + "\n"
-            + (root / "kernels/runoff_replay.cu").read_text() + "\n"
-            + (root / "kernels/routed_replay.cu").read_text())
+                  + (core / "glibc_flt32.cuh").read_text(encoding="utf-8") + "\n")
+    return (prefix + (root / "kernels/troute_mc.cu").read_text(encoding="utf-8") + "\n"
+            + (core / "nextgen_reservoirs.cuh").read_text(encoding="utf-8") + "\n"
+            + (root / "kernels/runoff_replay.cu").read_text(encoding="utf-8") + "\n"
+            + (root / "kernels/routed_replay.cu").read_text(encoding="utf-8"))
 
 
 def replay_options(strict):

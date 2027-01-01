@@ -164,7 +164,7 @@ class Reports:
                            window=dict(capacity=cfg.max_obs,begin=cfg.fdda_start,end=cfg.fdda_end,
                                        hours=cfg.obs_twindo,dt_minutes=cfg.dt/60.,
                                        interval=cfg.obs_ionf*cfg.obs_parent_grid_ratio**cfg.obs_levelidn,adaptive=cfg.use_adaptive_time_step))
-            (directory/'request.json').write_text(json.dumps(request))
+            (directory/'request.json').write_text(json.dumps(request), encoding="utf-8")
             from gpuwm.prep_output import run_tool
             run_tool([str(binary),str(directory/'request.json')],about=inputfile,text=True)
             packed=(directory/'observations.pack').read_bytes()
@@ -286,7 +286,7 @@ MOIST=('fddaobs_dry_theta','fddaobs_moist_tendency')
 
 
 def _text(name):
-    return Path(__file__).with_name(name).read_text()
+    return Path(__file__).with_name(name).read_text(encoding="utf-8")
 
 
 #: One weight in a field of the domain: a variable, a level, a row, a column of mass cells (kernels.cu keeps WRF's order).

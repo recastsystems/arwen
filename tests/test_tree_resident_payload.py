@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import json
 import hashlib
+import os
 import numpy as np
 import pytest
 from test_preflight_payload import sealed
@@ -42,6 +43,8 @@ def test_tree_refuses_changed_authority(sealed, change):
         other = np.array(bundle.cache_reader.read_array("state/u"))
         other.flat[0] += 1
         np.save(replacement, other)
+        if os.name == "nt":
+            pytest.skip("Windows does not replace a file that is mapped")
         replacement.replace(filename)
     elif change == "in_place":
         with filename.open("r+b") as handle:
@@ -69,6 +72,8 @@ def test_a_file_put_back_with_the_same_bytes_is_the_same_file(sealed):
     filename = bundle.cache / bundle.cache_reader.arrays["state/u"]["file"]
     copy = bundle.cache.parent / "copy.npy"
     copy.write_bytes(filename.read_bytes())
+    if os.name == "nt":
+        pytest.skip("Windows does not replace a file that is mapped")
     copy.replace(filename)
     reader = tree._resident_domain_reader(bundle)
     assert reader.read_array("state/u").tobytes() == np.load(filename).tobytes()

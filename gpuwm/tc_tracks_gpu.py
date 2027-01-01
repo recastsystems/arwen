@@ -18,7 +18,7 @@ def main(request):
     import cupy as cp
     from earth2studio.models.dx import TCTrackerWuDuan, TCTrackerVitart
     from datetime import datetime
-    r=json.loads(Path(request).read_text());config=r['config'];member=r['member']
+    r=json.loads(Path(request).read_text(encoding="utf-8"));config=r['config'];member=r['member']
     torch.set_num_threads(os.cpu_count() or 1)
     stages=[dict(stage='gpu_backend_import',seconds=time.monotonic()-start,parallelism='1 Python orchestration thread; framework loads')]
     peak=[0];stop=threading.Event()
@@ -73,7 +73,7 @@ def main(request):
     latglobal=torch.linspace(90,-90,721,device='cuda',dtype=torch.float64)
     longlobal=torch.arange(1440,device='cuda',dtype=torch.float64)/4
     for fi,frame in enumerate(r['frames']):
-        ts=time.monotonic();d=Path(frame['directory']);grid=json.loads((d/'grid.json').read_text());routes.add(grid['route'])
+        ts=time.monotonic();d=Path(frame['directory']);grid=json.loads((d/'grid.json').read_text(encoding="utf-8"));routes.add(grid['route'])
         ys=torch.tensor(grid['lat'],device='cuda');xs=torch.tensor(grid['lon'],device='cuda')%360
         iy=((90-ys)*4).round().long();ix=(xs*4).round().long()
         cropmask=torch.from_numpy(npfiles.fromfile(d/'mask.u8',dtype=np.uint8).reshape(grid['shape'])).to('cuda').bool()
@@ -127,6 +127,6 @@ def main(request):
     peak[0]=max(peak[0],round((torch.cuda.max_memory_reserved()+cp.get_default_memory_pool().total_bytes())/1048576))
     stop.set();monitor.join()
     result=dict(tracks=tracks,stages=stages,route=sorted(routes),peak_vram_mib=peak[0],coverage_route='native_global_lattice' if all(not c['coverage_mask_applied'] for c in counters) else 'explicit_no_signal_mask',mask_receipts=counters,earth2studio_version=__import__('importlib.metadata').metadata.version('earth2studio'))
-    Path(r['out']).write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+    Path(r['out']).write_text(json.dumps(result,indent=2,allow_nan=False)+'\n', encoding="utf-8")
 
 if __name__=='__main__':main(sys.argv[1])

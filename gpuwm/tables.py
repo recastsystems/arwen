@@ -191,7 +191,7 @@ def _files(family, cfg):
                           "p3/tables/" + asset.filename)]
     if family == "gfdleta":
         # Resolve from the package pin, so an override cannot redefine identity.
-        pin = json.loads((Path(__file__).parent / "data/gfdleta/MANIFEST.json").read_text())
+        pin = json.loads((Path(__file__).parent / "data/gfdleta/MANIFEST.json").read_text(encoding="utf-8"))
         return [TableFile(family, _resolved_path("gfdleta/" + name),
                           row["bytes"], row["sha256"], "gfdleta/" + name)
                 for name, row in pin["assets"].items()]

@@ -80,3 +80,20 @@ def test_missing_mode_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["compare.py", str(oracle), str(gpu),
                                     str(tmp_path / "report.json")])
     assert compare.main() != 0
+
+
+def test_versioned_comparison_refuses_a_different_or_unmarked_oracle(tmp_path, monkeypatch):
+    import json
+
+    oracle, gpu = tmp_path / "oracle", tmp_path / "gpu"
+    oracle.mkdir()
+    gpu.mkdir()
+    report = tmp_path / "report.json"
+    label = "mp18-default"
+    monkeypatch.setattr(sys, "argv", ["compare.py", str(oracle), str(gpu), str(report),
+                                    "--modes", label, "--require-wrf", "4.7.1"])
+    np.savez(gpu / f"{label}.npz", mode_label=label)
+    for fields in ({}, {"wrf_version": "4.6.1"}, {"wrf_version": "4.7.1", "source_sha256": "0" * 64}):
+        np.savez(oracle / f"{label}.npz", mode_label=label, **fields)
+        assert compare.main() != 0
+        assert "require stock WRF 4.7.1" in json.loads(report.read_text())[label]["error"]

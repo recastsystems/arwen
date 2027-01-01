@@ -470,3 +470,20 @@ def test_the_survey_reads_the_corridor_on_the_childs_lattice(monkeypatch):
     lat, lon = grid.ij_to_latlon(1.0, 1.0)
     lat_ref, lon_ref = d2.ij_to_latlon(1.0 + x0 - ox, 1.0 + y0 - oy)
     assert (float(lat), float(lon)) == (float(lat_ref), float(lon_ref))
+
+
+def test_timed_follower_sizes_its_ground_and_clamps_from_the_same_known_start():
+    follow = build_domain_follow_config(
+        dict(_TC_FOLLOW, max_shift_cells=2, max_move_parent_cells=2,
+             cadence_seconds=600., cooldown_seconds=600., reach_speed_m_s=10.),
+        "test", grid_id=2)
+    child = _dc(2, 1, 63, 49, 12, 180, 180, 250., follow=follow,
+                spawn=SimpleNamespace(trigger="time", at_s=600.))
+    exp = _exp([_dc(1, 0, 1, 1, 1, 150, 120, 3000.), child], 2400.)
+    exp.root.run.use_adaptive_time_step = True
+    # 8 parent cells at the declared speed plus one two-cell move.
+    assert corridor_reach(exp, child)["window_child_cells"] == [624, 456, 420, 420]
+    assert reach_clamp_for(exp, 2).speed_m_s == 10.
+    child.spawn.trigger = "reflectivity"
+    assert corridor_reach(exp, child)["whole_frame"]
+    assert reach_clamp_for(exp, 2) is None

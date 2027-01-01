@@ -305,6 +305,31 @@ def test_soil_without_a_void_is_read_as_stored():
     assert info is None and (new_west == west).all() and (new_east == east).all()
 
 
+def test_soil_void_exact_threshold_both_sides_west_wins_ties():
+    west, east = _soil_strips(ny=100, reach=5, void=0, land_rows=slice(None))
+    west[:, -2:], east[:, :1] = SOILWATER, SOILWATER
+    west[:5, -1] = 2  # 95 of 100 rows are water, exactly the threshold.
+    west[:, -3], east[:, 1] = 3, 9
+    west[7, -3], east[7, 1] = -1, -1
+    before = west.copy(), east.copy()
+    a, b, info = geog.repair_soil_void(west, east)
+    assert info == {"west": 2, "east": 1, "share": 0.95, "filled": 295}
+    assert (a[:5, -1] == 2).all()
+    assert tuple(a[8, -2:]) == (3, 3) and b[8, 0] == 9
+    assert a[7, -1] == LOAM and b[7, 0] == LOAM
+    assert np.array_equal(west, before[0]) and np.array_equal(east, before[1])
+
+
+def test_soil_void_skips_missing_tiles_and_rows_without_a_donor():
+    west, east = _soil_strips(ny=61, reach=4, void=2, land_rows=slice(0, 50))
+    west[50:], east[50:] = -1, -1
+    west[51, -1] = SOILWATER
+    a, b, info = geog.repair_soil_void(west[:, ::-1].copy()[:, ::-1], east.astype(np.int16))
+    assert info == {"west": 2, "east": 0, "share": 1.0, "filled": 100}
+    assert a[51, -1] == SOILWATER and (b[50:] == -1).all()
+    assert geog.repair_soil_void(west[:49], east[:49])[2] is None
+
+
 def _write_soil_dataset(root, grid, tile=240):
     ny, nx = grid.shape
     root.mkdir(parents=True)
@@ -386,3 +411,41 @@ def test_a_grid_the_rule_cannot_read_keeps_the_lines():
     from gpuwm.static.build import _grid_reaches_180
 
     assert _grid_reaches_180(object()) is True
+
+
+@pytest.mark.parametrize("dtype", ["i1", "u1", ">i2", "<u2", ">u4", "<i4"])
+@pytest.mark.parametrize("order", ["top_bottom", "bottom_top"])
+def test_category_edge_preserves_unmodified_bytes_and_file_order(dtype, order):
+    from types import SimpleNamespace
+    from gpuwm.ingest import host_arrays
+
+    original = (np.arange(63, dtype=np.int64).reshape(1, 7, 9) * 193 - 71).astype(dtype)
+    tile = original[:, ::-1, :] if order == "top_bottom" else original
+    tile.flags.writeable = False
+    strip = np.empty((6, 3), dtype=np.int64)
+    host_arrays.category_strip(tile[0, :6, -3:], strip)
+    np.testing.assert_array_equal(strip, tile[0, :6, -3:])
+    strip[1:3, 2] = 7
+    got = geog._patched_tile(tile, SimpleNamespace(row_order=order), 6, slice(-3, None), strip)
+    expected = tile.copy()
+    expected[0, :6, -3:] = strip
+    if order == "top_bottom":
+        expected = expected[:, ::-1, :]
+    assert not np.shares_memory(got, original)
+    assert got.tobytes() == expected.tobytes()
+
+
+def test_land_vote_tie_uses_the_smaller_category_in_stable_change_order():
+    last = np.array([[8, 8], [WATER, WATER], [3, 3]], dtype=np.int16)
+    first = np.array([[3, 3, 3], [ICE, LAKE, -1], [8, 8, 8]], dtype=np.int32)
+    a, b, changes = repair_seam_columns(last, first, WET, water=WATER)
+    assert changes == [(1, "nx", WATER, 3), (1, "1", ICE, 3), (1, "2", LAKE, 3)]
+    assert a[1, 1] == 3 and tuple(b[1]) == (3, 3, -1)
+    assert last[1, 1] == WATER and first[1, 0] == ICE
+
+
+def test_category_seam_without_a_declared_water_class():
+    last = np.array([[0, 4]], dtype=np.int64)
+    first = np.array([[0, 0, 0]], dtype=np.int64)
+    _, _, changes = repair_seam_columns(last, first, {0, 4}, water=None)
+    assert changes == [(0, "nx", 4, 0)]

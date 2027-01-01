@@ -54,6 +54,7 @@ def test_retry_preserves_literal_frame_receipt_and_render_addresses(tmp_path, mo
     assert result['render_root'] == str(output.parent/'png')
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='Windows replaces no file that is open')
 @pytest.mark.parametrize('replacement', [b'new bytes', b'new bytes with a different length'])
 def test_hashing_rejects_atomic_replacement_even_when_size_matches(tmp_path, monkeypatch, replacement):
     path = tmp_path/'frame'; path.write_bytes(b'old bytes')

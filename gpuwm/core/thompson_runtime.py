@@ -418,7 +418,7 @@ _READ_AHEAD: dict[tuple[Path, str], tuple] = {}
 def _asset_states(root: Path, version: str) -> tuple:
     """The state of every file a set is read from, the marker of a card-made set included."""
     from gpuwm.core.thompson_contract import CARD_TABLE_MARKER
-    from gpuwm.kept_digests import path_state
+    from gpuwm.file_digest import path_state
     return tuple((name, path_state(root / name)) for name in (
         CARD_TABLE_MARKER, *(asset.filename for asset in TABLE_SETS_BY_VERSION[version][1])))
 
@@ -440,20 +440,26 @@ def read_ahead(path: str | Path, version: str = "wrf_461") -> None:
         _READ_AHEAD[(root, version)] = (states, begun)
     # The physics set-up asks for the same files' digests: those of this one reading.
     from gpuwm import file_digest
-    file_digest.expect(begun, [(tuple(state), root / name) for name, state in states[1:]])
+    file_digest.expect(begun, [(state, root / name) for name, state in states[1:]])
 
 
 def _host_tables(root: Path, version: str) -> ClassicTableSet:
     """The checked host set: the one read ahead if its files are untouched, else read here."""
     with _READ_AHEAD_LOCK:
         held = _READ_AHEAD.pop((root, version), None)
-    if held is not None:
-        try:
+    try:
+        if held is None and version in TABLE_SETS_BY_VERSION:
+            # A worker may not have started a prefetch. Read its own fresh
+            # copy with the same record, digest and finite checks in Rust.
+            from gpuwm.io import files_ahead
+            if files_ahead._library() is not None:
+                held = (_asset_states(root, version), begin_classic_tables(root, version))
+        if held is not None:
             table_set = load_validated_classic_tables(root, version, begun=held[1])
             if _asset_states(root, version) == held[0]:
                 return table_set
-        except (OSError, ValueError, RuntimeError):
-            pass    # read below, where the error is met by name
+    except (OSError, ValueError, RuntimeError):
+        pass    # read below, where the error is met by name
     return load_validated_classic_tables(root, version)
 
 

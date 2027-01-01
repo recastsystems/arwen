@@ -60,7 +60,7 @@ class CompilerMetadata:
         try:
             value = None
             try:
-                row = json.loads(path.read_text())
+                row = json.loads(path.read_text(encoding="utf-8"))
                 if (row["binding"] != self.binding or row["arguments"] != json.loads(json.dumps(arguments))
                         or not isinstance(row["value"], str) or not row["value"]
                         or row["sha256"] != _digest(dict(binding=self.binding, arguments=arguments, value=row["value"]))):

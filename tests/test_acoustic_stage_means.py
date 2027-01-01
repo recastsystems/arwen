@@ -9,7 +9,7 @@ from conftest import requires_gpu
 pytestmark = [pytest.mark.gpu, requires_gpu]
 
 
-@pytest.mark.parametrize("stage,count", [(0, 1), (1, 1), (1, 2), (2, 4), (2, 3)])
+@pytest.mark.parametrize("stage,count", [(0, 1), (1, 1), (1, 2), (2, 4), (2, 6), (2, 3)])
 @pytest.mark.parametrize("mp", [8, 18])
 def test_stage_flux_pairs_match_separate_means(monkeypatch, stage, count, mp):
     import cupy as cp
@@ -69,7 +69,7 @@ def test_stage_flux_pairs_match_separate_means(monkeypatch, stage, count, mp):
             stage_fields=(stage, theta, refs) if pair else None)
         assert launch.__module__ == acoustic_columns.__name__
         fused = "uv_sumflux" in launch.absorbs
-        assert fused == (pair and (count in (2, 4) or (count == 1 and stage == 0)))
+        assert fused == (pair and (count in (2, 4, 6) or (count == 1 and stage == 0)))
         accumulate = arwen_plus_acoustic.prepare_fused_sumflux_stage(targets, sources, refs, count, vertical_only=fused)
         for i in range(count):
             launch(first=i == 0)

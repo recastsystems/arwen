@@ -22,7 +22,7 @@ def abi_line(path: Path) -> str | None:
     frozen request contract (the refusal :func:`run_request` applies)."""
     try:
         probe = subprocess.run([str(path), "--abi"], capture_output=True,
-                               text=True, errors="replace", timeout=60)
+                               text=True, errors="replace", timeout=60, encoding="utf-8")
     except (OSError, subprocess.SubprocessError):
         return None
     if probe.returncode or ABI_MARKER not in probe.stdout:

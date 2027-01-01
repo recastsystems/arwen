@@ -174,6 +174,11 @@
   },
   "sides": 0
  },
+ "core/fast_sbm_room.py": {
+  "conditions": "a73dc905edfc18f6",
+  "open": {},
+  "sides": 0
+ },
  "core/gbmpbl_fast.py": {
   "conditions": "130fef800f69bc7d",
   "open": {},
@@ -459,27 +464,84 @@
   },
   "sides": 464
  },
+ "core/kernels/fast_sbm_coll_short.cuh": {
+  "conditions": "015b4f1c29c34655",
+  "open": {
+   "breakup: !Y.positive_breakup#1: never true": "",
+   "breakup: peak == -512#1: never true": "",
+   "breakup: small_dt#1: never true": "",
+   "collide: !(gk > gmin)#1: never true": "",
+   "collide: !active#1: never true": "",
+   "collide: xz && j == k+1#1: never true": "",
+   "collide: yz && i == k+1#1: never true": "",
+   "collide: yz && i == k+1#2: never true": "",
+   "fsbm_short_cell: *most + rest >= 0.f#1: never false": "",
+   "fsbm_short_cell: fabsf(gone) > init * 0.05f#1: never true": "",
+   "fsbm_short_fill_f32: threadIdx.x#1: never true": "",
+   "keep: !nothing && !(factor.h > 0x1p-60f && factor.h < 0x1p60f)#1: never true": "",
+   "keep: g[m] + rest >= 0.f#1: never false": "",
+   "keep: nothing#1: never true": "",
+   "pairs: gk > gmin#1: never false": "",
+   "pairs: xz && wk && j == wk#1: never true": "",
+   "pairs: yz && i == k+1#1: never true": "",
+   "pairs: yz && i == k+1#2: never true": ""
+  },
+  "sides": 380
+ },
+ "core/kernels/fast_sbm_cond_short.cuh": {
+  "conditions": "d826e839f66aed41",
+  "open": {
+   "cond_short: !(dtcond >= 0 && isfinite(dtcond))#1: never true": "",
+   "cond_short: !(t >= 100 && t <= 540 && pp >= 4000 && pp <= 4.0e6f)#1: never true": "",
+   "cond_short: !isfinite(d1) || !isfinite(d2)#1: never true": "",
+   "cond_short: !isfinite(del1) || !isfinite(del2)#1: never true": "",
+   "cond_short: !isfinite(dq.hi) || !isfinite(dq.lo) || !isfinite(heat.lo)#1: never true": "",
+   "cond_short: !isfinite(rw) || !isfinite(pw) || !isfinite(ri) || !isfinite(pi)#1: never true": "",
+   "cond_short: !remap<0>(C, f1, v, invl, d1, A) || !output<!ICE>(C, f1, A, dl, la)#1: never true": "",
+   "cond_short: ICE && isym3 && t >= 273.15f#1: never true": "",
+   "cond_short: isym3 && d2 != 0 && (!remap<1>(C, f3, v, invi, d2, A) || !output<false>(C, f3, A, di, la))#1: never true": "",
+   "cond_short: isym6 && d2 != 0 && (!remap<2>(C, f6, v, invi, d2, A) || !output<false>(C, f6, A, di, la))#1: never true": "",
+   "cond_short: mixed && (del1 == 0 || del2 == 0 || (del1 > 0 && del2 < 0))#1: never true": "",
+   "cond_short_build: hail#1: never false": "",
+   "cond_short_build: hail#2: never false": "",
+   "cond_short_build: hail#3: never false": "",
+   "correct: !(fabsf(left-Am.h) > __fmaf_rn(left+Am.h, 0x1p-18f, mm*0x1p-42f))#1: never true": "",
+   "correct: !(fabsf(right-Ap.h) > __fmaf_rn(right+Ap.h, 0x1p-18f, mp*0x1p-42f))#1: never true": "",
+   "correct: a < C.sk[k]#1: never true": "",
+   "correct: close_pair(am, a2, mm*0.5f + m2)#1: never true": "",
+   "correct: err#1: never true": "",
+   "correct: err#2: never true": "",
+   "correct: i < at#1: never true": "",
+   "correct: i == 33#1: never true": "",
+   "correct: near_edge(z2, C.m[2])#1: never true": "",
+   "correct: right <= Ap.h#1: never true": "",
+   "correct: su < 1#1: never false": "",
+   "output: !good#1: never true": "",
+   "rates: !(R >= 0 && isfinite(R) && fabsf(R-2.5f) >= 1e-5f)#1: never true": "",
+   "rates: !(det >= 1 && det <= 0x1p100f) || (__float_as_uint(det) & 0x7fffffu) == 0x7fffffu#1: never true": "",
+   "rates: !(q >= 0x1p-76f && y <= 0x1p100f) && y != 0#1: never true": "",
+   "remap: !good#1: never true": "",
+   "remap: d == 0 || !isfinite(d)#1: never true": "",
+   "solve: water#2: never true": "",
+   "solve: water#3: never false": "",
+   "solve: weak#1: never true": ""
+  },
+  "sides": 254
+ },
  "core/kernels/fast_sbm_condense.cuh": {
-  "conditions": "4eeff86372755cca",
+  "conditions": "d7898f46cd54f88a",
   "open": {
    "before: qq <= (double)fsbm_rl<R>((double)(0.0), 0.0f)#1: never true": "",
-   "fsbm_condense_unsure_f32: F.hail#1: never false": "",
-   "fsbm_condense_unsure_f32: F.hail#2: never false": "",
-   "fsbm_condense_unsure_f32: F.hail#3: never false": "",
-   "fsbm_condense_unsure_f32: F.hail#4: never false": "",
-   "fsbm_condense_unsure_f32: F.hail#5: never false": "",
-   "fsbm_growth_open_f32: !(C.t_old[o] > fsbm_rl<R>((double)(193.15), 193.15f))#1: never true": "",
+   "fsbm_growth_open_f32: gid >= ((dims[13] - dims[12] + 1) * (dims[15] - dims[14] + 1) * (dims[17] - dims[16] + 1))#1: never true": "",
    "fsbm_growth_open_f32: isfinite(s1 + s3 + s5)#1: never false": "",
    "fsbm_growth_open_f32: qq <= (double)fsbm_rl<R>((double)(0.0), 0.0f)#1: never true": "",
    "fsbm_growth_open_f32: qqa <= 0#1: never true": "",
    "fsbm_growth_open_f32: v < (R)0.0#1: never true": "",
    "fsbm_growth_tables_f32: blockIdx.x || threadIdx.x#1: never true": "",
-   "fsbm_nucleate_left_f32: !isfinite(ff1in[kr])#1: never true": "",
-   "fsbm_nucleate_left_f32: e#1: never true": "",
    "next: qq0 <= (double)fsbm_rl<R>((double)(0.0), 0.0f)#1: never true": "",
    "next: qqa <= 0#1: never true": ""
   },
-  "sides": 216
+  "sides": 86
  },
  "core/kernels/fast_sbm_condense_fast.cuh": {
   "conditions": "d0f9d14f57d75d50",
@@ -552,7 +614,7 @@
   "sides": 526
  },
  "core/kernels/fast_sbm_nucl_fast.cuh": {
-  "conditions": "863c99249457a371",
+  "conditions": "3237cbdab783d772",
   "open": {
    "nucl_at_base: !(p2 > 1e-30f) || !isfinite(p2) || !(numf > 1e-30f) || !isfinite(numf)#1: never true": "",
    "nucl_at_base: !(r > 0.0) || !isfinite(r)#1: never true": "",
@@ -594,6 +656,24 @@
    "nucl_tables_build: (__double_as_longlong(N.rx[k]) & 0xfffffffffffffLL) == 0xfffffffffffffLL#1: never true": ""
   },
   "sides": 218
+ },
+ "core/kernels/fast_sbm_nucl_short.cuh": {
+  "conditions": "73ff81b16bb545a4",
+  "open": {
+   "nucl_short: !(d1 + d2 > 0.f)#1: never true": "",
+   "nucl_short: !(f >= 0.f)#1: never true": "",
+   "nucl_short: !(r >= 0.f && pr >= 0.f)#1: never true": "",
+   "nucl_short: !(top <= 43 && ror > 0.f && pp > 0.f && tt > 100.0 && tt < 500.0 && isfinite(qq) && isfinite(sup1) && isfinite#1: never true": "",
+   "nucl_short: !(win >= 0.f)#1: never true": "",
+   "nucl_short: !isfinite(gain) || !isfinite(all)#1: never true": "",
+   "nucl_short: drop[k] > 0.f#1: never false": "",
+   "nucl_short: k == 2#1: never true": "",
+   "nucl_short: k >= 1#1: never false": "",
+   "nucl_short: most > 1.E-10f#1: never false": "",
+   "nucl_short: nn > 43#1: never true": "",
+   "nucl_short: v > 1.E-10f#1: never false": ""
+  },
+  "sides": 120
  },
  "core/kernels/fast_sbm_sure.cuh": {
   "conditions": "9e694ddedd601573",
@@ -637,6 +717,21 @@
    "transfer: w.h >= 0x1p-96f#1: never false": ""
   },
   "sides": 458
+ },
+ "core/kernels/fast_sbm_transport.cu": {
+  "conditions": "b26ba14c821bc1ec",
+  "open": {
+   "bins_last_stage: n + 1 < blocks.words#1: never false": "",
+   "bins_last_stage: x < west#1: never true": "",
+   "bins_last_stage: y < south#1: never true": "",
+   "bins_outer_ring: yy != y || xx != x#1: never true": "",
+   "get: base3d#1: never false": "",
+   "level: 3 == 5 && kf >= 3 && kf <= nz - 3#1: never true": "a constant of the third-order build; the fifth-order build takes the other side",
+   "next: qq0 <= (double)fsbm_rl<R>((double)(0.0), 0.0f)#1: never true": "a condition of the function of the same name in fast_sbm_condense.cuh; the one here has none",
+   "next: qqa <= 0#1: never true": "a condition of the function of the same name in fast_sbm_condense.cuh; the one here has none",
+   "rim: d < width#1: never false": ""
+  },
+  "sides": 320
  },
  "core/kernels/gsfcsw_fast.cuh": {
   "conditions": "2952e10092cbbc1a",
@@ -770,7 +865,7 @@
   "sides": 32
  },
  "core/kernels/ruc_fused_sfctmp.cuh": {
-  "conditions": "eb021031cba3857a",
+  "conditions": "f55fb1bdb520cef8",
   "open": {
    "RucHeatOwn: never called": "compiled only when GPUWM_RUC_HEAT_BOOKS=1 asks for it: test_ruc_heat_books.py runs it on the processor",
    "give: never called": "compiled only when GPUWM_RUC_HEAT_BOOKS=1 asks for it: test_ruc_heat_books.py runs it on the processor",
@@ -792,16 +887,24 @@
   "sides": 28
  },
  "core/kernels/scalar_pack.cu": {
-  "conditions": "0191be7c0b2732b7",
+  "conditions": "c7b7b84b8291df6b",
   "open": {
+   "scalar_pack_apply: 0 && active#1: never true": "a constant of the third-order build; the fifth-order build takes the other side",
+   "scalar_pack_apply: 0 && active#2: never true": "a constant of the third-order build; the fifth-order build takes the other side",
    "scalar_pack_apply: k < nz#1: never false": "",
    "scalar_pack_apply: k < nz#2: never false": "",
+   "scalar_pack_apply: long_steps && active#1: never true": "asked at run time by the WENO fluxes alone, and those are launched with 0: they sum no whole cells",
+   "scalar_pack_apply: long_steps && active#2: never true": "asked at run time by the WENO fluxes alone, and those are launched with 0: they sum no whole cells",
    "scalar_pack_frame: !frame_point(point, ny, nx, rings, &j, &i, &mapped)#1: never true": "",
-   "scalar_pack_frame: side >= 0#2: never false": "",
+   "scalar_pack_scale: 0 && active#1: never true": "a constant of the third-order build; the fifth-order build takes the other side",
+   "scalar_pack_scale: 0 && active#2: never true": "a constant of the third-order build; the fifth-order build takes the other side",
    "scalar_pack_scale: k < nz#1: never false": "",
-   "scalar_pack_scale: k < nz#2: never false": ""
+   "scalar_pack_scale: k < nz#2: never false": "",
+   "scalar_pack_scale: long_steps && active#1: never true": "asked at run time by the WENO fluxes alone, and those are launched with 0: they sum no whole cells",
+   "scalar_pack_scale: long_steps && active#2: never true": "asked at run time by the WENO fluxes alone, and those are launched with 0: they sum no whole cells",
+   "scalar_pack_stage: has_msf#3: never false": ""
   },
-  "sides": 330
+  "sides": 402
  },
  "core/kernels/smag_deform_fast.cu": {
   "conditions": "b8b3bcd6f96de144",

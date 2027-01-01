@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from gpuwm.ocean import seaice
+from conftest import requires_cupy
 
 
 def test_a_nest_with_ice_in_some_parts_is_built_with_the_model_in_every_part():
@@ -72,40 +73,22 @@ def _behind_a_filter(monkeypatch, *, ran):
     return before, state.physics.fields
 
 
+@requires_cupy
 @pytest.mark.parametrize("ran", [False, True])
-@pytest.mark.parametrize("word", ["as-it-is", "as-before-the-filter"])
-def test_the_model_behind_a_digital_filter(word, ran, monkeypatch):
+def test_the_model_stays_on_or_off_behind_a_digital_filter(ran, monkeypatch):
     """A two-way nest gives its outer domain the ice of its frozen lakes, also where the outer domain has land.
 
-    The filter starts the physics again and takes it for ice on the sea.  Kept as it is, unless the word says otherwise.
+    The filter starts the physics again and took it for ice on the sea.
     """
-    monkeypatch.setattr(seaice, "ICE_MODEL_AFTER_THE_FILTER", word)
-    _, behind = _behind_a_filter(monkeypatch, ran=ran)
-    assert ("ice_volume" in behind) is (ran if word == "as-before-the-filter" else not ran)
+    before, behind = _behind_a_filter(monkeypatch, ran=ran)
+    assert ("ice_volume" in behind) is ran and set(behind) == set(before)
 
 
-def test_an_unknown_word_for_the_model_behind_a_filter_is_refused(monkeypatch):
-    monkeypatch.setattr(seaice, "ICE_MODEL_AFTER_THE_FILTER", "on")
-    with pytest.raises(ValueError, match="ICE_MODEL_AFTER_THE_FILTER is 'on'"):
-        _behind_a_filter(monkeypatch, ran=False)
-
-
-def test_tiles_and_a_carry_on_say_that_the_filter_switched_the_model_on(monkeypatch):
-    """They said "slab 0 produced carrier 'fields/ice_concentration_change' that slab 0 did not", and 18 field names."""
-    from gpuwm.config import ConfigurationRefused
-    monkeypatch.setattr(seaice, "ICE_MODEL_AFTER_THE_FILTER", "as-it-is")
-    before, behind = _behind_a_filter(monkeypatch, ran=False)
-    store = {f"fields/{name}": value for name, value in before.items()}
-    with pytest.raises(ConfigurationRefused, match="gave d01 sea ice on land cells, from the frozen lakes of its nest.*"
-                                                   "Run it whole.*dfi_opt = 0 or feedback = 0"):
-        seaice.refuse_ice_from_the_filter(behind, store, 1)
-    seaice.refuse_ice_from_the_filter(before, store, 1)
-    seaice.refuse_ice_from_the_filter(behind, {f"fields/{name}": value for name, value in behind.items()}, 1)
-
-    extra, filtered = set(behind) - set(before), {"dfi_opt": 3}
-    assert extra == seaice.COLD_SEEDED
+def test_a_checkpoint_of_an_older_version_with_the_model_switched_on_by_its_filter_says_so():
+    """It said 18 field names."""
+    extra, filtered = set(seaice.COLD_SEEDED), {"dfi_opt": 3}
     said = seaice.filtered_checkpoint_refusal(set(), extra, filtered)
-    assert "sea ice on land cells, from the frozen lakes of its nest" in said and "in one piece" in said
+    assert "sea ice on land cells, from the frozen lakes of its nest" in said and "Start the run again" in said
     for missing, more, config in (({"lai"}, extra, filtered), (set(), extra | {"lai"}, filtered), (set(), extra, {}),
                                   (set(), set(), filtered)):
         assert seaice.filtered_checkpoint_refusal(missing, more, config) is None

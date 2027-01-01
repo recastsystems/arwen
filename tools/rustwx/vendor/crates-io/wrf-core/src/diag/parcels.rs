@@ -110,7 +110,7 @@ pub(crate) fn work_out(f: &WrfFile, t: usize, lake_interp: Option<f64>, want: Pa
     let tc = f.temperature_c(t)?;
     let qv = f.qvapor(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let opts = ComputeOpts { lake_interp, ..ComputeOpts::default() };
     let t2 = f.t2_for_opts(t, &opts)?;
     let q2 = f.q2_for_opts(t, &opts)?;

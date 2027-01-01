@@ -82,6 +82,18 @@ class MemberCudaScope:
             self._waited_seconds += time.monotonic() - started
             return pointer
 
+    def give_back_unused(self):
+        """What this member's pool, and those of the others on its card, hold unused goes back to the driver.
+
+        For a member that begins again in the same scope.  THE BREAKAGE THIS PREVENTS: the arrays of its first attempt were
+        free, but in this pool, and the check before a forecast counts the driver's free bytes and the default pool's.  With
+        two members on a 16 GB card it read 4.00 GiB free where 4.81 GiB were asked for, and the member was lost.
+        """
+        self.stream.synchronize()
+        self.pool.free_all_blocks()
+        for member in self._others():
+            member.pool.free_all_blocks()
+
     def malloc(self, size):
         try:
             pointer = self.pool.malloc(size)
@@ -183,4 +195,13 @@ def member_cuda_scope(*, device_id, member_id, array_module=None):
                     failure.add_note(f"member CUDA cleanup also failed: {type(cleanup_error).__name__}: {cleanup_error}")
 
 
-__all__ = ["MemberCudaScope", "member_cuda_scope"]
+def give_back_unused(array_module=None) -> None:
+    """:meth:`MemberCudaScope.give_back_unused` of the member this thread runs; nothing outside of one."""
+
+    get_allocator = getattr(getattr(array_module, "cuda", None), "get_allocator", None)
+    owner = None if get_allocator is None else getattr(get_allocator(), "__self__", None)
+    if isinstance(owner, MemberCudaScope):
+        owner.give_back_unused()
+
+
+__all__ = ["MemberCudaScope", "give_back_unused", "member_cuda_scope"]

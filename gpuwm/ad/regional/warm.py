@@ -163,7 +163,7 @@ def host_load() -> tuple[float, int, float]:
     """
     try:
         load = os.getloadavg()[0]
-    except OSError:  # pragma: no cover - not on Linux
+    except (AttributeError, OSError):  # Windows has no load average
         load = 0.0
     try:
         n = int(os.sysconf("SC_NPROCESSORS_ONLN"))

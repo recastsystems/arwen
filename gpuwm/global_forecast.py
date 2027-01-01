@@ -140,7 +140,7 @@ def run(directory,outdir,*,restart=None,render_products=None):
         numerics=__import__('os').environ.get('GPUWM_NUMERICS','fast'),
         integration='resident CUDA graph; no per-step host readbacks',
         history='shared Rust WrfoutWriter',restart='shared gpuwm.io.restart')
-    (outdir/'run_summary.json').write_text(json.dumps(result,indent=2)+'\n')
+    (outdir/'run_summary.json').write_text(json.dumps(result,indent=2)+'\n', encoding="utf-8")
     if render_products and render_products!='none':
         from gpuwm.rustwx import find_renderer,run_renderer
         renderer=find_renderer()

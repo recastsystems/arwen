@@ -301,7 +301,8 @@ impl PlaceLabelOverlay {
                 (place, stand)
             })
             .collect();
-        world::select(stood, plan.max_count, plan.min_center_spacing_km)
+        world::select(stood, plan.max_count, plan.min_center_spacing_km, self.density)
+            .unwrap_or_else(|| select_places_for_label_plan(domain, plan, self))
     }
 
     /// The places a model's own frame may name when it reaches outside the US ([`world`]); empty for a named US
@@ -711,7 +712,8 @@ pub(crate) fn add_place_labels(
                 (place, world::Stand::in_box(x, y, extent.x_min, extent.x_max, extent.y_min, extent.y_max))
             })
             .collect();
-        world::select(stood, plan.max_count, plan.min_center_spacing_km)
+        world::select(stood, plan.max_count, plan.min_center_spacing_km, overlay.density)
+            .unwrap_or_else(|| select_places_for_label_plan(domain, plan, overlay))
     };
     if selected.is_empty() {
         return Ok(Vec::new());

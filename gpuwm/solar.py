@@ -52,7 +52,7 @@ def _fetch(args, catalog):
                "network": row, "date": day.isoformat(),
                "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
                "acknowledgement": "Data provided by NOAA Global Monitoring Laboratory"}
-    target.with_suffix('.acquisition.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    target.with_suffix('.acquisition.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding="utf-8")
     print(target)
     return 0
 
@@ -78,9 +78,9 @@ def main(args):
         data = {"out": str(args.out.resolve()), "frames": frames,
                 "products": args.products.split(',') if args.products else []}
         if args.systems:
-            data["systems"] = json.loads(args.systems.read_text())
+            data["systems"] = json.loads(args.systems.read_text(encoding="utf-8"))
         request = args.out.resolve() / 'solar-request.json'
-        request.write_text(json.dumps(data, indent=2) + '\n')
+        request.write_text(json.dumps(data, indent=2) + '\n', encoding="utf-8")
     result = rustwx.run_solar_product_renderer(renderer, request)
     print(json.dumps(result, indent=2))
     return 0

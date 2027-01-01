@@ -83,6 +83,8 @@ def test_ntu_is_the_statements_of_the_release_it_names(monkeypatch, version, rel
     _expected_by_wrf(monkeypatch)
     import generate
     monkeypatch.setattr(numerics, "mode", lambda: "strict")
+    # The ends of four searches are written anew after the composition, with the same values.
+    monkeypatch.setattr("gpuwm.core.ntu_corrections.loops_end_by_their_condition", lambda source: source)
     block = _divisions_as_written("".join(_transcription(module_source(64, version=version)))).rstrip("\n") + "\n"
     assert hashlib.sha256(generate.statements(block).encode()).hexdigest() == generate.STATEMENTS_BY_WRF[release]
 
@@ -227,3 +229,21 @@ def test_wdm7_selector_is_silent_at_the_code_every_older_run_had():
     old, new = _cfg(mp_physics=26, wdm7_version="wrf_480"), _cfg(mp_physics=26)
     assert g.microphysics_algorithm_identity(old, table[26]) == table[26]
     assert g.microphysics_algorithm_identity(new, table[26]) != table[26]
+
+
+@pytest.mark.parametrize("arithmetic", ["strict", "fast"])
+@pytest.mark.parametrize("version", ["wrf_471", "wrf_480", "wrf_481"])
+def test_no_search_of_ntu_is_left_from_inside_its_loop(monkeypatch, version, arithmetic):
+    from gpuwm import numerics
+    from gpuwm.core.ntu import module_source
+    monkeypatch.setattr(numerics, "mode", lambda: arithmetic)
+    source = module_source(64, version=version)
+    def body(head):
+        return source[source.index(head):].split("\n}\n", 1)[0]
+    for head in ("double ntu_guess_rc(double XAFRC, double* TBLXA, double* TBLRC) {",
+                 "void ntu_cfg(float& GAMMCF, float A, float X, float& GLN) {",
+                 "void ntu_gser(float& GAMSER, float A, float X, float& GLN) {"):
+        assert "goto" not in body(head), head
+    search = body("void ntu_find_rc0(double XAFRC, float* CMODE, float* CSTDV, float* WMAS, float& RC, double* TBLXA, double* TBLRC) {")
+    loop = search[search.index("ntu_hi_i = ITERMAX"):]
+    assert "return;" not in loop and "!(flat | found)" in loop

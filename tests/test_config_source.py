@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import tomllib
 from argparse import Namespace
 
@@ -62,19 +63,31 @@ def _import(folder, capsys, *extra, name="storm.toml", **where):
     return code, folder / name, capsys.readouterr()
 
 
+def _next_command(line):
+    # Backslashes separate directories in a Windows path. Keep shlex from
+    # treating them as escapes while checking that each path is one word.
+    assert line.startswith("Next: ")
+    return shlex.split(line.removeprefix("Next: ").replace("\\", "/"))
+
+
 def test_the_import_ends_with_the_command_that_runs_it(tmp_path, capsys):
+    tmp_path = tmp_path / "forecast area"
+    tmp_path.mkdir()
     code, config, said = _import(tmp_path, capsys)
     assert code == 0 and "fetch" not in tomllib.loads(config.read_text())
-    assert f"Next: gpuwm go {config} --source hrrr\n" in said.out
+    line = next(line for line in said.out.splitlines() if line.startswith("Next: gpuwm go "))
+    assert _next_command(line) == ["gpuwm", "go", config.as_posix(), "--source", "hrrr"]
     # Outside HRRR's area the command names a model that reaches it.
     _, config, said = _import(tmp_path, capsys, name="italy.toml", lat=45.0, lon=10.0)
-    assert f"Next: gpuwm go {config} --source gfs\n" in said.out
+    line = next(line for line in said.out.splitlines() if line.startswith("Next: gpuwm go "))
+    assert _next_command(line) == ["gpuwm", "go", config.as_posix(), "--source", "gfs"]
 
 
 def test_the_import_writes_the_source_it_is_given(tmp_path, capsys):
     code, config, said = _import(tmp_path, capsys, "--source", "hrrr")
     fetch = tomllib.loads(config.read_text())["fetch"]
-    assert code == 0 and said.out.rstrip().endswith(f"Next: gpuwm go {config}")
+    assert code == 0
+    assert _next_command(said.out.splitlines()[-1]) == ["gpuwm", "go", config.as_posix()]
     assert (fetch["source"], fetch["cycle"], fetch["hours"]) == ("hrrr", "2026-07-28T06", 6)
     south, west, north, east = (float(v) for v in fetch["area"].split(","))
     assert south < 37.0 and north > 43.0 and west < -101.0 and east > -93.0
@@ -99,6 +112,51 @@ def test_go_takes_the_source_and_leaves_the_users_file_alone(tmp_path, capsys):
     assert args.config == tmp_path / "storm-gfs.toml"
     with pytest.raises(wofs_recipe.LadderRefusal, match="already owns its source"):
         wofs_recipe.prepare_launch(Namespace(config=tmp_path / "storm-gfs.toml", source="hrrr"))
+
+
+@pytest.mark.parametrize("during_import", [False, True])
+def test_era5_import_declares_the_files_that_go_reads(tmp_path, capsys, monkeypatch, during_import):
+    from gpuwm.case_data import build_case_data
+    from gpuwm.domain_wizard import _PACKAGED_VTABLE
+    from gpuwm.fetch import era5_combined_name
+    from gpuwm.fortran_namelist import parse_namelist
+    from gpuwm.runplan import declared_forcing_fetch
+
+    monkeypatch.setenv("GPUWM_CASE_DATA_ROOT", str(tmp_path))
+    options = ("--source", "era5") if during_import else ()
+    code, config, said = _import(tmp_path, capsys, *options, hour="08", hours=7)
+    assert code == 0, said.err
+    if not during_import:
+        before = config.read_bytes()
+        args = Namespace(config=config, source="era5")
+        wofs_recipe.prepare_launch(args)
+        assert config.read_bytes() == before
+        assert args.config.name == "storm-era5.toml"
+        config = args.config
+    raw = tomllib.loads(config.read_text())
+    hints = raw["fetch"]
+    data = build_case_data(raw["case_data"], source=str(config), base_dir=config.parent,
+                           require_inputs=False, require_met_inputs=False)
+    assert hints["cycle"] == "2026-07-28T08" and hints["hours"] >= 7
+    assert hints["era5_provider"] == "arco"
+    assert data.forcing == (tmp_path / hints["out"] / era5_combined_name("arco"),)
+    assert data.vtable.read_bytes() == _PACKAGED_VTABLE.read_bytes()
+    assert data.wps_namelist == config.with_suffix(".namelist.wps")
+    share = parse_namelist(data.wps_namelist)["share"]
+    assert share["interval_seconds"] == [hints["cadence"] * 3600]
+    assert data.forcing_interval_s == hints["cadence"] * 3600
+    request = declared_forcing_fetch(raw, data, base_dir=config.parent)
+    assert "arco" in request and "--retrieve" in request
+
+    # A repeat should never replace a local mapping or namelist.
+    data.wps_namelist.write_text("! user's own WPS input\n")
+    data.vtable.write_text("custom mapping\n")
+    if during_import:
+        assert _import(tmp_path, capsys, *options, hour="08", hours=7)[0] == 0
+    else:
+        wofs_recipe.prepare_launch(Namespace(config=tmp_path / "storm.toml", source="era5"))
+    assert data.wps_namelist.read_text() == "! user's own WPS input\n"
+    assert data.vtable.read_text() == "custom mapping\n"
 
 
 def test_a_start_between_runs_and_a_long_forecast_take_an_earlier_run(tmp_path, capsys):

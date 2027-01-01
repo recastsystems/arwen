@@ -121,7 +121,7 @@ def pid_alive(pid) -> bool:
     stat = Path(f"/proc/{pid}/stat")
     try:
         # A zombie has exited; only its parent has not collected it yet.
-        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        return stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z"
     except (OSError, IndexError):
         return True
 
@@ -347,7 +347,7 @@ class _OwnerLock:
         except ImportError:  # not Linux: nothing to lock against
             return self
         if self.sibling.exists():
-            handle = open(self.sibling, "a")
+            handle = open(self.sibling, "a", encoding="utf-8")
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             self._held.append(handle)
         return self
@@ -859,7 +859,7 @@ def cmd_stop(args) -> dict:
     job = read_json(rundir / "gui-job.json", default=None)
     if not isinstance(job, dict):
         return {"ok": False, "message": f"No forecast called {args.run} on this machine.", "fix": ""}
-    (rundir / "gui-stop-request").write_text(utc() + "\n")
+    (rundir / "gui-stop-request").write_text(utc() + "\n", encoding="utf-8")
     engine = job.get("engine_pid")
     sent = False
     # Only the engine this job started: a PID given to another program since (after a reboot) is not signalled.
@@ -1528,8 +1528,8 @@ def cmd_install(args) -> dict:
         f"  bash -e {q(str(folder / 'install-steps.sh'))}",
         "fi",
     ])
-    (folder / "install-steps.sh").write_text("\n".join([f"FT_PROBE={q(FT_PROBE)}", *steps]) + "\n")
-    (folder / "install.sh").write_text(script + "\n")
+    (folder / "install-steps.sh").write_text("\n".join([f"FT_PROBE={q(FT_PROBE)}", *steps]) + "\n", encoding="utf-8")
+    (folder / "install.sh").write_text(script + "\n", encoding="utf-8")
     document = {"state": "installing", "started_utc": utc(), "wheels": wheels, "extra": extra,
                 "python": str(venv / "bin" / "python"), "log": str(folder / "install.log")}
     write_json(folder / "install.json", document)

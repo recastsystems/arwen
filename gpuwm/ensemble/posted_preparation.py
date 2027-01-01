@@ -257,7 +257,7 @@ class PostedMemberPreparation:
             store = reader(output)
             snapshot = store.read(0)
             sidecar = output / "posted-physical-receipt.json"
-            receipt = json.loads(sidecar.read_text())
+            receipt = json.loads(sidecar.read_text(encoding="utf-8"))
             if receipt != item["receipt"]:
                 raise ValueError("posted provider sidecar differs from its returned authority")
             if (receipt.get("member_index") != self.member_id or receipt.get("member_seed") != self.member.seed

@@ -1,4 +1,4 @@
-"""Run the official WRF v4.6.1 NSSL driver on every variant case.
+"""Run the official WRF NSSL driver on every variant case.
 
 Writes, per mode, ``<out>/<mode>.npz`` holding the float32 inputs (state and
 environment, shaped ``(nx, nz)``), the run settings, and the exact float32
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -60,11 +61,30 @@ def read_oracle_csv(path: Path, nx: int, nz: int, nsteps: int) -> dict:
     return out
 
 
+def stock_sources():
+    pins = Path(__file__).with_name("stock-sources.txt")
+    return dict(line.split() for line in pins.read_text().splitlines())
+
+
+def stock_receipt(exe: Path) -> dict[str, str]:
+    """Keep custom and corrected builds outside the stock comparison."""
+    manifest = exe.with_name(exe.name + ".stock")
+    if not manifest.exists():
+        return {}
+    version, source, binary = manifest.read_text().split()
+    if stock_sources().get(version) != source:
+        raise ValueError("stock WRF source differs from the version pin")
+    if hashlib.sha256(exe.read_bytes()).hexdigest() != binary:
+        raise ValueError("stock WRF executable differs from its build receipt")
+    return {"wrf_version": version, "source_sha256": source, "executable_sha256": binary}
+
+
 def run_mode(exe: Path, out_dir: Path, mode, nsteps: int, dt: float,
              itimestep0: int) -> Path:
     # The native process runs in its namelist directory. Resolve these
     # before changing cwd so relative CLI paths still name the same files.
     exe, out_dir = Path(exe).resolve(), Path(out_dir).resolve()
+    receipt = stock_receipt(exe)
     state, env = cases.build_case(mode)
     nx, nz = state["theta"].shape
     work = out_dir / "work"
@@ -73,7 +93,10 @@ def run_mode(exe: Path, out_dir: Path, mode, nsteps: int, dt: float,
     text_out = work / f"{mode.label}.csv"
     cases.write_oracle_input(text_in, mode, state, env, nsteps, itimestep0, dt)
     # The module opens ./namelist.input (empty here) for nssl_mp_params.
-    (work / "namelist.input").touch()
+    namelist = work / "namelist.input"
+    if namelist.exists() and namelist.stat().st_size:
+        raise ValueError("nonempty namelist would override the reference settings")
+    namelist.touch()
     (work / "namelist.output").touch()
     proc = subprocess.run([str(exe), str(text_in), str(text_out)], cwd=work,
                           capture_output=True, text=True, check=False)
@@ -93,7 +116,7 @@ def run_mode(exe: Path, out_dir: Path, mode, nsteps: int, dt: float,
     payload["settings"] = np.array([nsteps, itimestep0], dtype=np.int64)
     payload["dt"] = np.float32(dt)
     payload["mode_label"] = np.array(mode.label)
-    np.savez(target, **payload)
+    np.savez(target, **payload, **receipt)
     return target
 
 

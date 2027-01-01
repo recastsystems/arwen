@@ -584,15 +584,16 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
             # FAST_SBM (Registry/registry.sbm:318, and the mp==30 arm of
             # gpuwm/core/state.py): the six-mass moist package, the 142
             # spectral bins and six number moments as scalars, the two
-            # cross-step carriers and three effective radii, with every
-            # transported field's RK time-t copy.  Chained after the
+            # cross-step carriers and three effective radii, with the RK
+            # time-t copy of every field that moves beside the winds.  Chained after the
             # six-mass arm so that arm stays the mp==50 arm's only sibling
             # (tests/test_preflight.py pins the chain).
-            from gpuwm.core.fast_sbm_contract import BIN_SPECIES,EXTRA_SPECIES,NUMBER_SPECIES
+            from gpuwm.core.fast_sbm_contract import BIN_SPECIES,NUMBER_SPECIES
+            from gpuwm.core.fast_sbm_groups import saved_species
             for name in (*BIN_SPECIES,"qi","qs","qg",*NUMBER_SPECIES,
                          "th_old","qv_old","effc","effi","effs"):
                 shapes[name]=m
-            for name in EXTRA_SPECIES:
+            for name in saved_species(cfg):
                 shapes[name+"0"]=m
         if cfg.mp_physics == 24:
             # WSM7: the hail mass beside the six (Registry.EM_COMMON:3034)

@@ -10,6 +10,8 @@ Two units of a plain run are left out for a measured reason: with ``vertical_int
 start's interpolation and the solar constant) in binary32 the rain of the Morrison suite moved by more than the noise.
 Both run once or once a radiation call and cost nothing.
 """
+from typing import NamedTuple
+
 #: Ran in both widths, with the same fields.
 MEASURED = frozenset("""
     acm2_pbl_column advance_frame_phi_w_ring advance_mu_th advance_mu_th_msf_fast advance_w_phi
@@ -24,7 +26,7 @@ MEASURED = frozenset("""
     gsd_reflectivity gsfc4ice_column gsfc4ice_consat gsfcsw_columns_kernel gwdo480_column gwdo_column
     gwdo_gsl_column hail_duration hail_prepare hail_psd hail_psd_moments hailcast_columns hailcast_columns_wrf39
     horizontal_divide horizontal_regular horizontal_rh_water horizontal_rotate ieva_mut_new ieva_solve_ph
-    ieva_solve_s ieva_solve_u ieva_solve_v ieva_solve_w ieva_update_list ieva_ww_split k_canwater k_expf_sweep k_infil k_powf_sweep
+    ieva_solve_s ieva_solve_u ieva_solve_v ieva_solve_w ieva_update_columns ieva_update_list ieva_ww_split k_canwater k_expf_sweep k_infil k_powf_sweep
     k_soilwater k_srt k_sstep k_vegeflux_masked k_water k_water_expf k_water_powf kessler_column kf_column
     kf_w0avg_update lin_column madwrf_cldinit madwrf_nudge mfshconv_column microphysics_edge_field milbrandt2_zet
     mo_exner mo_finalize mo_process mo_sediment_64 mp8_to_mp18_mass_diagnosed_field mrf_column myjpbl_column
@@ -167,3 +169,47 @@ NOT_LAUNCHED = frozenset("""
     bmj_init_tables cam_solar_finish gsfcsw_math_probe rsw_witness_bind sbu_ylin_helpers sfclay_classic_atanf_probe
     sfclay_classic_table shinhong_partition_probe shinhong_tanhf_probe
 """.split())
+
+
+class Scheme(NamedTuple):
+    """One physics scheme whose 64-bit form a run can keep by name (``GPUWM_BINARY64``)."""
+
+    #: What a person calls it.
+    title: str
+    #: The setting that picks it, and its value there.
+    setting: str
+    value: int
+    #: Its kernels a forecast launches; none for a scheme whose own text holds both forms (the spectral bins).
+    kernels: frozenset
+    #: Kernels of the same units a forecast does not launch.
+    beside: frozenset = frozenset()
+
+
+#: The schemes that computed in binary64 on a default run up to 3.1.4, by the name ``GPUWM_BINARY64`` takes.  Each ran an
+#: hour of two real 3 km cases in both widths and a day of one, beside a run of its binary64 form whose start differs in
+#: the last digits; the record is docs/public/SCHEMES-IN-32-BITS.md.
+SCHEMES: dict[str, Scheme] = {
+    "fast_sbm": Scheme("the spectral bin microphysics", "mp_physics", 30, frozenset()),
+    "wsm7": Scheme("WSM7 microphysics", "mp_physics", 24, frozenset(("wsm7_column", "wsm7_refl10cm_column")),
+                   frozenset(("wsm7_remap_probe",))),
+    "uwshcu": Scheme("UW shallow convection", "shcu_physics", 2, frozenset(("uwshcu_driver_columns",)),
+                     frozenset(("uwshcu_core_columns",))),
+    "cammgmp": Scheme("CAM5 microphysics", "mp_physics", 11, frozenset(("cammgmp_columns",)),
+                      frozenset(("cammgmp_helpers", "cammgmp_ieee_probe"))),
+    "gsfcgce": Scheme("Goddard microphysics (mp_physics = 97)", "mp_physics", 97, frozenset(("gsfcgce_column",))),
+    "rcon": Scheme("RCON microphysics", "mp_physics", 29, frozenset(("rcon_step",))),
+    "sase": Scheme("the SASE boundary layer", "bl_pbl_physics", 900, frozenset("""
+        sase_basis_premultiply sase_blackadar_length sase_box_filter sase_ddz_coefficients sase_diff_flux_diag
+        sase_e_hflux sase_hflux_div sase_lift_combine sase_model_stress sase_model_stress_gov sase_moist_n2 sase_n2
+        sase_plume_vent_flux sase_rim sase_scalar_hflux sase_scalar_hflux_km sase_solve_partial sase_split_e_update
+        sase_split_tendencies sase_strain sase_structure_partial sase_thomas_momentum sase_thomas_scalar
+        sase_velocity_products sase_vent_deposit sase_vent_deposit_scale sase_vent_flux_diag sase_vertical_channel
+        sase_vertical_production sase_w_sensor_partial sase_zi_column
+    """.split())),
+    "milbrandt2": Scheme("Milbrandt two-moment microphysics", "mp_physics", 9, frozenset("""
+        milbrandt2_cold milbrandt2_diagnostics milbrandt2_geometry milbrandt2_prelim milbrandt2_sediment_64
+        milbrandt2_warm
+    """.split()), frozenset(("milbrandt2_sediment_256",))),
+}
+MEASURED |= frozenset().union(*(scheme.kernels for scheme in SCHEMES.values()))
+NOT_LAUNCHED |= frozenset().union(*(scheme.beside for scheme in SCHEMES.values()))

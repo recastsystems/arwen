@@ -112,7 +112,7 @@ class StructuredBackend:
         self._cfl_length = float(cp.min(self.area/cp.sum(self.length,axis=1)))
         self._diffusion_metric=float(cp.max(cp.sum(self.length/self.distance,axis=1)/self.area))
         self._buffers = None
-        source = Path(__file__).with_name("structured.cu").read_text()
+        source = Path(__file__).with_name("structured.cu").read_text(encoding="utf-8")
         options=("--std=c++17","--use_fast_math")
         self.module=cp.RawModule(code=source,options=options)
         from gpuwm.certify.kernel_manifest import record_module

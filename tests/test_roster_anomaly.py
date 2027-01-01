@@ -301,7 +301,7 @@ def test_the_pattern_wind_is_turned_to_the_grid_as_the_starts_own_winds_are(tmp_
     grid = LambertGrid(33.0, -80.0, 28.0, 38.0, -80.0, 100000.0, 100000.0, NX + 1, NY + 1)
     lat, lon = (np.asarray(value, dtype=np.float64) for value in grid.latlon_mass())
     member, met = _anomaly(tmp_path), _met()
-    out = member.apply(met, lat, lon, start_time=START, rotation=grid.rotation_m())
+    out = member.apply(met, lat, lon, start_time=START, rotation=grid.wind_rotation())
     # The true east and north of one step along the grid's rows, from the map's own latitudes and longitudes.
     east = np.cos(np.radians(lat)) * np.gradient(lon, axis=1)
     north = np.gradient(lat, axis=1)
@@ -324,4 +324,4 @@ def test_the_preparation_hands_the_pattern_its_grids_turning():
     from gpuwm import mapped_direct
     source = inspect.getsource(mapped_direct)
     call = source[source.index("met = anomaly.apply("):][:240]
-    assert "rotation=grid.rotation_m()" in call
+    assert "rotation=grid.wind_rotation()" in call

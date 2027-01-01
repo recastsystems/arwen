@@ -387,7 +387,7 @@ def record_latest(root, run_dir) -> None:
                     and previous >= candidate):
                 return
             with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=root,
+                    mode="w", encoding="utf-8", newline="\n", dir=root,
                     prefix=".latest-run-", suffix=".tmp", delete=False) as handle:
                 temporary = Path(handle.name)
                 handle.write(candidate + "\n")

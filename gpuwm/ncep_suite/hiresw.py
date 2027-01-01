@@ -119,8 +119,8 @@ def _hour(exe: Path, args, product: str, fhr: int, cycle: datetime, extras: Path
            "cycle": args.cycle, "fhr": fhr, "frames": frames, "out_dir": str(args.out), "threads": args.threads}
     path = args.out / "requests" / f"{product}.f{fhr:02d}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(req, indent=1))
-    p = subprocess.run([str(exe), "--request", str(path)], capture_output=True, text=True)
+    path.write_text(json.dumps(req, indent=1), encoding="utf-8")
+    p = subprocess.run([str(exe), "--request", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         return {"fhr": fhr, "error": p.stderr.strip()[-2000:], "rc": p.returncode}
     return json.loads(p.stdout)
@@ -147,14 +147,14 @@ def post(args) -> int:
         if dt is not None:
             cmd += ["--dt", repr(dt)]
         cmd += ["--frames", *map(str, frames)]
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if p.returncode != 0:
             raise SystemExit(f"hiresw: rw_rrfs_upp exit {p.returncode} on the extras: {p.stderr.strip()[-1500:]}")
     exe = products.require()
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(lambda h: _hour(exe, args, product, h, cycle, extras), range(args.hours + 1)))
     log = args.out / f"{product}.receipts.jsonl"
-    log.write_text("".join(json.dumps(r) + "\n" for r in results))
+    log.write_text("".join(json.dumps(r) + "\n" for r in results), encoding="utf-8")
     bad = [r for r in results if "error" in r]
     written = [r for r in results if "error" not in r]
     print(json.dumps({"product": product, "hours_written": len(written), "hours_failed": len(bad),

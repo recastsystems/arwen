@@ -12,6 +12,7 @@ import pytest
 
 from gpuwm.cli import main
 from gpuwm.ingest import start_maps
+from conftest import requires_cupy
 
 
 def _experiment(*domains):
@@ -122,6 +123,7 @@ def test_domain_stops_on_a_file_its_source_cannot_start(tmp_path, capsys):
     assert "CROPTYPE" in capsys.readouterr().err
 
 
+@requires_cupy
 def test_run_of_named_input_files_stops_before_anything_is_staged(tmp_path, capsys, monkeypatch):
     """[case_data]: opt_soil = 2 went into the forecast with soil fields that nothing had filled."""
     from gpuwm import case_data, config as run_config

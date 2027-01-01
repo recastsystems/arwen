@@ -345,6 +345,10 @@ def test_the_cuda_backend_takes_host_workers_for_its_host_steps(monkeypatch):
     # legs set it.  Nothing here constructs a device context.
     monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
 
+    # A count is held to the machine's processors, and a hosted runner has four.
+    from gpuwm.ingest import preparation_workers
+    monkeypatch.setattr(preparation_workers, "cpu_budget", lambda: {"available_cpus": 8})
+    monkeypatch.setattr(preparation_workers, "memory_worker_limit", lambda: None)
     backend = preprocess_backend.CudaPreprocessBackend(host_workers=5)
     native, workers = backend.wps_masked_chain_engine()
     assert workers == 5 and native.masked_stencil_entry

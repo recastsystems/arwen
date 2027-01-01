@@ -315,7 +315,10 @@ def _substepped(rt, fields, dt, n_sub, tcfg, exner, emission, qc_bl, fraction_bl
         out = rt.step(fields, sub_dt, cfg_k, exner=exner, surface_emission=emission,
                       qc_bl=qc_bl, fraction_bl=fraction_bl, **kwargs)
         if total is None:
-            total = out
+            # BREAKAGE PREVENTED: ArWen+'s runtime hands back views of the one array it writes at every call, so the
+            # sum of two calls was twice the second one's rain, snow and graupel.
+            total = {"surface": {name: value.copy() if name in _SUMMED_SURFACE + _MAXED_SURFACE else value
+                                 for name, value in out["surface"].items()}, "column": out["column"]}
             continue
         for key in _SUMMED_SURFACE:
             total["surface"][key] += out["surface"][key]
@@ -599,17 +602,19 @@ def sea_droplets_mask(state, physics_fields):
 def start_radii(state, cfg) -> None:
     """The radii (microns) TEMPO's own effective_radius gives the state as it stands, as a step leaves them: the
     state's droplet number and TEMPO's bounds, 0 where a species is absent.  For the first radiation call, which no
-    step has preceded (gpuwm.core.start_sizes)."""
-    nz, ny, nx = state.p.shape
-    rt = _runtime(cfg, nz)
-    pii = state.scratch((nz, ny, nx), "gfs_rad_exner")
+    step has preceded (gpuwm.core.start_sizes).  Its two fields and the column work live for this call only: kept, they
+    were 1 GiB and two volumes for the whole run."""
+    rt = _runtime(cfg, state.p.shape[0])
+    pii = cp.empty_like(state.p)
     rt.exner(state.p, pii)
-    zero = state.scratch((nz, ny, nx), "gfs_rad_zero")
-    zero.fill(0)
+    zero = cp.zeros_like(state.p)
     fields = {name: zero for name in ("w", "dz", "qr", "qg", "nr", "nwfa", "nifa", "ng", "qb")}
     fields.update({"t": cp.ascontiguousarray(state.total_theta()), "p": state.p, "qv": state.qv, "qc": state.qc,
                    "qi": state.qi, "qs": state.qs, "ni": state.ni, "nc": state.nc})
-    rt.gfs_radii(fields, None, exner=pii, eff_out=(state.effc, state.effi, state.effs))
+    try:
+        rt.gfs_radii(fields, None, exner=pii, eff_out=(state.effc, state.effi, state.effs))
+    finally:
+        rt.drop_radii_work()
 
 
 @_one_caller_per_card

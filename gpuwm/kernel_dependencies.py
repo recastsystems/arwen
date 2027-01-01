@@ -58,7 +58,8 @@ def library_header_files():
     return _LIBRARY_FILES
 
 
-def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=True, source=None):
+def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=True, source=None,
+                              equal_line_ends=False):
     """Conservative binding for header macros, including CCCL dispatch.
 
     Python bytecode (``__pycache__``, ``.pyc``/``.pyo``) is never bound: NVRTC
@@ -92,6 +93,11 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
     substring check over their bytes. In a folder with no library headers the
     result equals the whole-folder binding, so packs built there need no
     rebuild.
+
+    With ``equal_line_ends`` every file is summed as its text reads with CR LF taken for LF. THE BREAKAGE (3.1.4):
+    CuPy 14.2.0's Windows wheel holds 2012 of its 2013 headers with CR LF, the Linux wheel the same ones with LF;
+    every image built over CuPy's headers was refused there (header_tree_mismatch) and a Windows install compiled
+    nearly all of its kernels at the first start. A folder without CR LF has the same digest either way.
     """
     result = []
     roots = include_roots(options)
@@ -104,15 +110,19 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
         key = (resolved_roots, root.resolve())
         if exclude_python_bytecode:
             key = (key, True)
+        if equal_line_ends:
+            key = (key, "equal line ends")
         previous = snapshots.get(key)
         if isinstance(previous, ValueError):
             raise ValueError(str(previous)) from None
         if key not in snapshots:
             try:
-                rows, escaped, states = _tree_rows(root, resolved_roots, exclude_python_bytecode)
+                rows, escaped, states, ends = _tree_rows(root, resolved_roots, exclude_python_bytecode)
             except ValueError as error:
                 snapshots[key] = ValueError(str(error))
                 raise
+            if equal_line_ends:
+                rows, escaped = ([(name, ends.get(name, digest)) for name, digest in part] for part in (rows, escaped))
             from gpuwm.compiler_metadata import _digest
             snapshots[key] = _digest(rows + escaped)
             snapshots[("files", key)] = (root, rows, escaped, states)
@@ -124,13 +134,14 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
         raise ValueError("computed header dependency has no explicit include roots")
     if library_rows:
         _leave_out_unnamed_library_headers(result, library_rows, library, source, snapshots,
-                                           (resolved_roots, exclude_python_bytecode))
+                                           (resolved_roots, exclude_python_bytecode, equal_line_ends))
     return result
 
 
 def _tree_rows(root, resolved_roots, exclude_python_bytecode):
-    """``(rows, escaped, states)`` of one include root: ``(name, sha256)`` of every file in the order of the spelling
-    of its path's parts, the rows of the files its headers name outside the roots, and every file's state.
+    """``(rows, escaped, states, ends)`` of one include root: ``(name, sha256)`` of every file in the order of the
+    spelling of its path's parts, the rows of the files its headers name outside the roots, every file's state, and
+    for each of those files that holds CR LF the sum of its text with LF (:func:`_text_sum`).
 
     The bytes are read when a file is new, changed or gone since they were last read (:mod:`gpuwm.kept_digests`); the
     names and states are asked every time.  A refusal (ValueError) is kept like an answer."""
@@ -153,20 +164,23 @@ def _tree_rows(root, resolved_roots, exclude_python_bytecode):
         if known["refused"] is not None:
             raise ValueError(known["refused"])
         return ([(name, digest) for (name, _state), digest in zip(files, known["sha256"])],
-                [tuple(row) for row in known["escaped"]], states)
+                [tuple(row) for row in known["escaped"]], states, known["line_ends"])
 
     from gpuwm.io import files_ahead
 
     outside, spelled = {}, {}
-    rows, escaped, refused = [], [], None
+    rows, escaped, ends, refused = [], [], {}, None
     try:
         folder, targets = f"{root}/", set()
-        digests, outward = files_ahead.begin([folder + name for name, _state in files], marks=_OUTWARD).sums()
-        for (name, _state), digest, marked in zip(files, digests, outward):
+        digests, marks = files_ahead.begin([folder + name for name, _state in files],
+                                           marks=(*_OUTWARD, b"\r\n")).sums()
+        for (name, _state), digest, marked in zip(files, digests, marks):
             rows.append((name, digest))
-            if marked:
+            if marked >> len(_OUTWARD):
+                ends[name] = _text_sum((root / name).read_bytes(), name, digest)
+            if marked & ((1 << len(_OUTWARD)) - 1):
                 targets.update(_escaping_includes(root / name, (root / name).read_bytes(), resolved_roots, spelled=spelled))
-        escaped = _escaped_closure(targets, root.resolve(), resolved_roots, states=outside, spelled=spelled)
+        escaped = _escaped_closure(targets, root.resolve(), resolved_roots, states=outside, spelled=spelled, ends=ends)
     except ValueError as error:
         refused = str(error)
     now = sorted(kept_digests.tree(root, skip=skip if exclude_python_bytecode else None),
@@ -175,11 +189,18 @@ def _tree_rows(root, resolved_roots, exclude_python_bytecode):
     if now == files and unmoved(outside, spelled):
         kept_digests.put("include-tree", identity, states,
                          dict(sha256=[digest for _, digest in rows], escaped=escaped, refused=refused, outside=outside,
-                              spelled=spelled),
+                              spelled=spelled, line_ends=ends),
                          file_states=[row[1] for row in files] + [before for _, before in outside])
     if refused is not None:
         raise ValueError(refused)
-    return rows, escaped, states
+    return rows, escaped, states, ends
+
+
+def _text_sum(data, name, digest):
+    """The SHA-256 of a header's text with CR LF read as LF; ``data`` must be the bytes ``digest`` was taken of."""
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"header changed while it was read: {name}")
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
 
 #: How a quoted or angled name that can lead outside a folder begins.  A header with none of them names nothing
@@ -232,12 +253,12 @@ def _escaping_includes(path, data, resolved_roots, *, beside=False, spelled=None
     return escapes
 
 
-def _escaped_closure(targets, root, resolved_roots, *, states=None, spelled=None):
+def _escaped_closure(targets, root, resolved_roots, *, states=None, spelled=None, ends=None):
     """Sorted rows ``(<path from root>, sha256 or "absent")`` for the escaped files and the files they include.
 
     Empty for a root whose headers name nothing outside the roots, so every such binding is unchanged.
     ``states`` takes the state of each file as it was before it was read, ``spelled`` what :func:`_escaping_includes`
-    puts there (:mod:`gpuwm.kept_digests`)."""
+    puts there (:mod:`gpuwm.kept_digests`), ``ends`` the sum of the text of each file that holds CR LF."""
     import os
     from gpuwm.kept_digests import path_state
     seen, pending = set(), list(targets)
@@ -253,8 +274,11 @@ def _escaped_closure(targets, root, resolved_roots, *, states=None, spelled=None
                                                spelled=spelled))
     rows = []
     for target in seen:
-        digest = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else "absent"
+        data = target.read_bytes() if target.is_file() else None
+        digest = "absent" if data is None else hashlib.sha256(data).hexdigest()
         rows.append((Path(os.path.relpath(target, root)).as_posix(), digest))
+        if ends is not None and data is not None and b"\r\n" in data:
+            ends[rows[-1][0]] = _text_sum(data, rows[-1][0], digest)
     return sorted(rows)
 
 
@@ -304,7 +328,8 @@ def _leave_out_unnamed_library_headers(result, library_rows, library, source, sn
                 for (name, digest), real in zip(rows, resolved[index]):
                     if real not in mentions:
                         data = (root / name).read_bytes()
-                        if hashlib.sha256(data).hexdigest() != digest:
+                        if digest not in (hashlib.sha256(data).hexdigest(),
+                                          hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()):
                             raise ValueError(f"header changed while it was read: {name}")
                         mentions[real] = frozenset(match.decode() for match in pattern.findall(data))
                         if real not in library:

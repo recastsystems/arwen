@@ -660,7 +660,7 @@ pub fn compute_critical_angle(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfR
     let cosa = f.cosalpha(t)?;
     let h_agl = f.height_agl(t)?;
     let pres_hpa = f.pressure_hpa(t)?;
-    let psfc_hpa: Vec<f64> = f.psfc(t)?.iter().map(|p| p / 100.0).collect();
+    let psfc_hpa: Vec<f64> = f.ground_pressure(t)?.iter().map(|p| p / 100.0).collect();
 
     let nx = f.nx;
     let ny = f.ny;
@@ -711,7 +711,7 @@ pub fn compute_ship(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
     let tc = f.temperature_c(t)?;
     let qv = f.qvapor(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let t2 = f.t2_for_opts(t, opts)?;
     let q2 = f.q2_for_opts(t, opts)?;
     let (nz, nxy) = (f.nz, f.nx * f.ny);
@@ -767,7 +767,7 @@ fn ship_value(mucape: f64, mixing_ratio: f64, lapse_rate: f64, t500: f64, shear6
 pub fn compute_bri(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
     let pres_hpa = f.pressure_hpa(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let u = f.u_destag(t)?;
     let v = f.v_destag(t)?;
     let u10 = f.u10(t)?;

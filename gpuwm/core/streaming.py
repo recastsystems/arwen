@@ -348,6 +348,8 @@ class StreamingOptions:
     #: the control run that has to come out wrong.  No key of ``[tiles]`` and no
     #: option of a command sets it.
     starved_halo: bool = field(default=False, repr=False)
+    #: Derived from the distinct local devices, never a user-facing table entry.
+    stream_cards: int = field(default=1, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.mode not in STREAMING_MODES:
@@ -475,6 +477,9 @@ def tile_pool_scope():
     """Restore the caller's pool limit even when a forecast raises."""
     from gpuwm.core.storm_start import notice_scope
     with ExitStack() as stack, notice_scope():
+        # Preparation, planning and attachment may each need the same
+        # recording. Keep its failure for this forecast, including nests.
+        stack.recording_failures = getattr(_pool_scope.get(), "recording_failures", {})
         token = _pool_scope.set(stack)
         try:
             yield
@@ -485,6 +490,11 @@ def tile_pool_scope():
             raise taken from error
         finally:
             _pool_scope.reset(token)
+
+
+def recording_failures():
+    """The failed suites of this forecast, or None outside a forecast."""
+    return getattr(_pool_scope.get(), "recording_failures", None)
 
 
 #: Card memory that may be missing before a program that shares the card is named for it: single allocations are whole
@@ -814,6 +824,14 @@ class StreamingDecision:
         rates = (self.detail or {}).get("transfer_rates")
         if rates:
             home += f", planned with {rates['h2d_pitch']:.1f} GB/s up and {rates['d2h_pitch']:.1f} GB/s down"
+        host = (self.detail or {}).get("cards_host")
+        if host:
+            home += (f", {self.write_mode} needs {_gib(host['host_bytes'])} of host RAM "
+                     f"({_gib(host['store_bytes'])} store + {_gib(host['arena_bytes'])} {self.write_mode}, "
+                     f"including {_gib(host['writer_bytes'])} for the writer in the total) "
+                     f"against {_gib(host['host_budget_bytes'])}")
+            if self.write_mode == "ring":
+                home += f", two full stores would need {_gib(host['shadow_host_bytes'])} in all"
         if self.detail and self.detail.get("windows_of_last_start"):
             home += "; the windows of this domain's last start, which are as good now"
         if self.detail and self.detail.get("copy_rates_note"):
@@ -1063,12 +1081,14 @@ def admit_resident_road(exp, decision=None, *, machine=None, estimate=None,
     narrowed = False
     if estimate is None:
         estimate = price()
-        if (estimate.peak_envelope_bytes > free
+        # Narrower pieces also where the own width leaves less than the margin every other plan keeps for the
+        # card's other programs: a browser opened later took the memory the last wide piece had counted on.
+        if (estimate.peak_envelope_bytes > free - preflight.EXTERNAL_MARGIN_BYTES
                 and preflight.mynn_width_adjustable(exp)):
             from gpuwm.core.mynn_pbl_scratch import (
                 MYNN_PBL_COLUMN_CHUNK_MINIMUM)
             narrow = price(MYNN_PBL_COLUMN_CHUNK_MINIMUM)
-            if narrow.peak_envelope_bytes <= free:
+            if narrow.peak_envelope_bytes <= free and narrow.peak_envelope_bytes < estimate.peak_envelope_bytes:
                 estimate, narrowed = narrow, True
     if exp is not None:
         estimate = preflight.fit_aerosol_radiation(estimate, exp, free)
@@ -1168,6 +1188,97 @@ def streams_when_the_card_cannot_hold_it(exp, *, machine=None, log=print,
     return exp
 
 
+#: Fewest columns a piece of the radiation is cut to without being asked. The time of a call goes with the number of
+#: pieces, and below this the workspace is a few percent of a deep domain's price.
+LEAST_RADIATION_PIECE = 64
+
+
+def run_starts(exp, *, machine=None, source=None, options=None, door_machine=None, urban_columns=None,
+               forcing_intervals=None, lateral_boundaries=None, boundary_bytes=None) -> bool:
+    """Whether a run door takes ``exp`` on this card, whole or in tiles. Its own questions; nothing is pinned.
+
+    A file that names no road is asked with tiles too (:func:`streams_when_the_card_cannot_hold_it`). Some doors go in
+    tiles by themselves there, the others refuse and say that tiles fit; so all of them get one width. ``options`` is
+    a door's own function of the experiment.
+    """
+    from tilestream.autoplan import CannotPlan
+    from gpuwm.core.resident_admission import ResidentMemoryRefused
+    try:
+        exp = streams_when_the_card_cannot_hold_it(exp, machine=machine, log=lambda _line: None)
+        if machine is None:
+            machine = cold_planning_machine(exp)
+        door = (cold_admission_machine(machine, options=getattr(exp, "tiles", None)) if door_machine is None
+                else door_machine)
+        if len(exp.domains) > 1:
+            decision = cold_tree_streaming_decision(exp, cold_tree_admission_nodes(exp), machine=machine,
+                                                    source=source, urban_columns=urban_columns)
+            if decision is not None:
+                return True
+        else:
+            if options is None:
+                options = options_for_domain(exp.root, getattr(exp, "tiles", None) or OFF)
+            elif callable(options):
+                options = options(exp)
+            estimate = cold_single_domain_admission(exp, machine=machine, options=options, source=source,
+                                                    urban_columns=urban_columns)
+            decision = (cold_single_domain_decision(exp, machine=machine, options=options, estimate=estimate,
+                                                    source=source, boundary_bytes=boundary_bytes)
+                        if options.enabled else None)
+            admit_pinned_road(exp.root.run, options, decision, machine=door)
+        admit_resident_road(exp, decision, machine=door, source=source, urban_columns=urban_columns,
+                            forcing_intervals=forcing_intervals, lateral_boundaries=lateral_boundaries,
+                            pin_width=False)
+    except (CannotPlan, StreamingRefused, ResidentMemoryRefused):
+        return False
+    return True
+
+
+def radiation_pieces_that_run(exp, starts, *, log=print):
+    """``exp``, or where no road takes it, ``exp`` with the widest pieces of its radiation that have one.
+
+    ``starts(exp)`` is the door's own question (:func:`run_starts`). A scheme that takes a fixed number of columns at
+    once holds a workspace that no tile makes smaller. The width is halved until a road is there, because a call takes
+    longer with every step: 200 x 160 x 129 with RRTM on an RTX 5080 took 3.1 s in pieces of 3,125 columns, 8.5 s in
+    1,024 and 18.7 s in 512. The words are the same. A ``column_chunk`` from the file stays what it is.
+
+    THE BREAKAGE: RRTM/Dudhia with 300 levels was refused on 8 and 12 GB cards at every size, 150 x 130 included; its
+    3,125 columns take 6 GB. With ``column_chunk = 512`` in the file the same forecast ran on both.
+    """
+    from dataclasses import replace
+    from gpuwm.core import preflight
+    from gpuwm.core.resident_admission import memory_gate_overridden
+    if (getattr(exp, "column_chunk_by", "config") == "config" or memory_gate_overridden()
+            or getattr(getattr(exp, "devices", None), "enabled", False)
+            or not preflight.radiation_in_pieces(exp)):
+        return exp
+
+    def at(width):
+        return replace(exp, column_chunk=int(width), column_chunk_by="card")
+
+    if starts(exp):                 # on all of the free card too: no run that has a road today gets another one
+        return exp
+
+    def search():
+        """The widest narrower pieces with a road, or 0."""
+        return preflight.recommend_column_chunk(exp, 0, start_chunk=exp.column_chunk // 2, floor=LEAST_RADIATION_PIECE,
+                                                fits=lambda columns: starts(at(columns))) or 0
+    # Narrower pieces are asked with the memory auto keeps back for other programs first (_tiles_in_the_margin).
+    margin = globals().get("_margin_asked")
+    token = None if margin is None else margin.set(False)
+    try:
+        width = search()
+    finally:
+        if token is not None:
+            margin.reset(token)
+    if width == 0 and margin is not None:
+        width = search()
+    if not width:
+        return exp                  # as it is, or refused as before with the figures of the default width
+    if log is not None:
+        log("note: " + preflight.radiation_pieces_words(at(width)))
+    return at(width)
+
+
 def with_tiles_mode(exp, mode, vram_gib=None):
     """``exp`` under ``gpuwm run CONFIG --tiles MODE``: the flag over the file's ``[tiles]``.
 
@@ -1237,8 +1348,9 @@ def fit_resident_mynn_width(exp, price, *, free_bytes: int, what: str) -> int:
     Called once the forecast was admitted at the narrowest width because
     the width the run would walk did not fit (:func:`admit_resident_road`).
     ``price(width)`` is the admission's own estimate at one width; the
-    envelope grows with the width, so the widest fitting width is bisected
-    from the narrowest (admitted) to the run's own (refused), and pinned for
+    envelope grows with the width, so the widest width that leaves
+    ``EXTERNAL_MARGIN_BYTES`` of the card to other programs is bisected
+    from the narrowest (admitted) to the run's own, and pinned for
     this process (:func:`gpuwm.core.mynn_pbl_scratch.pin_mynn_column_chunk`)
     before the build sizes a workspace.  The width changes speed, never a
     byte of output.
@@ -1246,22 +1358,24 @@ def fit_resident_mynn_width(exp, price, *, free_bytes: int, what: str) -> int:
     from gpuwm.core.mynn_pbl_scratch import (
         mynn_rank_chunk_candidates, pin_mynn_column_chunk,
         resolve_mynn_column_chunk)
+    from gpuwm.core.preflight import EXTERNAL_MARGIN_BYTES
     nz = next(int(dc.run.nz) for dc in exp.domains
               if int(getattr(dc.run, "bl_pbl_physics", 0) or 0) == 5)
     own = int(resolve_mynn_column_chunk(nz))
+    room = int(free_bytes) - EXTERNAL_MARGIN_BYTES
     ladder = [width for width in mynn_rank_chunk_candidates(nz)
               if width < own] or [min(mynn_rank_chunk_candidates(nz))]
     lo, hi = 0, len(ladder) - 1
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if price(ladder[mid]).peak_envelope_bytes <= int(free_bytes):
+        if price(ladder[mid]).peak_envelope_bytes <= room:
             lo = mid
         else:
             hi = mid - 1
     width = int(ladder[lo])
     pin_mynn_column_chunk(width)
-    print(f"{what}: MYNN column width {width} columns, the widest that fits "
-          f"the card's {int(free_bytes) / 2**30:.2f} GiB free (the run's own "
+    print(f"{what}: MYNN column width {width} columns, the {'widest' if lo else 'narrowest'}, so that it fits "
+          f"the card's {int(free_bytes) / 2**30:.2f} GiB free with room for other programs (the run's own "
           f"{own} does not); the width changes speed, never bytes",
           flush=True)
     return width
@@ -1339,7 +1453,15 @@ def lone_tiles_price(cfg, options, decision, **pricing):
     exp = getattr(getattr(options, "resident_context", None), "experiment", None)
     with nullcontext() if exp is None else priced_for(exp):
         price = streamed_envelope(cfg, options, decision=decision, **pricing)
-    kept = 0 if price is None else int(decision.resident_bytes or 0) - price.peak_vram_bytes
+    if price is None:
+        return None
+    # Older plans report the combined resident size. A pinned plan can
+    # specify zero explicitly even if that aggregate still includes spare room.
+    detail = getattr(decision, "detail", None) or {}
+    if "pinned_home_bytes" in detail:
+        kept = int(detail["pinned_home_bytes"])
+    else:
+        kept = int(decision.resident_bytes or 0) - price.peak_vram_bytes
     if kept <= 0:
         return price
     terms = dict(price.terms)
@@ -1356,11 +1478,58 @@ def admit_lone_tiles(cfg, options, decision, *, machine, estimate=None, source=N
     (:func:`limit_tile_pool`). The met_em and WRF-input doors did not price a pin, and held the pool to the flat bound alone.
     """
     from gpuwm.tiles_flags import TilesUse
-    admit_pinned_road(cfg, options, decision, machine=machine)
+    admission = admit_pinned_road(cfg, options, decision, machine=machine)
+    if admission is not None and decision.detail.pop("pinned_mynn_walk", False):
+        # Reprice our own choice from the narrow walk on every admission.
+        decision.detail.pop("mynn_columns", None)
     use = TilesUse.of(cfg, options, decision, machine=machine, estimate=estimate, source=source)
+    if (admission is not None and use is not None
+            and ("card_home_bytes" not in decision.detail or "pinned_home_bytes" in decision.detail)
+            and decision.store == "host" and decision.write_mode == "ring"
+            and len(decision.cards) < 2 and int(cfg.mp_physics) == 18):
+        # A geometry pin has no measured budget when the decision is made.
+        # Only here do we know the room left beside the requested buffers.
+        from tilestream import autoplan, card_home
+        old = decision.detail.get("pinned_home_bytes", 0)
+        windows = use.card_bytes - old
+        room = min(admission["budget_bytes"] - admission["need_bytes"],
+                   min(use.limit_bytes or machine.vram_bytes, machine.vram_bytes) - windows)
+        kept = 0
+        if room > 0:
+            full = card_home.price(cfg, tile_specs(cfg, decision), decision.nbuffers,
+                                   geography_bytes=autoplan.busy_fields(cfg)["geography_bytes"])
+            kept = min(room, full.vram_bytes)
+        decision.detail.update(pinned_home_bytes=kept, card_home_bytes=kept)
+        use = use._replace(card_bytes=windows + kept)
+        if (decision.nbuffers == 1 and room - kept >= autoplan.CARD_HOME_MARGIN
+                and not decision.detail.get("mynn_columns") and int(cfg.bl_pbl_physics) == 5):
+            use = _widen_pinned_buffer(cfg, options, decision, admission, use, room - kept,
+                                        machine=machine, estimate=estimate, source=source)
     limit_tile_pool(options, decision, outside_bytes=None if use is None else use.outside_pool_bytes,
                     planned_bytes=None if use is None else use.card_bytes)
     return use
+
+
+def _widen_pinned_buffer(cfg, options, decision, admission, use, left, *, machine, estimate, source):
+    """Give one buffer the planner's full MYNN walk only after paying for its carriers."""
+    from dataclasses import replace
+    from gpuwm.tiles_flags import TilesUse
+    from tilestream import autoplan
+    from tilestream.suite_transfers import suite_for
+
+    if suite_for(cfg) is None:
+        return use
+    processors = getattr(getattr(machine, "device_profile", None), "multiprocessor_count", None)
+    nx, ny = admission["window"]
+    width, _ = autoplan.mynn_walks(cfg, nx * ny, processors or 70, buffers=1)[-1]
+    if width is None:
+        return use
+    trial = replace(decision, detail=dict(decision.detail, mynn_columns=width))
+    wider = TilesUse.of(cfg, options, trial, machine=machine, estimate=estimate, source=source)
+    if wider.card_bytes + autoplan.CARD_HOME_MARGIN > use.card_bytes + left:
+        return use
+    decision.detail.update(mynn_columns=width, pinned_mynn_walk=True)
+    return wider
 
 
 def _on_the_card(row, count=None) -> int:
@@ -1812,24 +1981,82 @@ def cold_single_domain_decision(exp, *, machine=None, cfg=None, options=None,
     return decide(cfg, options, machine=machine, resident_estimate=estimate, boundary_bytes=boundary_bytes)
 
 
-def decide_over_cards(exp, table, cards, *, machine, reason: str, cfg=None):
-    """The tiling ONE domain streams over its ``[devices]`` cards with.
+def _admit_cards_host(cfg, options, decision, machine, *, boundary_bytes=None, restart_bytes=0):
+    """Check the *actual* final layout, including a pin and a cut made for more cards.
 
-    Each card sweeps its share of one tile plan from one pinned host store
-    and writes its interiors into a second, shadow store
-    (:mod:`tilestream.cards`); so the plan is the one a single card of this
-    kind would stream, under ``write_mode = "shadow"`` so the host price
-    holds both stores, cut finer when it has fewer tiles than two a card.
-    ``table`` is the ``[tiles]`` table the split set aside
-    (:func:`gpuwm.core.devices.tiles_set_aside`) and ``machine`` the card
-    with the least room.  One distinct card streams the domain alone, in the
-    table's own write mode.  The run door and the memory gates before the
-    download ask here, so they cannot answer differently.
+    A one-card prefetch can skip saving a different set of bands. The workers
+    publish one shared arena in their own order, with private upload slots.
+    The writer needs working space even when it borrows the store's fields.
+    Its optional history and checkpoint copies take only spare memory.
+    """
+    from math import ceil
+    from tilestream import autoplan
+    from tilestream.hostroom import history_copy_bytes, store_work
+
+    machine = _store_machine(machine, options)
+    detail = decision.detail
+    store, arena = map(ceil, _store_and_arena_bytes(cfg, decision))
+    count = len(decision.cards)
+    if count > 1 and decision.write_mode == "ring":
+        arena, slots = autoplan.cards_host_arena(cfg, tile_specs(cfg, decision), count, decision.nbuffers, store)
+        detail["host_ring_bytes"] = arena
+        if cfg.specified:
+            detail.update(edge_data=edge_store.SENT, forcing_bank_bytes=0,
+                          forcing_host_bank_bytes=0, forcing_upload_bytes=slots)
+    elif decision.write_mode == "shadow":
+        arena = store
+    uploads = _forcing_host_bytes(decision)
+    detail["host_claim_bytes"] = store + arena + uploads
+    tables = _boundary_series_host_bytes(cfg) if boundary_bytes is None else int(boundary_bytes)
+    work = store_work(cfg, native=True)
+    room = machine.phase_room
+    # An absolute limit includes the process and setup. A live reading
+    # already excludes both and, on a chained forecast, the producer.
+    live = room is not None and machine.probe_device is not None
+    setup = work.process_bytes + work.setup_bytes
+    budget = room.budget_bytes if room is not None else machine.host_budget_bytes
+    if options.host_budget_bytes is not None:
+        budget = min(budget, int(options.host_budget_bytes) - (setup if live else 0))
+    budget = max(0, budget)
+
+    def peak(extra):
+        return work.peak(store=store, arena=extra, tables=tables,
+                         build=0, restart=restart_bytes, live=live)
+
+    need = peak(arena + uploads)
+    copies = history_copy_bytes(cfg) + (store if getattr(cfg, "restart_interval_s", 0) else 0)
+    report = dict(store_bytes=store, arena_bytes=arena, upload_bytes=uploads,
+                  boundary_bytes=tables, setup_bytes=0 if live else setup,
+                  writer_bytes=work.frame_bytes + work.staging_bytes,
+                  file_copy_bytes=min(copies, max(0, budget - need)),
+                  host_bytes=need, host_budget_bytes=budget, shadow_host_bytes=peak(store),
+                  total_host_bytes=need + (setup if live else 0), restart_bytes=int(restart_bytes),
+                  pin_budget_bytes=machine.pinned_budget_bytes,
+                  store_budget_bytes=max(0, budget - (need - store)))
+    detail["cards_host"] = report
+    if not machine.pageable_store and detail["host_claim_bytes"] > machine.pinned_budget_bytes:
+        raise autoplan.CannotPlan(
+            f"{decision.write_mode} needs {_gib(detail['host_claim_bytes'])} of pinned host RAM "
+            f"against {_gib(machine.pinned_budget_bytes)} available", "host", report)
+    if need > budget:
+        raise autoplan.CannotPlan(
+            f"{decision.write_mode} needs {_gib(need)} of host RAM, including {_gib(store)} for the store, "
+            f"{_gib(arena)} for the {decision.write_mode} and {_gib(report['writer_bytes'])} for the writer, "
+            f"against a {_gib(budget)} budget", "host", report)
+
+
+def decide_over_cards(exp, table, cards, *, machine, reason: str, cfg=None,
+                      boundary_bytes=None, restart_bytes=0):
+    """The shared plan used before download and again on the live cards.
+
+    Use the ordinary ring where possible. A requested shadow or a scheme
+    needing a full snapshot still pays for two complete stores. Both roads
+    reserve the writer's working space after fitting the final tile shape.
     """
     from dataclasses import replace
     from gpuwm.core.devices import DEVICES_OFF, DevicesRefused
     from tilestream.autoplan import MAX_REDUNDANCY
-    from tilestream.cards import refuse_unsupported
+    from tilestream.cards import can_ring, refuse_unsupported
 
     if getattr(exp.devices, "hosts", None):
         raise DevicesRefused(
@@ -1852,15 +2079,14 @@ def decide_over_cards(exp, table, cards, *, machine, reason: str, cfg=None):
                       # The overlap limit of an automatic choice stays with it.
                       max_redundancy=(MAX_REDUNDANCY if table.mode != "on" and table.max_redundancy is None
                                       else table.max_redundancy),
-                      write_mode="shadow" if len(cards) > 1 else table.write_mode))
-    options = options_for_domain(single.root, single.tiles)
+                      write_mode="shadow" if len(cards) > 1 and not can_ring(cfg) else table.write_mode))
+    options = replace(options_for_domain(single.root, single.tiles), stream_cards=len(cards))
     # An adaptive clock's halo is priced at the largest map factor of the
     # grid, as every other tiled road prices it.  At a unit factor the live
     # step asked for more substeps than the halo holds, and the run stopped
     # where the clock had grown to them.
     (node,) = configured_acoustic_state(single, _config_tree_nodes(single.domains))
     options = _options_with_map_factor(options, getattr(node, "state", None), cfg)
-    # Machine.detect receives the declared host size directly at launch.
     # A review starts with planner_machine's sample of the reviewing host.
     # Discard that sample for a declared target in both planning passes.
     # Preserve live device probes and independent limits on a shared host.
@@ -1870,11 +2096,15 @@ def decide_over_cards(exp, table, cards, *, machine, reason: str, cfg=None):
         machine = replace(machine, host_bytes=int(options.host_budget_bytes),
                           host_source="explicit", host_available_bytes=None,
                           host_probe=None, host_room=None, pin_ceiling_bytes=None)
-    decision = decide(cfg, options, machine=machine)
+    decision = decide(cfg, options, machine=machine, boundary_bytes=boundary_bytes)
     if not decision.stream:
         raise DevicesRefused(f"{reason}, but the tile planner chose no tiling: "
                              f"{decision.reason}")
-    admit_pinned_road(cfg, options, decision, machine=machine)
+    pinned = admit_pinned_road(cfg, options, decision, machine=machine)
+    if pinned is not None:
+        # A forced layout without a VRAM cap was priced only at this
+        # point. Publish the same price on the gate and on the run.
+        decision = replace(decision, resident_bytes=pinned["need_bytes"], budget_bytes=pinned["budget_bytes"])
     tile_nx, tile_ny = int(decision.tile_nx), int(decision.tile_ny)
     ntiles, redundancy = decision.ntiles, decision.redundancy
     if ntiles is None:
@@ -1894,9 +2124,19 @@ def decide_over_cards(exp, table, cards, *, machine, reason: str, cfg=None):
             f"{reason}, but this {int(cfg.nx)}x{int(cfg.ny)} grid cuts into "
             f"{ntiles} tiles for {len(cards)} cards; use fewer cards"
             + ("" if options.tile_nx is None else " or pin a smaller tile"))
-    return replace(decision, tile_nx=tile_nx, tile_ny=tile_ny, ntiles=ntiles,
-                   redundancy=redundancy, reason=reason,
-                   cards=cards if len(cards) > 1 else ())
+    if decision.detail.get("balanced_window") and (tile_nx, tile_ny) != (decision.tile_nx, decision.tile_ny):
+        from tilestream.spec import aligned_window_x, balanced_window
+        horizontal = aligned_window_x if decision.detail.get("align_writeback") else balanced_window
+        window = (horizontal(cfg.nx, -(-cfg.nx // tile_nx), decision.halo),
+                  balanced_window(cfg.ny, -(-cfg.ny // tile_ny), decision.halo))
+        decision.detail["balanced_window"] = window
+        redundancy = ntiles * window[0] * window[1] / (cfg.nx * cfg.ny)
+    decision = replace(decision, tile_nx=tile_nx, tile_ny=tile_ny, ntiles=ntiles,
+                       redundancy=redundancy, reason=reason,
+                       cards=cards if len(cards) > 1 else ())
+    _admit_cards_host(cfg, options, decision, machine, boundary_bytes=boundary_bytes,
+                      restart_bytes=restart_bytes)
+    return decision
 
 
 def _redundancy_limit_kwargs(options) -> dict:
@@ -2307,7 +2547,7 @@ def _largest_tile_that_fits(cfg, fp, *, nbuffers, budget, halo):
     periodic_x, periodic_y = _periodic_axes(cfg)
     best = autoplan._best_tile(int(cfg.nx), int(cfg.ny), int(cfg.nz),
                                int(halo), cells, periodic_x, periodic_y, True,
-                               True, band=autoplan.edge_band(cfg))
+                               True, band=autoplan.edge_band(cfg, halo))
     if best is None or best.get("ragged_only"):
         return None
     return int(best["tile_nx"]), int(best["tile_ny"])
@@ -2320,6 +2560,12 @@ def _thompson_host_windows(cfg, options):
         return False
     from tilestream.physics_inventory import _standalone_mynn
     return _standalone_mynn(cfg)
+
+
+def _strip_band(cfg, halo) -> int:
+    """The band :func:`_pinned_strip` keeps its seams out of: the planner's, and never none."""
+    from tilestream.spec import edge_band
+    return max(1, int(cfg.relax_zone), int(cfg.spec_zone), edge_band(cfg, halo))
 
 
 def _pinned_strip(cfg, options, halo):
@@ -2349,7 +2595,7 @@ def _pinned_strip(cfg, options, halo):
         raise StreamingRefused(
             f"[tiles] {options.tile_nx} x {options.tile_ny} holds the whole child, and tiles must split at least one axis "
             'of it: write a smaller tile_nx or tile_ny, or run it whole ([tiles] mode = "off", or --tiles off).')
-    band = max(1, int(cfg.relax_zone), int(cfg.spec_zone))
+    band = _strip_band(cfg, halo)
     window = []
     for span, tile in ((int(cfg.nx), int(options.tile_nx)), (int(cfg.ny), int(options.tile_ny))):
         count = -(-span // tile)
@@ -2419,8 +2665,8 @@ def _seated_pins(cfg, options, asked, halo):
         if len(split) != 1:
             raise
         name, = split
-        return {**runs, name: _rows_that_hold(spans[name], runs[name], halo, max(1, int(cfg.relax_zone), int(cfg.spec_zone)))}
-    band = edge_band(cfg)
+        return {**runs, name: _rows_that_hold(spans[name], runs[name], halo, _strip_band(cfg, halo))}
+    band = edge_band(cfg, halo)
     for name in split:
         if not _seams_hold(spans[name], runs[name], halo, band):
             most = min(runs[name], spans[name] - 2 * halo)
@@ -2702,10 +2948,13 @@ def root_host_need(cfg, options, machine, boundary_bytes=None):
     ``boundary_bytes`` is that series, for the source and the number of intervals the caller knows.
     """
     tables = _boundary_series_host_bytes(cfg) if boundary_bytes is None else int(boundary_bytes)
-    if getattr(machine, "phase_room", None) is None or not getattr(machine, "pageable_store", False):
+    physical = getattr(machine, "phase_room", None)
+    if ((physical is None and getattr(options, "stream_cards", 1) == 1)
+            or not getattr(machine, "pageable_store", False)):
         return lambda store, arena: store + arena + tables
     from tilestream.hostroom import store_work
-    work, live = store_work(cfg, native=not options.snapshot_released), getattr(machine, "probe_device", None) is not None
+    work = store_work(cfg, native=not options.snapshot_released)
+    live = physical is not None and getattr(machine, "probe_device", None) is not None
     return lambda store, arena: work.peak(store=store, arena=arena, build=0, tables=tables, live=live)
 
 
@@ -3002,23 +3251,30 @@ CLEARLY_LESS_WORK = 0.92
 def _larger_in_the_margin(cfg, options, decision, machine, asked) -> StreamingDecision:
     """``decision``, or the tiles on all of the free card where the usual share has room for very small ones only.
 
-    THE BREAKAGE: the balanced windows, whose time is estimated, end at 32 (autoplan._window_shapes).  Where the usual
-    share holds none of them, the general search still finds tiles down to 4 times the necessary work, and all of the
-    card was asked only where that found nothing either.  So a little MORE free memory made a run slower: 500 x 500 x
+    THE BREAKAGE: where the usual share holds no 32 windows (autoplan.WINDOWS), a search still finds tiles down to 4 times
+    the necessary work, and all of the card was asked only where that found nothing either.  So a little MORE free memory made a run slower: 500 x 500 x
     129 with YSU and RRTM ran in 48 tiles with 7,500 MiB free on an 8 GB card and in 144 with 7,750, each step 1.6
     times the work, though all of the card holds 30.
     """
     if (not decision.stream or decision.store != "host" or not decision.redundancy
-            or "predicted_ms" in decision.detail or not _margin_open(cfg, options, machine, asked)):
+            or not _margin_open(cfg, options, machine, asked)):
         return decision
     from dataclasses import replace
+    now = decision.detail.get("predicted_ms")
+    if now and not decision.detail.get("more_windows_needed"):
+        return decision
     found = _on_all_of_the_card(cfg, options, machine, asked)
-    if found is None or not found.redundancy or found.redundancy > CLEARLY_LESS_WORK * decision.redundancy:
+    if found is None or not found.redundancy:
+        return decision
+    # Their expected times where both have one: two buffers take less time for more cells.
+    then = found.detail.get("predicted_ms")
+    of_it = then / now if now and then else found.redundancy / decision.redundancy
+    if of_it > CLEARLY_LESS_WORK:
         return decision
     return replace(found, reason=(
         f"the share of the card the automatic choice plans with has room for {decision.ntiles:,} small tiles; on all of "
         f"the {_gib(found.detail['margin_budget_bytes'])} that are free it takes {found.ntiles:,}, which is "
-        f"{1 - found.redundancy / decision.redundancy:.0%} less work, so the run takes what is kept back for other "
+        f"{1 - of_it:.0%} less {'time a step' if now and then else 'work'}, so the run takes what is kept back for other "
         f"programs. {_MARGIN_RISK}"))
 
 
@@ -7003,7 +7259,8 @@ def window_boundaries(bnd, spec, *, seam: str = "zeros", snapshot=None):
                               snapshot=snapshot)
               for iv in bnd.intervals),
         bnd.spec_bdy_width, bnd.spec_zone, bnd.relax_zone,
-        seam_sides=seam_sides, domain_shape=(int(spec.ny), int(spec.nx)))
+        seam_sides=seam_sides, domain_shape=(int(spec.ny), int(spec.nx)),
+        advected_condensate=getattr(bnd, "advected_condensate", frozenset()))
 
 
 class _WindowedIntervals(Sequence):
@@ -7148,7 +7405,8 @@ class TileBoundaryTables(Sequence):
             tile = _tile_lateral_boundaries_type()(
                 _WindowedIntervals(bnd, spec, seam=self._seam, snapshot=self._snapshot),
                 bnd.spec_bdy_width, bnd.spec_zone, bnd.relax_zone,
-                seam_sides=self._seam_sides[position], domain_shape=(int(spec.ny), int(spec.nx)))
+                seam_sides=self._seam_sides[position], domain_shape=(int(spec.ny), int(spec.nx)),
+                advected_condensate=getattr(bnd, "advected_condensate", frozenset()))
             self._held[position] = tile
         return tile
 
@@ -7816,6 +8074,10 @@ def _tile_forcing_mode(cfg, decision, count):
             or ENABLED or not regional_speed.fast_defaults_active()
             or regional_speed._adjoint_attached()):
         return None
+    if getattr(decision, "cards", ()):
+        # A device bank built here would be a pointer on the first card.
+        # Each worker uploads the edges to its own tile's packed slot.
+        return edge_store.SENT
     # A cache the plan did not price has no room of its own under a limit.
     unpriced = not getattr(_pool_scope.get(), "tile_pool_held", False)
     detail = decision.detail or {}
@@ -7872,15 +8134,19 @@ def _tile_forcing_host_bank(tables, limit):
         return None
 
 
+def _domain_forcing_words(tables):
+    return sum(array.size for field in tables.domain.intervals[0].fields.values()
+               for side in ("west", "east", "south", "north")
+               for _, array in getattr(field, side).array_items())
+
+
 def _tile_forcing_bank(tables, way=edge_store.WINDOWS):
     """The edge data each window reads on the card, one entry a window, or None without room for them."""
     import cupy as cp
 
     try:
         whole = way == edge_store.DOMAIN
-        sizes = ([sum(array.size for field in tables.domain.intervals[0].fields.values()
-                      for side in ("west", "east", "south", "north") for _, array in getattr(field, side).array_items())]
-                 if whole else _tile_forcing_sizes(tables))
+        sizes = [_domain_forcing_words(tables)] if whole else _tile_forcing_sizes(tables)
         size = edge_store.whole_blocks(4 * sum(sizes))
         if cp.cuda.runtime.memGetInfo()[0] < 2 * size + 512 * 1024 * 1024:
             return None
@@ -7918,7 +8184,7 @@ def host_duplex_enabled(cfg, decision, *, custom_hook=False):
 
     return (not custom_hook and decision.stream and decision.store == "host"
             and decision.write_mode == "ring" and decision.nbuffers == 2
-            and (decision.ntiles or 0) >= 2 and not getattr(decision, "cards", ())
+            and (decision.ntiles or 0) >= 2
             and not ENABLED and regional_speed.fast_defaults_active()
             and not regional_speed._adjoint_attached())
 
@@ -8257,10 +8523,10 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
             or (standalone_store and (decision.store == "host" or device_window)
                      and decision.write_mode == "ring" and _physics._standalone_mynn(steps_as))):
         inventory_fn = _physics.StepInventory(inventory_fn)
-        if decision.store == "host":
+        if decision.store == "host" and not getattr(decision, "cards", ()):
             tile_geography = _tile_geography_source(geography, decision)
     elif (standalone_store and state is None and template is not None
-          and tile_hook is None and not getattr(decision, "cards", ())
+          and tile_hook is None
           and decision.store == "host" and decision.write_mode == "ring"):
         # Keep the loader's complete inventory. Only the ordinary sweep
         # of a store-direct root can select fewer copy destinations.
@@ -8268,10 +8534,13 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         from tilestream.thompson_transfers import RootInventory, eligible
         if eligible(cfg):
             inventory_fn = RootInventory(inventory_fn)
-        elif suite_for(cfg) is not None:
+        elif suite_for(cfg, cards=getattr(decision, "cards", ())) is not None:
             inventory_fn = SuiteInventory(inventory_fn)
     if (not isinstance(inventory_fn, _physics.StepInventory) and not every_field and decision.store == "host"
-            and decision.write_mode == "ring" and not getattr(decision, "cards", ())
+            and decision.write_mode == "ring"
+            and (not getattr(decision, "cards", ()) or
+                 (standalone_store and state is None and template is not None and tile_hook is None
+                  and ocean is None and not follows_points(cfg) and not reads_beyond_the_land_surface(cfg)))
             and (cfg.mp_physics or getattr(cfg, 'bl_pbl_physics', 0) or getattr(cfg, 'ra_physics', 0))):
         # Every other suite: the lists recorded for it, or every field.
         import sys
@@ -8288,6 +8557,12 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
                     row, why = step_record.make(cfg, decision.budget_bytes)
             else:
                 why = reason if why == reason else f"{reason}; {why}"
+        if row is not None and getattr(decision, "cards", ()):
+            # A list recorded for one CUDA generation may omit words read
+            # by a different implementation of the same physics.
+            from tilestream.step_record import serves_cards
+            if not serves_cards(row, cfg, decision.cards):
+                row, why = None, "the recorded transfers do not cover every selected card"
         if row is None:
             print(f"tiles: d{int(getattr(cfg, 'grid_id', 1)):02d} moves every field each step ({why})",
                   file=sys.stderr, flush=True)
@@ -8337,6 +8612,7 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
     from gpuwm.core.column_lanes import release_workspaces
     release_workspaces()
     bank = None
+    reserved = 0
     if boundary_tables is not None:
         # ``domain_state=state``: the hook carries the domain's Davies clock
         # binding onto every buffer it converts (task #219; the docstring on
@@ -8362,8 +8638,20 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         if (not device_windows and isinstance(boundary_tables, TileBoundaryTables)
                 and boundary_tables._seam == "zeros"):
             forcing_mode = _tile_forcing_mode(cfg, decision, len(boundary_tables))
+            if (forcing_mode == edge_store.SENT and not getattr(decision, "cards", ())
+                    and decision.detail.get("pinned_home_bytes")):
+                # A fixed layout can spend part of its spare room on one
+                # interval shared by all windows. Count the actual tables,
+                # including any rational coefficients, before allocating.
+                from tilestream.card_home import room_for
+                size = edge_store.whole_blocks(4 * _domain_forcing_words(boundary_tables))
+                if size <= room_for(cfg, decision):
+                    forcing_mode = edge_store.DOMAIN
+                    reserved = size
             if forcing_mode not in (None, edge_store.SENT):
                 bank = _tile_forcing_bank(boundary_tables, forcing_mode)
+                if bank is None:
+                    reserved = 0
             if forcing_mode and bank is None:
                 host_bank = _tile_forcing_host_bank(
                     boundary_tables, (decision.detail or {}).get("forcing_host_bank_bytes"))
@@ -8410,7 +8698,9 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         spotting_owner.bind(tuple(s for s in (state,template) if s is not None))
     tile_state_factory = _walking_mynn_at(tile_state_factory, decision.detail.get("mynn_columns"))
     tile_state_factory = _cumulus_in_block(tile_state_factory, decision.detail.get("gf_blocks"))
+    cards = tuple(int(d) for d in (getattr(decision, "cards", ()) or ()))
     _shared_ws = None
+    workspace_factory = None
     _run_factory = tile_state_factory
     if (_host_duplex and getattr(tile_state_factory, "_supports_shared", False)):
         from tilestream import (
@@ -8435,22 +8725,28 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
             _sh_tcfg = _sh_harness.tile_config(cfg, _sh_specs[0].cnx, _sh_specs[0].cny)
             from gpuwm.core.mynn_pbl_scratch import mynn_pricing_rank_chunk
             _walk = decision.detail.get("mynn_columns")
-            with mynn_pricing_rank_chunk(int(_walk)) if _walk else nullcontext():
-                _shared_ws = _sh_ws.build(
-                    _sh_tcfg, scratch=True, dycore=True, rrtmgp=False,
-                    tile_buffer=True, lazy_scratch=True)
-            _run_factory = lambda tc, _f=tile_state_factory, _s=_shared_ws: _f(tc, shared=_s)
-    cards = tuple(int(d) for d in (getattr(decision, "cards", ()) or ()))
+
+            def workspace_factory():
+                # A workspace is shared between buffers on ONE card. Never
+                # pass card zero's allocations to another device's kernels.
+                with mynn_pricing_rank_chunk(int(_walk)) if _walk else nullcontext():
+                    return _sh_ws.build(
+                        _sh_tcfg, scratch=True, dycore=True, rrtmgp=False,
+                        tile_buffer=True, lazy_scratch=True)
+
+            if len(cards) < 2:
+                _shared_ws = workspace_factory()
+                _run_factory = lambda tc, _f=tile_state_factory, _s=_shared_ws: _f(tc, shared=_s)
     rivers = None if owners is None else _domain_rivers(cfg, store, state, template)
     if rivers is not None:
         from gpuwm.hydro.windows import placing
         tile_hook = placing(tile_hook)
-    card_home = ()
+    card_home = sparse_home = ()
     if (decision.detail.get("card_home_bytes") and standalone_store and state is None and template is not None
             and len(cards) < 2 and decision.store == "host" and decision.write_mode == "ring"):
         # The plan found room beside the windows for a home of the busiest carriers (tilestream.card_home).
         from tilestream.card_home import names_for
-        card_home = names_for(store, geography, cfg, decision)
+        card_home, sparse_home = names_for(store, geography, cfg, decision, split=True, reserved=reserved)
     if len(cards) > 1:
         # ONE DOMAIN OVER SEVERAL CARDS: each card sweeps its share of the
         # same tile plan from this store (tilestream.cards).  The same hooks
@@ -8470,6 +8766,8 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         run = CardsTiledRun(
             store, cfg, int(decision.tile_nx), int(decision.tile_ny),
             int(decision.halo), int(decision.nbuffers), devices=cards,
+            write_mode=decision.write_mode, host_duplex=_host_duplex,
+            workspace_factory=workspace_factory,
             align_writeback=bool(decision.detail.get("align_writeback")),
             balance_edges=bool(decision.detail.get("balanced_window")),
             tile_state_factory=tile_state_factory, periodic_x=px,
@@ -8505,7 +8803,8 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
             post_step_hook=refl_handoff_hook(dry_history_temperature=True),
             wind_farm=wind_farm_domain(owners), ocean=ocean,
             global_keys=global_keys(store), host_duplex=_host_duplex,
-            shared=_shared_ws, **({"card_home": card_home} if card_home else {}))
+            shared=_shared_ws, **({"card_home": card_home} if card_home else {}),
+            **({"sparse_home": sparse_home} if sparse_home else {}))
     if rivers is not None:
         from gpuwm.hydro.windows import bind as bind_rivers
         bind_rivers(rivers, run.tiles)
@@ -8521,7 +8820,7 @@ def attach(state, cfg, decision: StreamingDecision, *, tile_state_factory,
         run._card._on_return = _fields_given_back(cfg, decision)
     # Only the standalone child loop supplies a rollback record and
     # drains it on every exit. Other drivers retain their sweep barrier.
-    if _host_duplex:
+    if _host_duplex and len(cards) < 2:
         run._defer_check = False
         run._may_gather_ahead = smoke_ledger is None and spotting_owner is None
     if bank is not None:
@@ -9948,11 +10247,13 @@ def ranked_halo(cfg, *, max_map_factor=1.0, stage_exchange=True) -> int:
 
 def ranked_specs(cfg, options, *, halo):
     from tilestream.multigpu import plan_split
+    from tilestream.spec import outflow_rows
     gy, gx = options.resolved_grid(cfg.nx, cfg.ny)
     px, py = _periodic_axes(cfg)
     return plan_split(cfg.nx, cfg.ny, halo, gx=gx, gy=gy,
                       periodic_x=px, periodic_y=py,
-                      shares=getattr(options, "shares", None))
+                      shares=getattr(options, "shares", None),
+                      edge_rows=(outflow_rows(cfg, cfg.nx), outflow_rows(cfg, cfg.ny)))
 
 
 def ranked_decision(cfg, options, *, max_map_factor=1.0, stage_exchange=True):
@@ -11181,7 +11482,7 @@ def _inbound_stream_tiling(node, options=None) -> tuple[int, int] | None:
     # tile's interior, widened by its halo, may reach the relaxation zone
     # of an edge its window does not reach (spec.edge_band_unowned), or
     # the window priced here is one the planner then refuses.
-    band = autoplan.edge_band(cfg)
+    band = autoplan.edge_band(cfg, halo)
     best = None
     for tile_nx in autoplan.tile_candidates(nx):
         window_nx = tile_nx + 2 * halo
@@ -11335,7 +11636,7 @@ def _minimum_claim_bytes(node, claim_budget: int, options=None, *,
     # its smallest window is wider than a one-cell tile's; an unforced
     # domain keeps the one-cell window.  Never above the resident price: a
     # domain with no legal tiling at all has only the resident road.
-    band = autoplan.edge_band(cfg)
+    band = autoplan.edge_band(cfg, halo)
     wnx = autoplan._smallest_legal_tile(
         int(cfg.nx), halo, autoplan.is_periodic_x(cfg), band) + 2 * halo
     wny = autoplan._smallest_legal_tile(
@@ -13459,7 +13760,9 @@ def tiles_in_plain_words(decisions: dict | None, use=None) -> str | None:
         size = ("" if None in (d.tile_nx, d.tile_ny) else
                 f" of {int(d.tile_nx)} x {int(d.tile_ny)} cells")
         named.append(f"d{gid:02d} runs in {count}{size}")
-    text = ", ".join(named) + ", one after another" + ("" if use is None else use.words())
+    cards = len(getattr(tiled[0][1], "cards", ()) or ()) if len(tiled) == 1 else 0
+    order = f", shared by {cards} cards" if cards > 1 else ", one after another"
+    text = ", ".join(named) + order + ("" if use is None else use.words())
     risk = "" if not any((d.detail or {}).get("margin_budget_bytes") for _, d in tiled) else (
         f" The run takes all of the free card, also what is kept back for other programs. {_MARGIN_RISK}.")
     from tilestream.autoplan import MAX_REDUNDANCY
@@ -13499,6 +13802,8 @@ def tiles_in_plain_words(decisions: dict | None, use=None) -> str | None:
         whole = "it" if len(decisions) == 1 else "the run"
         text += (f", because {whole} needs {_gib(need[0])} in one piece and "
                  f"the card has {_gib(need[1])} for it")
+    if cards > 1:
+        return text + ". Each card reads its own tiles from the shared store in system memory." + risk
     text += ". Same forecast, slower steps. "
     kept = {gid: d.store for gid, d in tiled}
     on_card = [f"d{gid:02d}" for gid, store in kept.items()
@@ -14088,12 +14393,29 @@ def is_streaming(stepper) -> bool:
     return isinstance(stepper, StreamedDomain)
 
 
-def _stability_flags(record):
-    """The two refusals of the eight-word stability record as one word on the card."""
+@functools.lru_cache(maxsize=1)
+def _stability_flag_kernel():
     import cupy as cp
 
-    return (cp.logical_not(cp.isfinite(record[:3]).all()).astype(cp.uint32)
-            | (cp.logical_not(cp.isfinite(record[5])).astype(cp.uint32) << 1)).reshape(1)
+    # The record is eight f32 words. Test exponent bits so fast math
+    # cannot assume finite inputs or flush away a diagnostic.
+    return cp.ElementwiseKernel(
+        "raw uint32 words", "uint32 flags",
+        """
+        const unsigned int exp_mask = 0x7f800000u;
+        const bool bad_state = (words[0] & exp_mask) == exp_mask ||
+                               (words[1] & exp_mask) == exp_mask ||
+                               (words[2] & exp_mask) == exp_mask;
+        const bool bad_cfl = (words[5] & exp_mask) == exp_mask;
+        flags = (bad_state ? 1u : 0u) | (bad_cfl ? 2u : 0u);
+        """, "gpuwm_stability_flags")
+
+
+def _stability_flags(record):
+    """Fold the state and vertical Courant refusals in one device launch."""
+    import cupy as cp
+
+    return _stability_flag_kernel()(record.view(cp.uint32), size=1)
 
 
 def defer_step_health(stepper, state, cfg, *, boundary_width: int,

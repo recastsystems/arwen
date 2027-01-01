@@ -82,13 +82,33 @@ def _ending():
 
 
 def _say(key, text):
-    if key not in _SAID:
+    with _NOTICE_LOCK:
+        if key in _SAID:
+            return
         _SAID.add(key)
-        _notice(text)
+    _notice(text)
 
 
 #: The lines of a download, by a part of each.
 _DOWNLOAD_LINES = ("fetching the ready-made GPU kernels", "fetched kernel images for", "could not be fetched")
+COMPILE_PREFIX = "Compiling GPU code for "
+
+
+def announce_compile(levels):
+    count = ", ".join(map(str, levels))
+    text = f"{COMPILE_PREFIX}{count} levels. This can take 1-3 minutes."
+    _say(("compile", text), text)
+
+
+def compile_line(line):
+    return line.startswith("gpuwm: " + COMPILE_PREFIX)
+
+
+def relay_compile(line):
+    """The background warm-up and the forecast can both report the same work."""
+    if compile_line(line):
+        text = line.removeprefix("gpuwm: ").rstrip()
+        _say(("compile", text), text)
 
 
 def relay_download(process, log) -> None:
@@ -104,6 +124,7 @@ def relay_download(process, log) -> None:
                     ended = process.poll() is not None
                     *lines, rest = (rest + text.read()).split("\n")
                     for line in lines:
+                        relay_compile(line)
                         if line.startswith("gpuwm: ") and any(part in line for part in _DOWNLOAD_LINES):
                             _notice(line.removeprefix("gpuwm: "))
                     if ended:

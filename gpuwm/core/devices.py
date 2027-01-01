@@ -824,6 +824,21 @@ def _widest_slab_columns(run, cards):
     return int(run.nx) * int(run.ny) / cards
 
 
+def _edge_part_too_narrow(exp) -> str:
+    """Why the outer grid cannot be cut over the cards of ``exp`` at its edges, "" where it can: no matter of memory."""
+    if not exp.devices.enabled:
+        return ""
+    from gpuwm.core.streaming import ranked_halo, ranked_specs
+    from tilestream.multigpu import EdgePartTooNarrow
+    try:
+        ranked_specs(exp.root.run, exp.devices, halo=ranked_halo(exp.root.run))
+    except EdgePartTooNarrow as error:
+        return error.why
+    except (ValueError, RuntimeError):            # another reason, named where the split is asked for
+        pass
+    return ""
+
+
 def step_estimates(exp, count=None):
     """``{cards: milliseconds}``: one step of the outer grid on 1 to ``count`` cards, every grid split.
 
@@ -889,23 +904,25 @@ def choose_cards(exp, *, fits=None, log=print):
         whole = False
     except DevicesRefused:
         whole = True
-    if not whole and (memory_gate_overridden() or fits(exp)):
+    edge = "" if whole else _edge_part_too_narrow(exp)
+    if not whole and not edge and (memory_gate_overridden() or fits(exp)):
         log(f"[devices] this run goes over {given}, one part of the domain on each: {speed}.")
         return exp
     if whole and not may_run_on_one_card(exp, options):
         return exp                                # refused by name (refuse_split_readers)
     why = ("its nudging keeps the analyses of a grid on one machine" if whole
-           else f"its parts do not fit on {given}")
+           else edge or f"its parts do not fit on {given}")
     for cards in [1] if whole else sorted(range(1, count), key=lambda n: (times[n], n)):
         fewer = replace(exp, devices=DEVICES_OFF if cards == 1 else DeviceOptions(
             count=cards, transport=options.transport))
-        if fits(fewer):
+        if fits(fewer) or edge and memory_gate_overridden() and not _edge_part_too_narrow(fewer):
             log(f"[devices] this run goes on {some(cards)} and not on {given}, because {why}: about {times[cards]:.0f} ms "
                 f"{per}, going by runs on RTX 5080 cards.")
             return fewer
     if not whole:
         log(f"[devices] the parts of this run do not fit on {given}, nor on fewer" + (
-            ": [tiles] divides the domain into tiles over the cards, kept in the computer's memory, which is slower."
+            ": [tiles] divides the domain into tiles over the cards, kept in the computer's memory, which is slower. "
+            "Tiles on one card can take less time than on several: --devices 1."
             if tiles == "auto" else "."))
     return exp
 

@@ -60,9 +60,17 @@ def test_hrrr_recipe_expands_to_one_km_dormant_slots_that_load():
     assert dormant_domain_ids(exp) == (2, 3, 4, 5)
     assert _spawn_leg_seconds(exp) == 900.0
     plan = planned_corridor(exp, exp.domains[1])
-    assert plan.reach["whole_frame"] is True
+    # The timed point starts at a known location. Six hours at 40 m/s
+    # plus one eight-cell move cover 296 parent cells in each direction.
+    assert plan.reach["whole_frame"] is False
+    assert plan.reach["movers"][0]["reach_parent_cells"] == 296
+    assert plan.window == (1815, 885, 2016, 2016)
+    # A field trigger can still fire anywhere on the parent.
     root = doc["domain"][0]
-    assert plan.window == (0, 0, int(root["nx"]) * 3, int(root["ny"]) * 3)
+    for child in exp.domains[2:]:
+        plan = planned_corridor(exp, child)
+        assert plan.reach["whole_frame"] is True
+        assert plan.window == (0, 0, int(root["nx"]) * 3, int(root["ny"]) * 3)
 
 
 def test_fixed_nests_survive_and_slots_beside_them_are_refused():
@@ -686,30 +694,102 @@ def test_a_run_left_without_storm_nests_still_starts(tmp_path, capsys):
     assert "0 automatic slot(s) and 0 on-command nest(s); config" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("dx_km,lines", [(1.0, 0), (0.25, 3)])
-def test_a_nest_at_large_eddy_spacing_says_which_boundary_layer_it_runs_with(dx_km, lines):
-    """gpuwm domain writes a large-eddy closure at 250 m and finer; a storm nest keeps the configuration's scheme, and says so."""
-    raw = _recipe(f"[storm_nests]\nslots = 2\ndx_km = {dx_km}\nsize_km = 60.0\n")
+def _fine_nests(table="", shared=None, tiles=None):
+    raw = _recipe(f"[storm_nests]\nslots = 2\ndx_km = 0.25\nsize_km = 60.0\n{table}")
+    raw["shared"].update(shared or {})
+    raw.pop("tiles", None)
+    if tiles is not None:
+        raw["tiles"] = {"mode": tiles}
     doc, receipt = storm_nests.expand(raw)
-    said = [note for note in receipt["notes"] if "boundary layer" in note or "large-eddy" in note]
-    assert len(said) == lines, receipt["notes"]
-    slots = doc["domain"][1:]
-    assert not any("km_opt" in slot or "bl_pbl_physics" in slot for slot in slots)     # no default changes
-    if not lines:
-        return
-    assert said[:2] == [f"d{gid:02d} at 250 m runs with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) "
-                        "and km_opt = 4" for gid in (2, 3)]
-    assert "has no option here" in said[2]
-    # The advice, followed as it stands: the keys it lists go under each nest, and the configuration loads with them.
-    from gpuwm.domain_wizard import LES_CLOSURE, _render_table, experiment_from_text
-    keys = tomllib.loads(said[2].split("write ", 1)[1].split(" under the", 1)[0].replace(", ", "\n"))
-    assert set(dict(LES_CLOSURE)) <= set(keys) and keys["bl_pbl_physics"] == 0 and keys["km_opt"] == 3
-    for slot in slots:
-        slot.update(keys)
-    nests = experiment_from_text(storm_nests._emit(doc, _render_table), source="storm-nests-test.toml").domains[1:]
+    return doc["domain"][1:], [note for note in receipt["notes"] if "boundary layer" in note], doc, receipt
+
+
+def test_a_nest_at_250_m_takes_the_large_eddy_setup_of_gpuwm_domain():
+    """Up to 3.1.4 it ran the configuration's boundary layer scheme, beside the eddies its grid resolves."""
+    from gpuwm.domain_wizard import DEFAULT_LES_BELOW_M, LES_CLOSURE, experiment_from_text, with_les_closure
+
+    assert storm_nests.DEFAULTS["les_below_m"] == DEFAULT_LES_BELOW_M
+    slots, said, doc, receipt = _fine_nests()
+    assert receipt["large_eddy"] is True
+    keys = {**dict(LES_CLOSURE), "gwd_opt": 0, "inflow_perturbation": True}
+    assert all({key: slot.get(key) for key in keys} == keys for slot in slots)
+    assert said == ["d02 and d03 at 250 m run the large-eddy setup gpuwm domain writes at that spacing: 3-D Smagorinsky (km_opt 3) "
+                    "and no boundary layer scheme. [storm_nests] les_below_m = 0 keeps the configuration's scheme there"]
+    nests = experiment_from_text(storm_nests._emit(doc), source="storm-nests-test.toml").domains[1:]
     assert [(nest.run.bl_pbl_physics, nest.run.km_opt, nest.run.gwd_opt) for nest in nests] == [(0, 3, 0)] * 2
-    assert storm_nests._boundary_layer_words(doc, slots, 250.0) == [
-        f"d{gid:02d} at 250 m runs without a boundary layer scheme (bl_pbl_physics = 0) and km_opt = 3" for gid in (2, 3)]
+    # The same keys as gpuwm domain writes on a nest of this spacing.
+    _slots, _said, plain, _receipt = _fine_nests("les_below_m = 0\n")
+    written = tomllib.loads(with_les_closure(storm_nests._emit(plain), DEFAULT_LES_BELOW_M))["domain"][1]
+    assert {**{key: value for key, value in written.items() if key not in plain["domain"][1]}, "gwd_opt": 0} == keys
+
+
+@pytest.mark.parametrize("table, shared, tiles, km_opt, said", [
+    ("les_below_m = 0\n", {}, None, None, "with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) and km_opt = 4"),
+    ("les_below_m = 100\n", {}, None, None, "with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) and km_opt = 4"),
+    ('les_closure = "tke"\n', {}, None, 2, "1.5-order prognostic TKE (km_opt 2) and no boundary layer scheme"),
+    ("", {"bl_pbl_physics": 0, "km_opt": 2}, None, None, "as the configuration says: without a boundary layer scheme"),
+    ("", {}, "auto", 3, "3-D Smagorinsky"),
+])
+def test_what_a_nest_at_250_m_runs_with_can_be_chosen(table, shared, tiles, km_opt, said):
+    slots, words, _doc, receipt = _fine_nests(table, shared, tiles)
+    assert [slot.get("km_opt") for slot in slots] == [km_opt] * 2 and receipt["large_eddy"] is (km_opt is not None)
+    assert len(words) == 1 and said in words[0]
+    assert all(("inflow_perturbation" in slot) is (km_opt is not None and tiles is None) for slot in slots)
+
+
+@pytest.mark.parametrize("own, scheme, km_opt, said", [
+    ("bl_pbl_physics = 5", 5, None, "with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) and km_opt = 4"),
+    ("bl_pbl_physics = 0", 0, 3, "without a boundary layer scheme (bl_pbl_physics = 0) and with km_opt = 3"),
+    ("km_opt = 2", 0, 2, "without a boundary layer scheme (bl_pbl_physics = 0) and with km_opt = 2"),
+    ("c_s = 0.18", 0, 3, "3-D Smagorinsky (km_opt 3) and no boundary layer scheme"),
+])
+def test_the_nests_own_table_wins_over_the_large_eddy_setup(own, scheme, km_opt, said):
+    """The setup was laid over [storm_nests.domain], so a scheme or closure written there had no effect."""
+    slots, words, doc, receipt = _fine_nests(f"[storm_nests.domain]\n{own}\n")
+    key, value = own.split(" = ")
+    assert all(slot[key] == float(value) for slot in slots)
+    assert [(slot.get("bl_pbl_physics"), slot.get("km_opt")) for slot in slots] == [(scheme, km_opt)] * 2
+    assert len(words) == 1 and said in words[0]
+    assert receipt["large_eddy"] is (key == "c_s")
+
+
+def test_coarser_storm_nests_keep_the_boundary_layer_scheme_and_a_wrong_closure_is_named():
+    doc, receipt = storm_nests.expand(_recipe("[storm_nests]\nslots = 2\n"))
+    assert not receipt["large_eddy"] and not any("km_opt" in slot or "bl_pbl_physics" in slot for slot in doc["domain"][1:])
+    assert not [note for note in receipt["notes"] if "boundary layer" in note]
+    with pytest.raises(storm_nests.StormNestsRefusal, match="les_closure must be one of"):
+        _fine_nests('les_closure = "none"\n')
+
+
+@pytest.mark.parametrize("begun_with", ["scheme", "large eddies"])
+def test_a_run_carried_on_keeps_what_its_nests_began_with(tmp_path, capsys, begun_with):
+    """A run begun up to 3.1.4 was refused with its own command, as another configuration."""
+    import json
+
+    from gpuwm.experiment import experiment_config_document, load_experiment
+    from gpuwm.go_cli import _at_flag_storm_nests
+
+    config = tmp_path / "hrrr.toml"
+    config.write_text(RECIPE.read_text(encoding="utf-8") + "\n[storm_nests]\nslots = 1\ndx_km = 0.25\nsize_km = 60.0\n",
+                      encoding="utf-8")
+    ran, _ = storm_nests.expand_config_file(config, tmp_path / "ran" / "hrrr.toml",
+                                            les_below_m=0 if begun_with == "scheme" else None)
+    folder = tmp_path / "run"
+    (folder / "run").mkdir(parents=True)
+    checkpoint = folder / "run" / "gpuwmrst_d01_2024-05-21_19_00_00.npz"
+    checkpoint.write_bytes(b"")
+    (folder / "events.jsonl").write_text(json.dumps(
+        {"event": "resolved_plan", "configuration": {"experiment": experiment_config_document(load_experiment(ran))}},
+        default=str) + "\n", encoding="utf-8")
+
+    def nest(restart):
+        args = SimpleNamespace(config=config, storm_nests=None, nest_at=None, outdir=tmp_path / "out", restart=restart)
+        _at_flag_storm_nests(args)
+        return tomllib.loads(Path(args.config).read_text(encoding="utf-8"))["domain"][1]
+
+    assert ("bl_pbl_physics" in nest(checkpoint)) is (begun_with == "large eddies")
+    assert ("les_below_m = 0 keeps" in capsys.readouterr().out) is (begun_with == "large eddies")
+    assert nest(None)["bl_pbl_physics"] == 0          # a run from its start takes the large-eddy setup
 
 
 @pytest.mark.parametrize("size_km,steps", [(30.0, (1, 1)), (45.0, (2, 2)), (240.0, (2, 8))])
@@ -720,6 +800,113 @@ def test_a_small_storm_nest_follows_one_parent_cell_at_a_time(size_km, steps):
     assert (follow["min_shift_cells"], follow["max_shift_cells"]) == steps
     from gpuwm.domain_wizard import _render_table, experiment_from_text
     assert len(experiment_from_text(storm_nests._emit(doc, _render_table), source="storm-nests-test.toml").domains) == 2
+
+
+WPS = """&share
+ wrf_core = 'ARW',
+ max_dom = 1,
+ start_date = '2024-04-27_18:00:00',
+ interval_seconds = 3600,
+/
+&geogrid
+ parent_id = 1, 1,
+ parent_grid_ratio = 1, 3,
+ i_parent_start = 1, 24,
+ j_parent_start = 1, 19,
+ e_we = {e_we}, 133,
+ e_sn = {e_sn}, 109,
+ geog_data_res = 'modis_lakes+default', 'default',
+ dx = {dx!r}, dy = {dx!r}, map_proj = '{map_proj}',
+ ref_lat = {ref_lat!r}, ref_lon = {ref_lon!r},
+ truelat1 = {truelat1!r}, truelat2 = {truelat2!r}, stand_lon = {stand_lon!r},
+/
+"""
+
+
+def _with_wps(tmp_path, **changed):
+    """The recipe as a configuration that names its own namelist.wps, which knows the user's grid and no storm nest."""
+    raw = _recipe("[storm_nests]\nslots = 2\n")
+    root = storm_nests._root(raw)
+    values = {**raw["projection"], "dx": float(root["dx"]), "e_we": root["nx"] + 1, "e_sn": root["ny"] + 1, **changed}
+    raw["case_data"] = {"wps_namelist": "own.namelist.wps"}
+    (tmp_path / "own.namelist.wps").write_text(WPS.format(**values), encoding="utf-8")
+    config = tmp_path / "own.toml"
+    config.write_text(storm_nests._emit(raw), encoding="utf-8")
+    return config
+
+
+def test_the_copy_is_the_same_in_every_folder(tmp_path):
+    """A run carried on into another folder was refused its own checkpoint: the copy named a namelist.wps of that folder."""
+    import json
+
+    config, copies = _with_wps(tmp_path), []
+    for name in ("first", "second"):
+        copies.append(storm_nests.for_door(config, tmp_path / name))
+        assert not copies[-1].with_name("namelist.wps").exists()
+    first, second = (path.read_text(encoding="utf-8") for path in copies)
+    assert first == second
+    assert Path(tomllib.loads(first)["case_data"]["wps_namelist"]) == tmp_path / "own.namelist.wps"
+    # The number of automatic nests is that of the run the checkpoint is from, whatever the card has free now.
+    config.write_text(storm_nests._emit(_recipe('[storm_nests]\nslots = "auto"\n')), encoding="utf-8")
+    began = storm_nests.for_door(config, tmp_path / "third", vram_gib=48.0)
+    count = json.loads(began.with_name("storm-nests.json").read_text(encoding="utf-8"))["automatic_slots"]
+    goes_on = storm_nests.for_door(config, tmp_path / "fourth", vram_gib=1.0, again=True,
+                                   restart=tmp_path / "third" / "gpuwmrst_d01_2024-04-27_19_00_00.npz")
+    assert count > 0 and goes_on.read_text(encoding="utf-8") == began.read_text(encoding="utf-8")
+
+
+def test_the_namelist_wps_of_a_preparation_names_the_storm_nests(tmp_path):
+    """``gpuwm prep --wps-namelist`` ended with "domain_id=2 is absent from namelist.wps domain IDs (1,)"."""
+    from gpuwm.fortran_namelist import parse_namelist
+    from gpuwm.domain_wizard import experiment_from_text
+    from gpuwm.native_wrf_contract import validate_wps_geometry
+
+    config = _with_wps(tmp_path)
+    own = (tmp_path / "own.namelist.wps").read_bytes()
+    copy = storm_nests.for_door(config, tmp_path / "run")
+    named = storm_nests.wps_for_copy(tmp_path / "own.namelist.wps", copy)
+    assert named == copy.with_name("namelist.wps") and (tmp_path / "own.namelist.wps").read_bytes() == own
+    doc = tomllib.loads(copy.read_text(encoding="utf-8"))
+    doc.pop("case_data")
+    exp = experiment_from_text(storm_nests._emit(doc), source="copy.toml")
+    assert len(exp.domains) == 3
+    validate_wps_geometry(exp, named, source_name="hrrr")         # the engine's own comparison, exact
+    tables = parse_namelist(named)
+    assert tables["geogrid"]["geog_data_res"] == ["modis_lakes+default"] * 3
+    assert tables["share"]["start_date"] == ["2024-04-27_18:00:00"] * 3 and tables["share"]["interval_seconds"] == [3600]
+    # A file that names every grid is used as it is.
+    assert storm_nests.wps_for_copy(named, copy) == named
+
+
+def test_a_namelist_wps_of_another_grid_is_still_refused(tmp_path):
+    from gpuwm.domain_wizard import experiment_from_text
+    from gpuwm.native_wrf_contract import validate_wps_geometry
+
+    copy = storm_nests.for_door(_with_wps(tmp_path, e_we=77), tmp_path / "run")
+    doc = tomllib.loads(copy.read_text(encoding="utf-8"))
+    named = storm_nests.wps_for_copy(doc.pop("case_data")["wps_namelist"], copy)
+    with pytest.raises(ValueError, match="geometry mismatch"):
+        validate_wps_geometry(experiment_from_text(storm_nests._emit(doc), source="copy.toml"), named, source_name="hrrr")
+
+
+def test_a_pinned_manifest_binds_the_copys_namelist_wps(tmp_path):
+    import hashlib
+    import json
+
+    def bound(path):
+        return {"name": Path(path).name, "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+
+    config, own = _with_wps(tmp_path), tmp_path / "own.namelist.wps"
+    copy = storm_nests.for_door(config, tmp_path / "run")
+    made = storm_nests.wps_for_copy(own, copy)
+    manifest = tmp_path / "inputs.json"
+    manifest.write_text(json.dumps({"files": {"experiment_config": bound(config), "wps_namelist": bound(own),
+                                              "grib-f000": {"name": "a", "sha256": "0" * 64}}}), encoding="utf-8")
+    out, digest = storm_nests.pinned_manifest(
+        manifest, bound(manifest)["sha256"], config, copy, namelists=(own, made))
+    files = json.loads(Path(out).read_text(encoding="utf-8"))["files"]
+    assert digest == bound(out)["sha256"] and files["grib-f000"] == {"name": "a", "sha256": "0" * 64}
+    assert files["experiment_config"] == bound(copy) and files["wps_namelist"] == bound(made) != bound(own)
 
 
 def test_the_grid_the_nests_look_at_computes_its_rotation():
@@ -740,6 +927,25 @@ def test_the_grid_the_nests_look_at_computes_its_rotation():
         doc, receipt = storm_nests.expand(raw)
         assert doc["shared"]["nwp_diagnostics"] == given
         assert not any("nwp_diagnostics" in note for note in receipt["notes"])
+
+
+@pytest.mark.parametrize("given", [0, 1])
+def test_a_run_without_storm_nests_keeps_its_rotation_setting(tmp_path, given):
+    """Only storm nests switch nwp_diagnostics on: every other run has the value it asked for, at every door."""
+    from gpuwm.config_authority import read_config_tables
+    from gpuwm.domain_wizard import experiment_from_text
+    raw = _recipe("")
+    raw["shared"]["nwp_diagnostics"] = given
+    text = storm_nests._emit(raw)
+    config = tmp_path / "plain.toml"
+    config.write_text(text, encoding="utf-8")
+    assert storm_nests.for_door(config, tmp_path / "out") == config and config.read_text(encoding="utf-8") == text
+    assert not (tmp_path / "out").exists()
+    assert [domain.run.nwp_diagnostics for domain in experiment_from_text(text, source="plain").domains] == [given]
+    # The table with no nest in it is such a run too.
+    config.write_text(text + "\n[storm_nests]\nslots = 0\n", encoding="utf-8")
+    copy = storm_nests.for_door(config, tmp_path / "out")
+    assert read_config_tables(copy)["shared"]["nwp_diagnostics"] == given
 
 
 @pytest.mark.parametrize("route", ["PreparedTreeSpawnChildPreparer", "RealSpawnChildPreparer"])

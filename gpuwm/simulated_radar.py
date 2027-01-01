@@ -636,14 +636,14 @@ class LiveSimulatedRadar:
         target = Path(os.environ.get("GPUWM_RADAR_MAP_DIR", str(self.outdir.parent / "radar-png")))
         plan = {"run": self.outdir, "render": target,
                 "render_products": "composite_reflectivity,1km_reflectivity"}
-        completed = subprocess.run(render_command(plan, [Path(path)]), capture_output=True, text=True, timeout=self._idle_timeout)
+        completed = subprocess.run(render_command(plan, [Path(path)]), capture_output=True, text=True, timeout=self._idle_timeout, encoding="utf-8", errors="replace")
         if completed.returncode:
             raise RuntimeError(f"radar maps failed: {completed.stderr[-2000:]}")
         self._radar_map_frames.append({**metadata, "complete": True, "exit_code": 0})
         target.mkdir(parents=True, exist_ok=True)
         index = target / "radar-maps.json"
         temporary = index.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"frames": self._radar_map_frames}) + "\n")
+        temporary.write_text(json.dumps({"frames": self._radar_map_frames}) + "\n", encoding="utf-8")
         temporary.replace(index)
 
     def output_committed(self, *, domain, valid_time, path):
@@ -836,7 +836,7 @@ class LiveSimulatedRadar:
             if self._scratch_deleted:
                 receipt = self.outdir / "radar-scratch-receipt.json"
                 receipt.write_text(json.dumps({"maxFramesInFlight": RADAR_SCRATCH_FRAMES,
-                                              "deleted": self._scratch_deleted}) + "\n")
+                                              "deleted": self._scratch_deleted}) + "\n", encoding="utf-8")
         self.check()
         if self._skipped and not self._scanned:
             # Asked for and nothing to scan: a requested product never silently disappears.

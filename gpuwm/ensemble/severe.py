@@ -21,6 +21,19 @@ import numpy as np
 
 from gpuwm.certify.kernel_manifest import record_module
 
+#: Grid spacing (m) from which on a sea-level pressure and a parcel start from PSFC, the weight of the column; a finer
+#: grid's start from its lowest level's pressure. Rust has the same number and the reasons for it (wrf-core/src/ground.rs
+#: COLUMN_WEIGHT_FROM_GRID_M; tests/test_mslp_terrain.py compares). It is not in gpuwm/core because a changed file there
+#: makes every step record that comes with the program unfit (tilestream/step_record.py step_files).
+COLUMN_WEIGHT_FROM_GRID_M = 2000.0
+
+
+def starts_from_lowest_level(spacing_m) -> bool:
+    """Whether a grid of ``spacing_m`` metres starts its sea-level pressure and its parcels from its lowest level's pressure,
+    else from PSFC. A spacing that is not known (None, not a number) is no fine grid."""
+    return spacing_m is not None and 1.0 <= float(spacing_m) < COLUMN_WEIGHT_FROM_GRID_M
+
+
 #: Each product field: its plane in rw-post's output (severe/mod.rs FIELDS), or None for the two made here.
 PLANES = {"sbcape": 0, "mlcape": 2, "mucape": 4, "srh_0_1km": 11, "srh_0_3km": 12, "shear_0_6km": 18, "stp_fixed": 19,
           "mslp": None, "z500": None}
@@ -37,8 +50,8 @@ PLANE_ROWS = len(SURFACE) + 2 + NPLANES + 2
 BAND_WORDS = 16 * 1024 * 1024
 #: The band's volumes, each of nz + 1 levels of (rows + 1) by (columns + 1) words.
 BAND_VOLUMES = 10
-KERNEL_OPTIONS = ("--std=c++17", "--fmad=false", "--prec-div=true", "--prec-sqrt=true", "--ftz=false",
-                  "-DGPUWM_RENDERER_IDENTITY=1")
+#: No --ftz here: RawModule puts -ftz=true behind these, the last one counts, and NVRTC 12.8 takes only one of them.
+KERNEL_OPTIONS = ("--std=c++17", "--fmad=false", "--prec-div=true", "--prec-sqrt=true", "-DGPUWM_RENDERER_IDENTITY=1")
 KERNEL_DIRECTORY = Path(__file__).resolve().parents[1] / "data" / "post_kernels"
 
 #: The band's column state from the member's rows, then its sea-level pressure and 500 hPa height.
@@ -50,10 +63,10 @@ extern "C" __global__ void member_severe_state(
     float* __restrict__ p, float* __restrict__ tk, float* __restrict__ r,
     float* __restrict__ z_int, float* __restrict__ p_int, float* __restrict__ z_mass,
     float* __restrict__ u, float* __restrict__ v,
-    const float* __restrict__ psfc, const float* __restrict__ zsfc, const float* __restrict__ lat,
+    float* __restrict__ psfc, const float* __restrict__ zsfc, const float* __restrict__ lat,
     float* __restrict__ v10, float* __restrict__ p2,
     float* __restrict__ slp, float* __restrict__ z500,
-    int mass_coordinate, const double* __restrict__ along)
+    int mass_coordinate, const double* __restrict__ along, int from_level)
 {
     long long n = (long long)ny * nx, c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
@@ -75,7 +88,15 @@ extern "C" __global__ void member_severe_state(
         u[a] = 0.5f * (ustag[us] + ustag[us + 1]) + ushift;
         v[a] = side * (0.5f * (vstag[vs] + vstag[vs + nx]) + vshift);
     }
-    double tv0 = tv_((double)tk[c], (double)r[c]), ps = psfc[c];
+    // Sea-level pressure and the parcels start from PSFC; on a fine grid (from_level) from the lowest level's pressure
+    // brought to the ground (wrf-core ground.rs ground_pressure_pa), but where that level is under the ground or over 500 m
+    // above it. It takes PSFC's place in its plane, where the parcels read it.
+    double ps = psfc[c], up = (double)z_mass[c] - (double)z_int[c];
+    if (from_level && up >= 0.0 && up <= 500.0 && p[c] > 10000.0f) {
+        ps = (double)p[c] * wm_exp(HG_ * up / (287.04 * ((double)tk[c] * (1.0 + 0.608 * (double)r[c]) + 0.00325 * up)));
+        psfc[c] = (float)ps;
+    }
+    double tv0 = tv_((double)tk[c], (double)r[c]);
     p2[c] = (float)(ps * wm_exp(-(G_ * 2.0) / (RD_ * tv0)));
     p_int[c] = psfc[c];
     for (int k = 1; k < nz; ++k) {
@@ -467,12 +488,14 @@ def smooth_pressure(slp, ground, grid, planes, xp):
     do(5)
 
 
-def diagnose(rows, *, latitude, grid, workspace, array_module, shift=(0.0, 0.0)):
+def diagnose(rows, *, latitude, grid, workspace, array_module, shift=(0.0, 0.0), spacing_m=None):
     """``{field: plane}`` of :data:`FIELDS` for one member frame, float32 on the device (NaN where it cannot be said).
 
     ``latitude`` (degrees, the output grid's) says which side of the equator each column is on: helicity and the tornado
     parameter are the cyclonic storm's in both hemispheres, the Bunkers right mover's north and the left mover's south.
-    ``grid`` (:func:`pressure_grid`) is how the map smooths sea-level pressure there; None leaves it as reduced."""
+    ``grid`` (:func:`pressure_grid`) is how the map smooths sea-level pressure there; None leaves it as reduced.
+    ``spacing_m``, the domain's own grid spacing, says which pressure it and the parcels start from
+    (:func:`starts_from_lowest_level`); None is an ordinary grid's PSFC."""
     xp = array_module
     out = workspace["severe:fields"]
     _, ny, nx = (int(n) for n in out.shape)
@@ -545,7 +568,7 @@ def diagnose(rows, *, latitude, grid, workspace, array_module, shift=(0.0, 0.0))
         state_kernel((blocks,), (THREADS,), (levels, np.int32(count), np.int32(nx), u_stag, v_stag,
             np.float32(shift[0]), np.float32(shift[1]), pressure, theta, vapour, z_int, p_int, z_mass, u, v,
             surface["PSFC"], surface["HGT"], lat, surface["V10"], p2, slp, z500,
-            np.int32(mass_coordinate), along))
+            np.int32(mass_coordinate), along, np.int32(starts_from_lowest_level(spacing_m))))
         # Parcel kinds 0 to 2 (surface, mixed layer, most unstable); the fourth is no product here.
         parcels((blocks, 3), (THREADS, 1), (levels, cells, pressure, theta, vapour, p_int, z_int, surface["HGT"],
             surface["PSFC"], surface["T2"], surface["Q2"], p2, result, kept))

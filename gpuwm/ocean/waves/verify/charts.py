@@ -16,7 +16,7 @@ def render(source, output, *, _document=None, _workers=True):
     import numpy as np
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    document = _document if _document is not None else json.loads(Path(source).read_text())
+    document = _document if _document is not None else json.loads(Path(source).read_text(encoding="utf-8"))
     pictures = []
     def save(fig, name, description):
         path = output / name
@@ -93,5 +93,5 @@ def render(source, output, *, _document=None, _workers=True):
         ax.set_xlim(0, limit); ax.set_ylim(0, limit); ax.set_aspect("equal")
         ax.set_xlabel("NDBC Hs (m)"); ax.set_ylabel(f"{label} Hs (m)"); ax.grid(alpha=0.25); ax.legend(fontsize=7, frameon=False)
     fig.tight_layout(); save(fig, "pooled-hs-scatter.png", "Common-pair significant wave heights by buoy")
-    (output / "picture-manifest.json").write_text(json.dumps(pictures, indent=2) + "\n")
+    (output / "picture-manifest.json").write_text(json.dumps(pictures, indent=2) + "\n", encoding="utf-8")
     return pictures

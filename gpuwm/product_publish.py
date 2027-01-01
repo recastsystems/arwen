@@ -123,7 +123,7 @@ class LocalPublisher:
             lead = (valid - self.cycle).total_seconds() / 3600
             hour = f"f{int(lead):02d}" if lead.is_integer() else f"f{lead:.3f}"
             # Short on purpose.  A browser and Explorer open no file past 259 characters whatever this
-            # program can write, and the page of a run in an ordinary user folder (C:\Users\...) was empty.
+            # program can write, and the page of a run in a user's own Documents folder was empty.
             while True:
                 place = f"{cycle}/{hour}/d{domain:02d}/{uuid.uuid4().hex[:8]}"
                 generation = disk / place
@@ -234,11 +234,16 @@ def _product_key(name: str) -> str:
 
     ``d01-3km/2m_temperature/2026-10-21/arwen_wrf_20261021_00z_f003.png`` is
     ``2m_temperature``; a storm's own folder stays, ``storm1/2m_temperature``.
+    The folder of a nest's life (``d02-250m/episode-001/...``) goes too: the
+    choice of a map stays the same from one domain and one life to the next.
     """
+
+    from gpuwm.render_layout import EPISODE_PREFIX
 
     folders = Path(name).parts[:-1]
     kept = [part for part in folders[1:]
-            if not (part.replace("-", "").isdigit() and len(part.replace("-", "")) == 8)]
+            if not (part.replace("-", "").isdigit() and len(part.replace("-", "")) == 8)
+            and not (part.startswith(EPISODE_PREFIX) and part[len(EPISODE_PREFIX):].isdigit())]
     return "/".join(kept) or Path(name).stem
 
 

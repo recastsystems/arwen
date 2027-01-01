@@ -96,7 +96,7 @@ def run_canary(bindings, *, directory, request=None, cards=None, steps=50):
     began = time.monotonic()
     def publish():
         partial = directory / "canary.json.pending"
-        partial.write_text(json.dumps(receipt, indent=2, sort_keys=True, default=str) + "\n")
+        partial.write_text(json.dumps(receipt, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
         partial.replace(directory / "canary.json")
     publish()
     try:
@@ -219,7 +219,7 @@ class HeadCanaries:
                     from gpuwm.ingest.boundary_stream import published_heads
                     for path in published_heads(Path(directory) / "prepare"):
                         try:
-                            head = json.loads(path.read_text())
+                            head = json.loads(path.read_text(encoding="utf-8"))
                         except FileNotFoundError:
                             continue
                         created = datetime.fromisoformat(head["created_utc"])
@@ -254,7 +254,7 @@ def main(argv=None):
     parser.add_argument("--outdir", type=Path, required=True)
     parser.add_argument("--cards", type=int, required=True, help="exact granted visible-card count")
     args = parser.parse_args(argv)
-    document = json.loads(args.bindings.read_text())
+    document = json.loads(args.bindings.read_text(encoding="utf-8"))
     try:
         result = run_canary(document["members"], directory=args.outdir, request=document.get("request"), cards=args.cards)
     except CanaryRefusal as error:

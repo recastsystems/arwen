@@ -2327,6 +2327,31 @@ def test_export_preserves_selected_terrain_drag_statistics(tmp_path, topo, gwd):
             assert ds['GOT_VAR_SSO'][0] == 1
 
 
+@pytest.mark.parametrize("version", ["wrf_480", "wrf_481"])
+def test_export_preserves_the_height_that_enables_drag(tmp_path, version):
+    from gpuwm.static.orographic import GWDO_FIELDS
+
+    cfg = {"gwd_opt": 1, "gwdo_version": version}
+    shape = (4, 6)
+    static = {name: np.ones(shape, np.float32) for name in GWDO_FIELDS}
+    static["ELVMAX"] = np.arange(24, dtype=np.float32).reshape(shape) * 125.5
+    fields = wrf_direct._terrain_drag_export_fields(static, cfg, shape)
+    contract = _physics_contract_bundle(_load_contract(), 6, cfg)["wrfinput"]
+    path = tmp_path / "wrfinput"
+    _write_wrfinput(path, contract, _dimensions(contract, nx=6, ny=4, nz=49),
+                    {}, fields, "2026-10-28_03:00:00", engine="python")
+    with netCDF4.Dataset(path) as ds:
+        assert "ELVMAX" in ds.variables
+        assert ds["ELVMAX"].units == "m"
+        np.testing.assert_array_equal(ds["ELVMAX"][0], static["ELVMAX"])
+
+    del static["ELVMAX"]
+    with pytest.raises(ValueError, match="ELVMAX"):
+        wrf_direct._terrain_drag_export_fields(static, cfg, shape)
+    cfg["gwdo_version"] = "wrf_471"
+    assert set(wrf_direct._terrain_drag_export_fields(static, cfg, shape)) == set(GWDO_FIELDS)
+
+
 def test_export_refuses_incomplete_terrain_drag_statistics():
     cfg={'gwd_opt':3}
     with pytest.raises(ValueError,match='missing required terrain-drag statistic VARLS'):

@@ -37,7 +37,7 @@ def fetch_goes_aod(start, end, out, *, satellite="G18", sector="C", window=None)
                     "--products", "AOD", "--start", str(start), "--end", str(end),
                     "--cache", str(out / "cache"), "--out", str(out / "granules")],
                     schema="gpuwm-obs.goes-fetch.v1", binary=binary)
-    (out / "fetch.json").write_text(json.dumps(record, indent=2) + "\n")
+    (out / "fetch.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     packs = []
     for scan in record["scans"]:
         files = scan["files"]

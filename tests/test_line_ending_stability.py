@@ -763,3 +763,30 @@ def test_the_arming_conftest_only_claims_hooks_it_owns(monkeypatch):
 
     monkeypatch.setattr(probe.subprocess, "run", foreign_toplevel)
     assert probe._is_checkout() is False
+
+
+def test_the_program_reads_and_writes_its_text_in_utf8():
+    """Breakage it prevents: Python on Windows, up to 3.14, opens a text file in the code page unless it is told. A
+    configuration written that way with an accent in a folder's name could not be read again. The jobs here run with
+    PYTHONUTF8, so only the text shows it. The engine's own folders hold plain ASCII and are left out."""
+    import ast
+    root = Path(__file__).resolve().parents[1]
+    left_out = ("core/", "ad/", "verify/", "ocean/waves/validation/", "hip", "nests/machine.py", "remote_", "io/wrfout.py", "benchmark_timing.py",
+                "proc_identity.py", "timeline/", "earth2_env.py", "ncep_suite/gen_", "leg_server.py", "file_digest.py", "case_data.py", "ingest/prepared_store.py",
+                "ingest/preprocess_backend.py", "ingest/era5_direct.py")
+    found = []
+    for path in sorted((root / "gpuwm").rglob("*.py")):
+        name = path.relative_to(root / "gpuwm").as_posix()
+        if name.startswith(left_out) or "test_" in name:
+            continue
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        for call in ast.walk(ast.parse(text)):
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr in ("read_text", "write_text")
+                    and not {"encoding", None} & {word.arg for word in call.keywords}
+                    and len(call.args) < {"read_text": 1, "write_text": 2}[call.func.attr]):
+                said = " ".join(lines[call.lineno - 1:call.end_lineno])
+                if "/proc/" not in said and "/sys/" not in said and "meminfo" not in said:
+                    found.append(f"gpuwm/{name}:{call.lineno}")
+    assert not found, "name encoding='utf-8': " + ", ".join(found)

@@ -148,7 +148,7 @@ def test_the_upload_expects_the_set_the_folder_holds(tmp_path, monkeypatch, caps
         (tmp_path / thompson_contract.CARD_TABLE_MARKER).write_text("{}")
     pins = thompson_contract.TABLE_SETS_BY_VERSION[version][1]
     seen = {}
-    monkeypatch.setattr(thompson_runtime, "load_validated_classic_tables", lambda root, version: None)
+    monkeypatch.setattr(thompson_runtime, "load_validated_classic_tables", lambda root, version, begun=None: None)
     monkeypatch.setattr(thompson_runtime, "_upload_table_set", lambda table_set, backend, **kw: seen.update(kw))
     thompson_runtime.load_classic_device_tables(tmp_path, backend=np, cache=False, version=version)
     names = {asset.filename: asset for asset in thompson_contract.CARD_TABLE_ASSETS}

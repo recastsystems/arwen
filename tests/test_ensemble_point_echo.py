@@ -114,3 +114,41 @@ def test_the_collector_hands_the_maps_own_echo_to_the_member_store(tmp_path, mon
 def test_the_same_on_a_card(tmp_path, streamed):
     import cupy as cp
     _check(_handed_over(tmp_path, streamed=streamed, xp=cp))
+
+def test_member_writer_waits_for_only_the_selected_fields(tmp_path, monkeypatch):
+    from gpuwm.io import wrfout, checkpoint_staging
+
+    state = SimpleNamespace(mup=SimpleNamespace(__cuda_array_interface__={}), existing_scratch=lambda name: None)
+    monkeypatch.setattr(wrfout, "_WRF_EXACT", False)
+    source = {**_state_frame(), "UNUSED_VOLUME": np.zeros((NZ, NY, NX), np.float32)}
+    monkeypatch.setattr(wrfout, "state_frame", lambda *a, **k: dict(source))
+    expected = live_columns.sounding_frame(state=state, extra={"REFC": ECHO})
+    monkeypatch.setattr(wrfout, "state_frame", lambda *a, **k: pytest.fail("whole frame downloaded"))
+    monkeypatch.setattr(wrfout, "_device_state_frame", lambda *a, **k: dict(source))
+    events = []
+
+    class Stage:
+        def stage(self, fields, owned_host):
+            assert set(fields) == set(expected)
+            events.append("queued")
+            return {k: owned_host(fields[k]) for k in sorted(fields)}
+
+        def wait(self):
+            events.append("landed")
+
+        def release(self):
+            events.append("released")
+
+    def record(self, member, domain, valid_time, frame):
+        events.append("write")
+        assert list(frame) == list(expected)
+        for key, value in frame.items():
+            assert value.tobytes() == expected[key].tobytes()
+
+    monkeypatch.setattr(checkpoint_staging, "StagedSnapshot", Stage)
+    monkeypatch.setattr(live_columns.MemberColumns, "_write", record)
+    store = live_columns.MemberColumns(tmp_path, writer=lambda *a, **kw: [], say=lambda _: None)
+    assert store.submit(member="member-0000", domain="d01", valid_time=START, state=state, extra={"REFC": ECHO})
+    report = store.stop()
+    assert not report["failed"]
+    assert events == ["queued", "landed", "write", "released"]

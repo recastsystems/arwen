@@ -245,13 +245,26 @@ def test_deletion_between_publication_address_and_revision_checks_keeps_identity
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows verifies retained payloads rather than reusing a revision")
+@pytest.mark.parametrize("same_tick", [False, True])
 def test_deletion_between_reusable_address_and_revision_checks_keeps_identity(
-        tmp_path, monkeypatch, caplog):
+        tmp_path, monkeypatch, caplog, same_tick):
     run = _write_trajectory(tmp_path, delete_on_landing=False)
     path = run.paths[-1]
     proof = run.completed[-1]
     if not proof.revision.reusable:
         pytest.skip("the filesystem does not provide a reusable file revision")
+    if same_tick:
+        from dataclasses import replace
+        revision = output_identity._revision
+
+        def coarse_revision(handle):
+            current = revision(handle)
+            if current.file_id != proof.revision.file_id:
+                return current
+            return replace(current, changed_ns=proof.revision.changed_ns,
+                           stat_ctime_ns=proof.revision.stat_ctime_ns)
+
+        monkeypatch.setattr(output_identity, "_revision", coarse_revision)
     address_matches = output_identity._address_matches
     discarded = []
 

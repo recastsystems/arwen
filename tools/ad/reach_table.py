@@ -71,15 +71,15 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=OUT)
     args = ap.parse_args(argv)
 
-    sweep = [r for r in json.loads(args.sweep.read_text()) if r["unit"].startswith("gpuwm/core/kernels/")]
+    sweep = [r for r in json.loads(args.sweep.read_text(encoding="utf-8")) if r["unit"].startswith("gpuwm/core/kernels/")]
     before = {}
     if args.before:
-        for r in json.loads(args.before.read_text()):
+        for r in json.loads(args.before.read_text(encoding="utf-8")):
             if r["unit"].startswith("gpuwm/core/kernels/"):
                 before[r["unit"]] = r["outcome"]
     checks = {}
     for path in args.checks:
-        for c in json.loads(path.read_text()):
+        for c in json.loads(path.read_text(encoding="utf-8")):
             checks.setdefault((c["unit"], c["kernel"]), []).append(c)
 
     kernels, modules = [], []
@@ -159,7 +159,7 @@ def main(argv=None) -> int:
         "kernels": kernels,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(table, indent=1) + "\n", encoding="utf-8")
+    args.out.write_text(json.dumps(table, indent=1) + "\n", encoding="utf-8", newline="\n")
     print(f"reach_table: {counts}; {len(modules)} modules; selftest {len(selftest)} families -> {args.out}")
     return 0
 

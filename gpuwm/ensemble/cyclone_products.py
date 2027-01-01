@@ -168,7 +168,7 @@ def render(root, receipt, request):
     manifest = root/'cyclone-products.json'
     payload = {**request, 'members': receipt['completed'], 'out': str(root/'maps'),
         'issue_time': __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat()}
-    manifest.write_text(json.dumps(payload, indent=2)+'\n')
+    manifest.write_text(json.dumps(payload, indent=2)+'\n', encoding="utf-8")
     if request.get('defer_render', False):
         return {'status': 'deferred', 'request': str(manifest),
                 'reason': 'member diagnostics retained for a combined ensemble render'}
@@ -188,10 +188,10 @@ def roster_product_request(trajectories, request_path=None):
     if not selected and request_path is None:
         return None
     table = Path(__file__).parents[1]/'authorities'/'tc-track-strata.v1.json'
-    request = dict(json.loads(table.read_text())['products'])
+    request = dict(json.loads(table.read_text(encoding="utf-8"))['products'])
     if request_path is not None:
         path = Path(request_path).resolve()
-        supplied = json.loads(path.read_text())
+        supplied = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(supplied, dict):
             raise ValueError('--cyclone-products needs a JSON object')
         request.update(supplied)
@@ -205,7 +205,7 @@ def roster_product_request(trajectories, request_path=None):
         paths = {row['tracks'] for row in trajectories if row.get('tracks')}
         if len(paths) == 1:
             path = Path(next(iter(paths))).resolve()
-            if json.loads(path.read_text()).get('best_track'):
+            if json.loads(path.read_text(encoding="utf-8")).get('best_track'):
                 request['best_track'] = str(path)
     return request
 
@@ -360,7 +360,7 @@ def render_roster(root, trajectories, request, *, member_order, history_ledger):
             command = [sys.executable, '-m', 'gpuwm', 'ml-export',
                 *[str(root/row['path']) for row in sorted(parent, key=lambda row: row['valid_time'])],
                 '--out', str(export), *tc_tracks.history_export_arguments(request['tracking_domain'], 1)]
-            with (directory/f'ml-export-{member:04d}.log').open('w') as log:
+            with (directory/f'ml-export-{member:04d}.log').open('w', encoding="utf-8") as log:
                 subprocess.run(command, check=True, text=True, stdout=log, stderr=subprocess.STDOUT,
                     env=dict(os.environ, RAYON_NUM_THREADS='1'))
             stores = sorted(export.glob('*.zarr'))
@@ -380,7 +380,7 @@ def render_roster(root, trajectories, request, *, member_order, history_ledger):
         if request.get('storm_id'):
             command += ['--storm-id', request['storm_id']]
         begin = time.monotonic()
-        with (directory/'tc-tracks.log').open('w') as log:
+        with (directory/'tc-tracks.log').open('w', encoding="utf-8") as log:
             subprocess.run(command, check=True, text=True, stdout=log, stderr=subprocess.STDOUT)
         stages.append(dict(stage='tc-tracks-door-and-weighted-plume', seconds=time.monotonic()-begin,
             parallelism=f'{request["workers"]} track workers; see tracks/receipt.json', command=command))

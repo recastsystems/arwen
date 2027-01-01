@@ -13,9 +13,12 @@ from conftest import requires_gpu
 pytestmark = [pytest.mark.gpu, requires_gpu]
 
 
-def _member_models(members, smooth):
+def _member_models(members, smooth, pressure=False):
+    """``pressure``: each step also warms its domain and folds the extremes of sea-level pressure, as the model's does."""
     import cupy as cp
+    from gpuwm.core import severe_diagnostics as severe
     from gpuwm.core.clock import build_schedule, resolve_clock
+    from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.model import DomainNode
     from gpuwm.core.nest import NestCoupler
     from test_clock import _chain_experiment
@@ -29,7 +32,8 @@ def _member_models(members, smooth):
         "u = __fadd_rn(u, delta);", "test_member_nested_carried_step")
     for member, (parent, child, _) in enumerate(pairs):
         exp = _chain_experiment((1, 3), run_seconds=54., history_s=54.)
-        domains = tuple(replace(domain, run=replace(source.cfg.run, run_seconds=54., output_interval_s=54.),
+        domains = tuple(replace(domain, run=replace(source.cfg.run, run_seconds=54., output_interval_s=54.,
+                                                     enable_severe_diagnostics=pressure),
             history_interval_s=54., i_parent_start=1 if domain.parent_id == 0 else 5,
             j_parent_start=1 if domain.parent_id == 0 else 5,
             time_step=9 if domain.parent_id == 0 else None)
@@ -46,6 +50,11 @@ def _member_models(members, smooth):
         model.schedule = build_schedule(exp, clock)
         def step(state, cfg, *, member=member, **unused):
             add(np.float32((member + 1) * .03125), state.u)
+            if pressure:
+                # The nest warms more in its three steps than its parent in one, so a feedback leaves the parent's range.
+                add(np.float32((member + 1) * .25), state.thp)
+                update_diagnostics(state, cfg.hypsometric_opt)
+                severe.fold_pressure(state, [state.scratch((cfg.ny, cfg.nx), slot) for slot in severe.PRESSURE_SLOTS])
         options = {"validate_state": False, "pool_trim_per_period": False,
                    "steppers": {1: step, 2: step}, "experiment": exp}
         models.append((model, options))
@@ -54,6 +63,7 @@ def _member_models(members, smooth):
 
 def _words(cp, model):
     from gpuwm.core.device_inventory import state_array_shapes
+    from gpuwm.core.severe_diagnostics import PRESSURE_SLOTS
     from gpuwm.core.state import refresh_model_time
     result = {}
     for node in model.walk_parent_first():
@@ -62,7 +72,9 @@ def _words(cp, model):
                                     for name in state_array_shapes(node.cfg.run)},
             "clock": (clock.ticks, clock.step_ticks, clock.tick_den, clock.step_count,
                 clock.dt_fp32.tobytes(), clock.dtbc_fp32.tobytes(), clock.adaptive_state),
-            "elapsed": node.state.elapsed_seconds}
+            "elapsed": node.state.elapsed_seconds,
+            "pressure": [cp.asnumpy(plane).tobytes() for plane in map(node.state.existing_scratch, PRESSURE_SLOTS)
+                         if plane is not None]}
         if node.coupler is not None:
             result[gid]["edge"] = {name: getattr(node.coupler, name) for name in (
                 "force_count", "feedback_count", "first_parent_ticks", "last_parent_ticks",
@@ -73,18 +85,23 @@ def _words(cp, model):
 
 @pytest.mark.parametrize("members", [2, 4])
 @pytest.mark.parametrize("smooth", [0, 2])
-def test_hybrid_original_model_callbacks_and_packed_edges_equal_standalone_words(members, smooth):
+@pytest.mark.parametrize("pressure", [False, True])
+def test_hybrid_original_model_callbacks_and_packed_edges_equal_standalone_words(members, smooth, pressure, monkeypatch):
     import cupy as cp
+    from gpuwm.core import severe_diagnostics as severe
     from gpuwm.core.model import execute_experiment
     from gpuwm.ensemble.prepared_nested_batch import (
         capture_original_member_schedule, PreparedHybridNestedBatch, ResidentNestedEdgeFactory,
     )
-    standalone = _member_models(members, smooth)
+    folds, fold = [], severe.fold_pressure
+    monkeypatch.setattr(severe, "fold_pressure", lambda *args, **how: (folds.append(how), fold(*args, **how)))
+    standalone = _member_models(members, smooth, pressure)
     for model, options in standalone:
         execute_experiment(model, **options)
     cp.cuda.get_current_stream().synchronize()
     expected = [_words(cp, model) for model, _ in standalone]
-    together = _member_models(members, smooth)
+    alone = len(folds)
+    together = _member_models(members, smooth, pressure)
     bindings = [capture_original_member_schedule(member, model,
         operation_authority=lambda **unused: {"layout": "resident-carried-step-edge-fixture"},
         execution_options=options) for member, (model, options) in enumerate(together)]
@@ -94,9 +111,20 @@ def test_hybrid_original_model_callbacks_and_packed_edges_equal_standalone_words
             "scope": "resident nest component integration gate", "production_step": False}),
         completion_wait=cp.cuda.get_current_stream().synchronize, array_module=cp)
     receipt = batch.execute()
+    # Six steps of the parent, eighteen of its nest and six feedbacks; no launch at all with the set off.
+    assert alone == members * 30 * pressure and len(folds) == 2 * alone
+    for model, _ in together if pressure else ():
+        # A file written now: the pressure made from it lies between its own two extremes, everywhere.
+        state = model.root.state
+        low, high = (state.existing_scratch(slot) for slot in severe.PRESSURE_SLOTS)
+        frame = [cp.zeros_like(low), cp.zeros_like(low)]
+        fold(state, frame)
+        assert float(low.min()) > 5e4 and bool((low < high).all())
+        assert bool((low <= frame[0]).all()) and bool((frame[1] <= high).all()), float((frame[1] - high).max())
     assert [_words(cp, model) for model, _ in together] == expected
     assert any(row["packed"] and row["kind"] == "force" for row in receipt["operations"])
     assert any(row["packed"] and row["kind"] == "feedback_commit" for row in receipt["operations"])
+    assert any(row["packed"] and row["kind"] == "feedback_finalize" for row in receipt["operations"])
     assert all(not row["packed"] for row in receipt["operations"] if row["kind"] == "step")
     assert receipt["copies"]["to_originals_bytes"] > 0
     assert receipt["memory"]["ordinary_forecasts_retained_bytes"] == members * (1 << 26)
@@ -134,3 +162,10 @@ def test_edge_dependency_subset_preserves_all_original_state_and_edge_words(memb
         assert any(row["packed"] and row["kind"] == "feedback_finalize" for row in receipt["operations"])
     finally:
         batch.close()
+
+
+@pytest.fixture(autouse=True)
+def _packed_edges_exist_in_this_mode():
+    from gpuwm.wrf_exact import ENABLED
+    if ENABLED:
+        pytest.skip("strict numerics packs no nest edge: tests/test_ensemble_strict_nests_gpu.py")

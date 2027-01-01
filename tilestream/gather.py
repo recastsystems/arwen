@@ -119,6 +119,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import threading
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -1068,21 +1069,24 @@ _BATCH_OP_DTYPE = np.dtype([
 ], align=False)
 assert _BATCH_OP_DTYPE.itemsize == 112
 
-_BATCH_MEMCPY3D_PROBED = False
-_BATCH_MEMCPY3D_LIB = None
-_BATCH_MEMCPY3D_FN = None
-_BATCH_MEMCPY3D_DEVICE = None
+# Keep the library alive alongside its tested entry point. A refusal belongs
+# to the probing card alone. Only concurrent first uses of *that* card wait.
+_BATCH_MEMCPY3D = {}
+_BATCH_PROBE_LOCKS = {}
 
 
 def _batch_memcpy3d_fn():
     """Use the four-argument CUDA 13 driver call only after a same-device test."""
-    global _BATCH_MEMCPY3D_PROBED, _BATCH_MEMCPY3D_LIB, _BATCH_MEMCPY3D_FN
-    global _BATCH_MEMCPY3D_DEVICE
-    if _BATCH_MEMCPY3D_PROBED:
-        if _BATCH_MEMCPY3D_FN is not None and _runtime().getDevice() == _BATCH_MEMCPY3D_DEVICE:
-            return _BATCH_MEMCPY3D_FN
-        return None
-    _BATCH_MEMCPY3D_PROBED = True
+    device = _runtime().getDevice()
+    if device not in _BATCH_MEMCPY3D:
+        with _BATCH_PROBE_LOCKS.setdefault(device, threading.Lock()):
+            if device not in _BATCH_MEMCPY3D:
+                _BATCH_MEMCPY3D[device] = _probe_batch_memcpy3d()
+    result = _BATCH_MEMCPY3D[device]
+    return None if result is None else result[1]
+
+
+def _probe_batch_memcpy3d():
     import os
     if os.environ.get("GPUWM_BATCH_MEMCPY", "1").strip().lower() in ("0", "false", "off", "no"):
         return None
@@ -1164,10 +1168,7 @@ def _batch_memcpy3d_fn():
         s.synchronize()
     if not np.array_equal(h_out, expected):
         return None
-    _BATCH_MEMCPY3D_LIB = lib
-    _BATCH_MEMCPY3D_DEVICE = rt.getDevice()
-    _BATCH_MEMCPY3D_FN = fn
-    return fn
+    return lib, fn
 
 
 def _east_tail(c):
@@ -1181,7 +1182,7 @@ def _east_tail(c):
 class _HostBatch:
     """Batch H2D or D2H pitched 3-D copies via CUDA 13 ``cudaMemcpy3DBatchAsync``."""
 
-    __slots__ = ("_fn", "copies", "names", "_cache", "_tail", "padding_bytes")
+    __slots__ = ("_fn", "_device", "copies", "names", "_cache", "_tail", "padding_bytes")
 
     @classmethod
     def build(cls, copies):
@@ -1203,6 +1204,7 @@ class _HostBatch:
 
     def __init__(self, fn, copies):
         self._fn = fn
+        self._device = _runtime().getDevice()
         self.copies = copies
         self.names = tuple(dict.fromkeys(c.name for c in copies))
         self._cache: dict = {}
@@ -1328,7 +1330,7 @@ class _HostBatch:
         if _has_pageable_fallback and any(pageable_fallback(host[n]) for n in self.names):
             return (), self.copies
         device = rt.getDevice()
-        if device != _BATCH_MEMCPY3D_DEVICE:
+        if device != self._device:
             return (), self.copies
         stage = 0
         if self._tail and self.copies[0].memkind == rt.memcpyDeviceToHost:
@@ -1413,9 +1415,13 @@ def _halo_inputs(plan, src, dst, keys):
 
 def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
                       dst: Mapping[str, Any], ops, ring_fields: frozenset[str], *,
-                      interior_only: frozenset[str] = frozenset()) -> "TilePlan":
-    """Gather owned diagnostics and skip cells overwritten by ring patches."""
-    if not (ops or interior_only) or plan.direction != "gather":
+                      interior_only: frozenset[str] = frozenset(),
+                      edge_only: frozenset[str] = frozenset(), edge: int = 1) -> "TilePlan":
+    """Gather owned diagnostics and skip cells overwritten by ring patches.
+
+    Of a name in ``edge_only`` a window takes the ``edge`` outermost rows and columns of the DOMAIN that lie in it.
+    """
+    if not (ops or interior_only or edge_only) or plan.direction != "gather":
         return plan
     rt = _runtime()
     if any(c.memkind != rt.memcpyHostToDevice for c in plan.copies):
@@ -1427,7 +1433,7 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
         cuts_by_kind.setdefault(o.band.kind, []).append(
             (o.ty0, o.ty0 + o.h, o.tx0, o.tx0 + o.w)
         )
-    if not cuts_by_kind and not interior_only:
+    if not cuts_by_kind and not interior_only and not edge_only:
         return plan
 
     out: list[_FieldCopy] = []
@@ -1448,6 +1454,21 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
                 spec.j0, spec.i0, spec.j0 - spec.cj0, spec.i0 - spec.ci0,
                 spec.interior_ny, spec.interior_nx, 1,
                 src_pitch=c.src_pitch, dst_pitch=c.dst_pitch))
+            changed = True
+            continue
+        if name in edge_only:
+            spec = plan.spec
+            if (geometry_kind(c.kind) != "mass" or spec.periodic_x or spec.periodic_y or c.dst_x or c.dst_y
+                    or c.w_bytes != spec.cnx * c.itemsize or c.height != spec.cny
+                    or c.src_x != spec.ci0 * c.itemsize or c.src_y != spec.cj0):
+                return plan
+            inside = (min(max(edge - spec.cj0, 0), spec.cny), max(min(spec.ny - edge - spec.cj0, spec.cny), 0),
+                      min(max(edge - spec.ci0, 0), spec.cnx), max(min(spec.nx - edge - spec.ci0, spec.cnx), 0))
+            for y, z, x, r in _remaining_rects(spec.cny, spec.cnx, [inside]):
+                out.append(_FieldCopy(
+                    name, c.kind, c.itemsize, c.memkind, src[name].shape, dst[name].shape,
+                    spec.cj0 + y, spec.ci0 + x, y, x, z - y, r - x, c.depth,
+                    src_pitch=c.src_pitch, dst_pitch=c.dst_pitch))
             changed = True
             continue
         if name not in ring_fields:
@@ -1474,7 +1495,7 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
         return plan
     return TilePlan(
         "gather", plan.spec, out,
-        (plan.signature, "ring-trimmed", interior_only), plan.field_names,
+        (plan.signature, "ring-trimmed", interior_only, edge_only, edge), plan.field_names,
     )
 
 
@@ -1528,10 +1549,9 @@ class TilePlan:
         read here, so a double-buffered pipeline can reuse one plan across
         two tile buffers with the same shapes.
         """
-        import cupy as cp
-
         rt = _runtime()
         if stream is None:
+            import cupy as cp
             stream = cp.cuda.get_current_stream()
         stream_ptr = int(getattr(stream, "ptr", stream))
 
@@ -1805,17 +1825,10 @@ _FALLBACK_CACHE: dict[int, tuple[Any, dict]] = {}
 
 def _plan_cache(spec) -> dict:
     try:
-        cache = spec.__dict__.get("_tilestream_plan_cache")
-        if cache is None:
-            cache = {}
-            spec.__dict__["_tilestream_plan_cache"] = cache
-        return cache
+        return spec.__dict__.setdefault("_tilestream_plan_cache", {})
     except (AttributeError, TypeError):
-        entry = _FALLBACK_CACHE.get(id(spec))
-        if entry is None or entry[0] is not spec:
-            entry = (spec, {})           # strong ref keeps id(spec) valid
-            _FALLBACK_CACHE[id(spec)] = entry
-        return entry[1]
+        # The strong reference keeps id(spec) valid.
+        return _FALLBACK_CACHE.setdefault(id(spec), (spec, {}))[1]
 
 
 def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
@@ -1830,8 +1843,14 @@ def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
     identical shape (the double-buffered pipeline) share one entry.  ``nz``
     is part of the key because it decides the stagger classification.
     """
-    key = (_signature(direction, src_arrays, dst_arrays),
-           allow_pageable, require_full_gather, nz, tuple(sorted(global_keys)), domain_shape)
+    # A plan owns a mutable pitched descriptor and device-tested batches.
+    # A shared spec must not give those to two concurrent workers, even if
+    # both are exercising the schedule on the same card.
+    signature = _signature(direction, src_arrays, dst_arrays)
+    on_card = any(field[-1] == "device" for side in signature[1:] for field in side)
+    device = _runtime().getDevice() if on_card else None
+    key = (threading.get_ident(), device, signature, allow_pageable, require_full_gather,
+           nz, tuple(sorted(global_keys)), domain_shape)
     cache = _plan_cache(spec)
     plan = cache.get(key)
     if plan is None:

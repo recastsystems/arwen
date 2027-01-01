@@ -25,6 +25,7 @@ import os
 from fractions import Fraction
 from pathlib import Path
 import queue
+import re
 import stat
 import sys
 import threading
@@ -1259,6 +1260,11 @@ def record_history_written(path) -> None:
 class WrfoutWriter:
     """The product-tape writer.
 
+    For a Cartesian history without a declared start, the first frame
+    sets START_DATE. Supply it in global_attrs when the run began earlier
+    (including when splitting a run across files). Give the domain by
+    GRID_ID or a wrfout_dNN filename for rendering.
+
     ``engine`` selects which library puts the bytes on disk (see
     :data:`WRFOUT_WRITER_ENV`).  The DEFAULT is the Rust classic writer;
     ``engine="python"`` (or ``GPUWM_WRFOUT_WRITER=python``) is the
@@ -1374,6 +1380,10 @@ class WrfoutWriter:
         })
         if global_attrs:
             ds.setncatts(dict(global_attrs))
+        if ds.MAP_PROJ == 0 and not hasattr(ds, "GRID_ID"):
+            domain = re.match(r"wrfout_d(\d{2})(?!\d)", self._final_path.name)
+            if domain and int(domain[1]):
+                ds.setncattr("GRID_ID", int(domain[1]))
         # The physics parameter set this process runs, when it runs one
         # (gpuwm.physics_params).  A default run writes nothing here, so
         # its file is the file it always was.
@@ -1391,10 +1401,13 @@ class WrfoutWriter:
         self._n = 0
         self._times = []
         self._closed = False
+        # An inferred first date is enough to label a map. Step indices
+        # require a start and a step declared together at schema creation.
+        self._step_clock = hasattr(ds, "START_DATE") and hasattr(ds, "DT")
         self._declared_fields: frozenset[str] | None = None
         if field_schema is not None:
             schema = dict(field_schema)
-            if hasattr(ds, "START_DATE") and hasattr(ds, "DT"):
+            if self._step_clock:
                 schema.setdefault("XTIME", np.asarray(0.0, dtype=np.float32))
                 schema.setdefault(
                     "ITIMESTEP", np.asarray(0, dtype=np.int32))
@@ -1642,8 +1655,7 @@ class WrfoutWriter:
             "west_east", "west_east_stag", "south_north",
             "south_north_stag", "west_east_subgrid", "south_north_subgrid"))
         if spatial:
-            time_link = (" XTIME" if hasattr(self.ds, "START_DATE")
-                         and hasattr(self.ds, "DT") else "")
+            time_link = " XTIME" if self._step_clock else ""
             if name in SFIRE_FINE_FIELDS:
                 var.coordinates = "FXLONG FXLAT" + time_link
             elif name in ("XLAT_U", "XLONG_U"):
@@ -1662,7 +1674,7 @@ class WrfoutWriter:
 
     def _time_coordinate_fields(self, time_str: str) -> dict[str, np.ndarray]:
         """WRF XTIME/ITIMESTEP values derived from bound start time and DT."""
-        if not hasattr(self.ds, "START_DATE") or not hasattr(self.ds, "DT"):
+        if not self._step_clock:
             return {}
         try:
             valid = datetime.strptime(time_str, "%Y-%m-%d_%H:%M:%S")
@@ -1728,6 +1740,15 @@ class WrfoutWriter:
             if name not in self.ds.variables:
                 self._create_variable(name, self._dims_for(name, arr.shape))
             arrays[name] = arr
+        if (t == 0 and len(encoded) == 19 and self.ds.MAP_PROJ == 0
+                and not hasattr(self.ds, "START_DATE")
+                and not hasattr(self.ds, "SIMULATION_START_DATE")):
+            try:
+                datetime.strptime(time_str, _WRF_GLOBAL_DATE_FORMAT)
+            except ValueError:
+                pass  # Leave non-calendar records unlabelled.
+            else:
+                self.ds.setncattr("START_DATE", time_str)
         # The maps of a running forecast are drawn from this frame in shared memory while its file is written. Both
         # history writers come through here, and nothing in there can fail the frame.
         from gpuwm.io import frame_box
@@ -1964,23 +1985,9 @@ def wrf_axis_array(name, array, *, nx: int, ny: int, nz: int):
 
 
 def _wrf_start_history_t(state):
-    """Strict mode: the T a domain's frame writes when it is not t_2, or ``None``.
-
-    WRF's history T is th_phy_m_t0, which only the input sets before the
-    first step; THM is t_2.  A WRF-file nest's adjust_tempqv and a parent's
-    initial feedback move t_2 but not th_phy_m_t0, so until the domain's
-    first step (no carried strict muts yet) T is the file's word
-    (gpuwm.ingest.wrfinput_nest_initial.finish_strict_nest_start).
-    """
-    if not _WRF_EXACT:
-        return None
-    from gpuwm.state_serialization_contract import carried_wrf_muts
-    start_t = getattr(state, "_wrf_start_history_t", None)
-    if start_t is not None and carried_wrf_muts(state) is None:
-        return start_t
-    # After the first step: th_phy_m_t0 where it parts from t_2, a
-    # parent's (gpuwm.core.nest_round_trip.th_phy_m_t0_after_step).
-    return getattr(state, "_wrf_th_phy_m_t0", None)
+    """Strict mode: the T a domain's frame writes when it is not t_2, or ``None`` (strict_history_t)."""
+    from gpuwm.state_serialization_contract import strict_history_t
+    return strict_history_t(state) if _WRF_EXACT else None
 
 
 def _start_gust(fields, state):
@@ -2202,6 +2209,8 @@ class AsyncDomainWrfoutWriter:
     history_selection = None
     _pace = None
     _capacity_wait_s = 0.0
+    #: This frame is the third or a later one in memory: it takes ordinary memory, which goes back when it is written.
+    _beyond = False
     #: Set by the first frame the stepping thread had to wait with.
     _on_card = False
     _card_off = False            # the kernel cannot be built here: the processor keeps the frames
@@ -2322,6 +2331,8 @@ class AsyncDomainWrfoutWriter:
             target=self._worker, name=f"gpuwm-wrfout-{id(self):x}",
             daemon=True)
         self._thread.start()
+        from tilestream.hoststore import spare_memory
+        spare_memory(self)
 
     def _device_context(self):
         # CPU-only writer shells have no CUDA owner. Real writers always do.
@@ -2390,16 +2401,19 @@ class AsyncDomainWrfoutWriter:
                     f"domain's writer: {peer[1]}"), peer[0]) from peer[0]
             raise RuntimeError("per-domain wrfout writing was aborted")
 
-    def _before_history(self, next_bytes=0):
+    def _before_history(self, next_bytes=0, path=None, *, from_card=False):
         """Limit outstanding work before allocating another staging slab.
 
         One producer owns submit. Count through close and SHA, even after
         the staging views became reusable, but not the one frame whose SHA
         the native library takes meanwhile. A changing output selection is
         checked again at admission with the actual byte count.
+
+        A frame ``from_card`` may be the third or a later one where system
+        memory has the room for it.
         """
-        from gpuwm.io.history_pacing import second_fits
-        self._capacity_wait_s = 0.0
+        from gpuwm.io.history_pacing import another_fits, second_fits
+        self._capacity_wait_s, self._beyond = 0.0, False
         if self._pace is None:
             return
         with self._condition:
@@ -2410,11 +2424,30 @@ class AsyncDomainWrfoutWriter:
                         and second_fits(max(size, next_bytes),
                                         self._pending_budget_bytes())):
                     break
+                if (from_card and not self._pace.two_frames_only
+                        and self._pending + self._identity_pending - self._apart > 1
+                        and another_fits(size, next_bytes, self._pending_budget_bytes())):
+                    self._check_admission_liveness()
+                    self._beyond = True
+                    break
                 self._check_admission_liveness()
                 started = time.perf_counter()
                 self._condition.wait(timeout=_ASYNC_WRITER_POLL_SECONDS)
                 self._capacity_wait_s += time.perf_counter() - started
         self._raise_failure()
+        if path is not None:
+            self._pace.waited(self._capacity_wait_s, Path(path).parent)
+
+    @property
+    def nbytes(self) -> int:
+        """What the frames beyond the second hold: a store or a checkpoint that is short of memory may ask for it."""
+        with self._condition:
+            return self._pending_bytes * max(0, self._pending - 2) // max(1, self._pending)
+
+    def release(self) -> None:
+        """Wait until the disk has taken the frames beyond the second (:func:`tilestream.hoststore.release_spare`)."""
+        if threading.current_thread() is not self._thread:
+            self.wait_unread(2)
 
     @property
     def unread(self) -> int:
@@ -2587,7 +2620,7 @@ class AsyncDomainWrfoutWriter:
         return {}, ()
 
     def _store_on_card(self, state, device_fields, keep) -> tuple[dict, tuple]:
-        """Compress the frame on the card once the forecast has waited for its writer.
+        """Compress the frame on the card once two frames wait for the writer.
 
         Returns the fields by ``id`` of their array and the device buffers
         they are downloaded from; nothing where the writer keeps up, the
@@ -2596,7 +2629,7 @@ class AsyncDomainWrfoutWriter:
         """
         from gpuwm.io import nc_writer_bridge
 
-        if self._capacity_wait_s > 0 and not self._card_off:
+        if (self._capacity_wait_s > 0 or self._beyond) and not self._card_off:
             self._on_card = True
         if (not self._on_card or self._pace is None or not self._pace.late or self._pace.stopping
                 or self.frame_sink is not None or not self.write_files
@@ -2693,7 +2726,7 @@ class AsyncDomainWrfoutWriter:
                   file=sys.stderr, flush=True)
         parts = frame.data if isinstance(frame.data, list) else [frame.data]
         starts = np.cumsum([0] + [int(part.size) for part in parts]).tolist()
-        memory, host = download_buffer(cp, (whole_steps(starts[-1]),), np.uint8, "history")
+        memory, host = download_buffer(cp, (whole_steps(starts[-1]),), np.uint8, "history", lock=not self._beyond)
         host = host[:starts[-1]]
         fields = {}
         for (key, value), chunks in zip(arrays.items(), frame.chunks):
@@ -2799,7 +2832,7 @@ class AsyncDomainWrfoutWriter:
                     selected = {**(extra_fields or {}), **device_fields}
                     self._before_history(sum(
                         int(getattr(selected[name], "nbytes", 0)) + 512
-                        for name in keep))
+                        for name in keep), path, from_card=True)
                 stored, buffers = self._store_on_card(state, device_fields, keep)
                 staged_keep = {name for name in keep if id(device_fields.get(name)) not in stored}
                 self._room_for(sum({id(v): int(v.nbytes) for name, v in device_fields.items()
@@ -2856,7 +2889,7 @@ class AsyncDomainWrfoutWriter:
                                               else cp.ascontiguousarray(value))
                                 from gpuwm.core.optional_pinned import download_buffer
                                 memory, host = download_buffer(
-                                    cp, source.shape, source.dtype, "history")
+                                    cp, source.shape, source.dtype, "history", lock=not self._beyond)
                                 source.get(out=host, stream=producer, blocking=True)
                                 pinned_refs.append(memory)
                                 aliases[key] = host
@@ -2899,7 +2932,7 @@ class AsyncDomainWrfoutWriter:
                             continue
                         array = value
                         from gpuwm.core.optional_pinned import download_buffer
-                        memory, host = download_buffer(cp, array.shape, array.dtype, "history")
+                        memory, host = download_buffer(cp, array.shape, array.dtype, "history", lock=not self._beyond)
                         array.get(out=host, stream=self.stream, blocking=memory is None)
                         host_fields[name] = staged[key] = host
                         device_refs.append(array)
@@ -2975,10 +3008,11 @@ class AsyncDomainWrfoutWriter:
             produced, history_selection,
             self._frame_lead_seconds(valid_time, global_attrs))
         if self._pace is not None:
+            self._pace.in_tiles()
             size = (int(deferred.nbytes) if deferred is not None
                     else _frame_nbytes(frame))
             self._before_history(size + _frame_nbytes(extra_fields)
-                                 + int(getattr(refl_field, "nbytes", 0)))
+                                 + int(getattr(refl_field, "nbytes", 0)), path)
         if hasattr(deferred, "take"):
             # A tiled domain's: into memory of its own, before the next step.
             refl_field = deferred.take(keep, self, refl_field if "REFL_10CM" in keep else None)
@@ -3835,11 +3869,12 @@ class PerDomainWrfoutWriters:
                 static_fields=static_fields),
             abort_event=self._abort_event,
             grid_id=grid_id,
-            # Only [simulated_radar] listens for a late domain's frames.
-            # Without it a spawned nest reports nothing, exactly as 2.8.3
-            # wrote it: no output_committed events for those frames.
+            # THE BREAKAGE THIS PREVENTS: a nest that starts during the run
+            # (a storm nest, a nest with a start of its own) told nobody of
+            # its frames, so its maps were drawn after the run's end and
+            # were on no page.
             landing_observer=(self._notify_output if self._simulated_radar is not None
-                              else None),
+                              else self._output_observer),
             history_selection=self._selection_for(node.cfg),
             device=_domain_output_device(node.state))
         if self._frame_sink is not None:
@@ -4000,6 +4035,7 @@ class PerDomainWrfoutWriters:
             return
         from gpuwm.core.rasm import files_due,HISTORY as RASM_HISTORY
         from gpuwm.core.clwrf import HISTORY as CL_HISTORY
+        from gpuwm.filesystem_paths import time_in_name
         from gpuwm.io.history_selection import HistorySelection
         seconds=ticks/node.clock.tick_den
         valid=self.start_time+timedelta(seconds=seconds)
@@ -4018,7 +4054,7 @@ class PerDomainWrfoutWriters:
             streams.append((6,tuple(row[0] for key,row in RASM_HISTORY.items() if key.endswith('_diurn'))))
         writer=self._writers[node.cfg.grid_id]
         for stream,names in streams:
-            path=self.output_dir/f"auxhist{stream}_d{node.cfg.grid_id:02d}_{valid:%Y-%m-%d_%H:%M:%S}"
+            path=self.output_dir/f"auxhist{stream}_d{node.cfg.grid_id:02d}_{time_in_name(f'{valid:%Y-%m-%d_%H:%M:%S}')}"
             if path in self._published_paths:
                 raise RuntimeError(f'duplicate native auxiliary alarm: {path}')
             self._published_paths.add(path)

@@ -255,10 +255,10 @@ def test_nightly_builds_the_fetcher_before_the_files_that_need_it(workflow):
     target = build["env"]["CARGO_TARGET_DIR"]
     assert target.startswith("${{ runner.temp }}/"), target
     assert tests["env"]["GPUWM_RW_FETCH"] == target + "/release/rw_fetch"
-    # The same toolchain pin and cargo flags as ci.yml's fetcher-only leg.
-    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    for line in build["run"].splitlines():
-        assert line.strip() in ci, line
+    # The same toolchain pin and cargo flags as the action that builds every library.
+    action = (ROOT / ".github/actions/build-native/action.yml").read_text(encoding="utf-8")
+    assert "rustup toolchain install 1.94.0 --profile minimal" in build["run"] and "rustup toolchain install 1.94.0 --profile minimal" in action
+    assert "cargo build --release --locked --offline -p rw-fetch" in build["run"] and "cargo build --release --locked --offline" in action
 
 
 def test_publish_selection_has_no_unbuilt_stage1_native_dependencies(workflow):

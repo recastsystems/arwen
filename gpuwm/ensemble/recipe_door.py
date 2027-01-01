@@ -1951,6 +1951,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
     # Each distinct member configuration's kernels compile beside the
     # preparation and are joined before the runner starts (kernel_warm).
     from gpuwm.ensemble.kernel_warm import EnsembleKernelWarm
+    from gpuwm.core import arwen_plus
     kernel_warm = EnsembleKernelWarm(root)
     from gpuwm.ingest.preparation_workers import CompanionTurns
     companion_turns = None
@@ -2085,7 +2086,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                                          order=member.index, leader=leader, folder=row["folder"],
                                          fetched=row["fetched"] if leader else None)
                     try:
-                        with bound_horizontal(horizontal_banks.get(binding.source_key)):
+                        with bound_horizontal(horizontal_banks.get(binding.source_key)), arwen_plus.beside_others():
                             result = prepare_member(
                                 member_config, member_experiment, source=member.trajectory.source,
                                 directory=directory, downloads=case_root, geog_root=geog_root,

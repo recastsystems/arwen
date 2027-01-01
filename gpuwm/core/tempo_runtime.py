@@ -989,8 +989,14 @@ class TempoRuntime:
                     state["n"] = n
                 return state["cols"], state["work"]
 
+            get.drop = state.clear
             self._radii = (module, cp.asarray(self._blob64_prefix), ctx_dtype(self.version, False), (batch, get))
         return self._radii
+
+    def drop_radii_work(self):
+        """Give back the 1 GiB of column work :meth:`gfs_radii` keeps between calls, where no call follows."""
+        if self._radii is not None:
+            self._radii[3][1].drop()
 
     def initialize_mpas_surface_emission(self, nwfa, depth, area, output):
         depth = cp.ascontiguousarray(depth, dtype=cp.float64)

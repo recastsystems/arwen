@@ -39,7 +39,7 @@ class AirNowStationSource:
     """
     def __init__(self, table_path):
         self.path = Path(table_path)
-        self.record = json.loads(self.path.with_suffix(".json").read_text())
+        self.record = json.loads(self.path.with_suffix(".json").read_text(encoding="utf-8"))
         if self.record.get("schema") != "gpuwm-obs.airnow-table.v1":
             raise ValueError("not an AirNow table record")
         if self.record.get("table_schema") != "gpuwm-obs.table.v2":

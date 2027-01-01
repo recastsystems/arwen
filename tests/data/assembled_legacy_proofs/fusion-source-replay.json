@@ -1,12 +1,12 @@
 {
   "schema": "measured-fusion-source-replay-v1",
-  "base": "02daa8a76008d787ed0db3ec44f74d7bbff31b06",
-  "tip": "a3646e9cdf722dacb90b3df69e3aa0d04e927141",
+  "base": "a3646e9cdf722dacb90b3df69e3aa0d04e927141",
+  "tip": "f6bfe0a34cfd8c9a6412075b6f2971ff9fae9556",
   "sources": {
     "gpuwm/core/acoustic.py": {
       "before": {
-        "bytes": 51924,
-        "sha256": "1995ad66bff623b8a4b9e9c39e1b611dbe83070f34305e0a4fa2e85455b39670"
+        "bytes": 53098,
+        "sha256": "08175d252b75b902afc7347d1c4e6d9e8f2e6531d23a7f802248e9af19b04782"
       },
       "after": {
         "bytes": 53098,
@@ -15,12 +15,12 @@
     },
     "gpuwm/core/dycore.py": {
       "before": {
-        "bytes": 356747,
-        "sha256": "815afd777241c0c088bc3d78e91114ad4158b8ea077c7dfb80a6f7904a8c49c9"
-      },
-      "after": {
         "bytes": 368444,
         "sha256": "e1fbfad934078249634eef362ec7805d9526a67d69ee4e85036c65e6e79dbbad"
+      },
+      "after": {
+        "bytes": 371114,
+        "sha256": "b2b06958d2c8e0fbceb594499599b66fe81a084425a3657cd48ab1b577bea2b7"
       }
     }
   },
@@ -48,25 +48,25 @@
     }
   },
   "artifacts": {
-    "base-coordinate/source-audit.json": "9c3ec7ba5e9061b23e696cc53383946e79d8c400d04510b8907d1d206189e954",
-    "base-coordinate/direct-native-proof.json": "531364e7e62f2e42dbe5b0cd6fc3dab686af14daab88ea65e510bc77d84bf139",
-    "tip-coordinate/source-audit.json": "386d23e4197272f363e05536dc43c41e2e7b752f51025d51c9d33a05b2b83f42",
-    "tip-coordinate/direct-native-proof.json": "5385fbbf2f82fcd1c3e396949d99db35a95306dc2d61978f9eb0dff60a13b504",
-    "base-drivers/source-audit.json": "8c4de13bed0b4476f5c354b4a951d00627696782dbc96d256a6c6efbb8cef82f",
-    "base-drivers/horizontal-driver.json": "50821e0b1687ac40d82f68a8899d9ba6098fe744cc5432f352014dfe98194689",
-    "base-drivers/vertical-driver.json": "dc885ef548db054fe70741b907fe880939b2e01e655b70fd56453b693d7310f1",
-    "base-drivers/km-mutations.json": "ae5ad465e9bd4262f945e04cf3d8b5563957af4a1f7d2ac7a4f7db305369d57a",
-    "tip-drivers/source-audit.json": "e61b7693e2b60870744223da4ab172a6e798b6634527da5e499b216bdc69d2ec",
-    "tip-drivers/horizontal-driver.json": "50821e0b1687ac40d82f68a8899d9ba6098fe744cc5432f352014dfe98194689",
-    "tip-drivers/vertical-driver.json": "dc885ef548db054fe70741b907fe880939b2e01e655b70fd56453b693d7310f1",
-    "tip-drivers/km-mutations.json": "ae5ad465e9bd4262f945e04cf3d8b5563957af4a1f7d2ac7a4f7db305369d57a",
-    "base-acoustic/source-audit.json": "8b5ed5527b86189e01c14efab2919f16ceaf39e98abc73b41ccff13ab1625977",
-    "base-acoustic/acoustic-published-default-proof.json": "d62e708090ac0515c2f7a093ec5629c189c5d82f94ffef881601c1eea88b2558",
-    "tip-acoustic/source-audit.json": "af8d06aa20ff208b9279cac1f6bb89b43f00e97ee039016776d77ae5e7eb67f0",
-    "tip-acoustic/acoustic-published-default-proof.json": "0a3f0042a6e019cc67e14e66963231608ab23a8b04bef825e35c1a4ba3099d37"
+    "base-coordinate/source-audit.json": "3b76d7029dedd2edf323e589361c70816b647c9ec9a0ea57850443989359a138",
+    "base-coordinate/direct-native-proof.json": "95ff21bead700a9e5f8a6111d88b2dbc01cffff680a829fdc537ea95004da7db",
+    "tip-coordinate/source-audit.json": "f9557e78d5dee868c3cf3aad75ba3d1fa2ab049795a11516ed5ee802f07703c8",
+    "tip-coordinate/direct-native-proof.json": "2c5ad1fa6a3fd7fbf848cd5ae91ba360fbf62e3926870e9347833a96b89293f8",
+    "base-drivers/source-audit.json": "37009546fe0246b6967fbb5efaa8b5be459594987beb47ba3640c501c0bdd7d1",
+    "base-drivers/horizontal-driver.json": "483371fe47635da490628d8a45178e4e347401c0eb2661d220816ac0a6a4621f",
+    "base-drivers/vertical-driver.json": "51409262b76169dfbefcad30e0eb0bf54f90f01e44ac521d87676116ea08857f",
+    "base-drivers/km-mutations.json": "8cdaae53607a91e512baaf09f2ef4a42e16fa771f2f530d32c2c9dceac417668",
+    "tip-drivers/source-audit.json": "4cd096f83f31800c7a72566d81a2d5582e8fdbe24ac6ab925ceb2a48c53804f2",
+    "tip-drivers/horizontal-driver.json": "483371fe47635da490628d8a45178e4e347401c0eb2661d220816ac0a6a4621f",
+    "tip-drivers/vertical-driver.json": "51409262b76169dfbefcad30e0eb0bf54f90f01e44ac521d87676116ea08857f",
+    "tip-drivers/km-mutations.json": "8cdaae53607a91e512baaf09f2ef4a42e16fa771f2f530d32c2c9dceac417668",
+    "base-acoustic/source-audit.json": "8be9d96b70429461744a0ccad1f0114594da8385d076fcbd68dfc418fe514c72",
+    "base-acoustic/acoustic-published-default-proof.json": "1662c6c9de8a5779759c0f413660f439f5864d91acd80e706d25d29a6de96dcf",
+    "tip-acoustic/source-audit.json": "eca2ac85ee66db9f96b18927dfca2772b25381877acfc578a4ee835a6dd82b4a",
+    "tip-acoustic/acoustic-published-default-proof.json": "0315e63d2408b84036ab5ea3771dde18fef190b8be867fca8d0fa5589755ff88"
   },
   "capture_identity": {
-    "device": "b'NVIDIA GeForce RTX 5090'",
+    "device": "b'NVIDIA GeForce RTX 5070 Ti'",
     "compute_capability": [
       12,
       0
@@ -119,80 +119,6 @@
   },
   "source_inputs": {
     "base-coordinate": {
-      "gpuwm/core/kernels/smag2d.cu": {
-        "sha256": "cd688dff0fa7f2cfd43b05399ddf6b323b263b095efa086d4b63ac53cb7661af",
-        "bytes": 145417
-      },
-      "gpuwm/core/kernels/diff_opt1.cu": {
-        "sha256": "496d0265ad3f56c960f5a50c67709a994f1e19f90105a313fdf83c38145e739b",
-        "bytes": 14229
-      },
-      "gpuwm/core/kernels/common.cuh": {
-        "sha256": "c78b17cb02ef67a2ad24d19e06e1129d7d5bcda74b972b38470fd33a6e58ff43",
-        "bytes": 332
-      },
-      "gpuwm/core/kernels/__init__.py": {
-        "sha256": "5dae92f0d1ad9117cc406f56113ad7b4aee39b84f0ec7bcf5293a4c9f0aca11e",
-        "bytes": 129494
-      },
-      "gpuwm/core/constants.py": {
-        "sha256": "5f1878bc3bb2b13f458814d7dc43a0062ac7e6c16363397ebda29169481d2c35",
-        "bytes": 5308
-      },
-      "gpuwm/core/dycore.py": {
-        "sha256": "815afd777241c0c088bc3d78e91114ad4158b8ea077c7dfb80a6f7904a8c49c9",
-        "bytes": 356747
-      },
-      "gpuwm/nvrtc_ptx_cache.py": {
-        "sha256": "5923452bc82a276b1c81f8f16d696d5194bd84c8d7d67629f6b8a3d56f3ad844",
-        "bytes": 15959
-      },
-      "gpuwm/wrf_exact.py": {
-        "sha256": "1793507729dfdcc2acb51e4e01a0414bc7617d99f18f3662a0d027fee9eefce7",
-        "bytes": 7091
-      },
-      "gpuwm/verify/smallstep_oracle.py": {
-        "sha256": "8e8db7b72c07bdbe62c9ae7d2ecc4dd66331dbcabd6c1dc87f93d63659f2fb39",
-        "bytes": 6068
-      },
-      "gpuwm/core/fp32_ulp.py": {
-        "sha256": "e7a63f76f5457bddcb16ecf28288c25ba210a372aa31e5c8f6a5eb136f01cfe2",
-        "bytes": 7856
-      },
-      "tools/assembled_legacy_replay.py": {
-        "sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
-        "bytes": 22340
-      },
-      "tools/wrf_diffopt1_oracle/capture.py": {
-        "sha256": "aedbec22cffb8ae351d92be9afe24780cccc847323bd59783f01fea476ab6df7",
-        "bytes": 9788
-      },
-      "tools/wrf_diffopt1_oracle/model_case.py": {
-        "sha256": "2cda07b2ca5a32e60f4ac6032e0f0231c01dff99abbad17894b09a75313dadc1",
-        "bytes": 3506
-      },
-      "tools/wrf_diffopt1_oracle/source_transition.py": {
-        "sha256": "8f9d2f1ea4a4a443cb807c4d218f8388dfe0939985ba3807d12605cb5353ed93",
-        "bytes": 6716
-      },
-      "tests/data/wrf471_diff_opt1/wrf471.npz": {
-        "sha256": "461e735c1105391e5b9f095e0a1d188d80d36624b6d18ba38b685b1355c09788",
-        "bytes": 1357832
-      },
-      "tests/data/wrf471_diff_opt1/wrf471.json": {
-        "sha256": "1db2eb92cb3ab286f304136678e6df5af95002a42c22f91ce30b49d6010f28d8",
-        "bytes": 17277
-      },
-      "tests/data/wrf471_diff_opt1/merged-gpu.npz": {
-        "sha256": "508de1e310977aabf905ee01a2ec55b1d42302ca6b3fae93c90e2c81e0463de5",
-        "bytes": 491382
-      },
-      "tests/data/wrf471_diff_opt1/merged-gpu.json": {
-        "sha256": "80d741474fa131f1f7f9935f936acd896d524b2c08b3a63b8aba38db0ad728e9",
-        "bytes": 45013
-      }
-    },
-    "tip-coordinate": {
       "gpuwm/core/kernels/smag2d.cu": {
         "sha256": "cd688dff0fa7f2cfd43b05399ddf6b323b263b095efa086d4b63ac53cb7661af",
         "bytes": 145417
@@ -266,73 +192,81 @@
         "bytes": 45013
       }
     },
-    "base-acoustic": {
-      "gpuwm/core/kernels/acoustic.cu": {
-        "sha256": "0b3db7972296e83963b0291f35b3b74e0633b16711a67267a4b2d826f2a5729a",
-        "bytes": 128809
+    "tip-coordinate": {
+      "gpuwm/core/kernels/smag2d.cu": {
+        "sha256": "cd688dff0fa7f2cfd43b05399ddf6b323b263b095efa086d4b63ac53cb7661af",
+        "bytes": 145417
+      },
+      "gpuwm/core/kernels/diff_opt1.cu": {
+        "sha256": "496d0265ad3f56c960f5a50c67709a994f1e19f90105a313fdf83c38145e739b",
+        "bytes": 14229
       },
       "gpuwm/core/kernels/common.cuh": {
         "sha256": "c78b17cb02ef67a2ad24d19e06e1129d7d5bcda74b972b38470fd33a6e58ff43",
         "bytes": 332
       },
       "gpuwm/core/kernels/__init__.py": {
-        "sha256": "5dae92f0d1ad9117cc406f56113ad7b4aee39b84f0ec7bcf5293a4c9f0aca11e",
-        "bytes": 129494
+        "sha256": "fbfe264c51522ec6a05fc25da927b71f1a4371ad4aa4c4be249f84ee15210751",
+        "bytes": 134507
       },
       "gpuwm/core/constants.py": {
         "sha256": "5f1878bc3bb2b13f458814d7dc43a0062ac7e6c16363397ebda29169481d2c35",
         "bytes": 5308
       },
-      "gpuwm/core/acoustic.py": {
-        "sha256": "1995ad66bff623b8a4b9e9c39e1b611dbe83070f34305e0a4fa2e85455b39670",
-        "bytes": 51924
+      "gpuwm/core/dycore.py": {
+        "sha256": "b2b06958d2c8e0fbceb594499599b66fe81a084425a3657cd48ab1b577bea2b7",
+        "bytes": 371114
       },
-      "gpuwm/verify/smallstep_vertical_oracle.py": {
-        "sha256": "36deb62e91a610d358cb0e283e2b4820273eaf44e1ae0d0775dc42eb0d671b83",
-        "bytes": 30530
-      },
-      "gpuwm/verify/smallstep_oracle.py": {
-        "sha256": "8e8db7b72c07bdbe62c9ae7d2ecc4dd66331dbcabd6c1dc87f93d63659f2fb39",
-        "bytes": 6068
-      },
-      "gpuwm/verify/default_kernel_source.py": {
-        "sha256": "79b0ad7e9cf251e22d619dc29f2aec132a1ade92c681660647819c2efa530490",
-        "bytes": 3670
-      },
-      "gpuwm/core/fp32_ulp.py": {
-        "sha256": "e7a63f76f5457bddcb16ecf28288c25ba210a372aa31e5c8f6a5eb136f01cfe2",
-        "bytes": 7856
+      "gpuwm/nvrtc_ptx_cache.py": {
+        "sha256": "7485cf05cd5a6ca623d0f0798172d81f6f175c0f3e33902e042d95dc50c961c4",
+        "bytes": 19302
       },
       "gpuwm/wrf_exact.py": {
         "sha256": "1793507729dfdcc2acb51e4e01a0414bc7617d99f18f3662a0d027fee9eefce7",
         "bytes": 7091
       },
-      "gpuwm/nvrtc_ptx_cache.py": {
-        "sha256": "5923452bc82a276b1c81f8f16d696d5194bd84c8d7d67629f6b8a3d56f3ad844",
-        "bytes": 15959
+      "gpuwm/verify/smallstep_oracle.py": {
+        "sha256": "8e8db7b72c07bdbe62c9ae7d2ecc4dd66331dbcabd6c1dc87f93d63659f2fb39",
+        "bytes": 6068
+      },
+      "gpuwm/core/fp32_ulp.py": {
+        "sha256": "e7a63f76f5457bddcb16ecf28288c25ba210a372aa31e5c8f6a5eb136f01cfe2",
+        "bytes": 7856
       },
       "tools/assembled_legacy_replay.py": {
         "sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
         "bytes": 22340
       },
-      "tools/smallstep_wrf471_oracle/vertical_workspace.py": {
-        "sha256": "ba19d104cbee78aab0ea3381f39b2e372a90737e33c5368c53c6e793a17b489b",
-        "bytes": 2174
+      "tools/wrf_diffopt1_oracle/capture.py": {
+        "sha256": "aedbec22cffb8ae351d92be9afe24780cccc847323bd59783f01fea476ab6df7",
+        "bytes": 9788
       },
-      "tests/data/wrf471_smallstep/vertical-reference.npz": {
-        "sha256": "1df27b8ead3dfd65b6c6a3059eba5ef27bf669b86d20656ad1762408f89189ad",
-        "bytes": 1926358
+      "tools/wrf_diffopt1_oracle/model_case.py": {
+        "sha256": "2cda07b2ca5a32e60f4ac6032e0f0231c01dff99abbad17894b09a75313dadc1",
+        "bytes": 3506
       },
-      "tests/data/wrf471_smallstep/cases.json": {
-        "sha256": "52993ba05d61a7778e461ea146c995e6fad67313b2444dea9d36568d7193992b",
-        "bytes": 8000
+      "tools/wrf_diffopt1_oracle/source_transition.py": {
+        "sha256": "8f9d2f1ea4a4a443cb807c4d218f8388dfe0939985ba3807d12605cb5353ed93",
+        "bytes": 6716
       },
-      "tests/data/wrf471_smallstep/real-state.npz": {
-        "sha256": "adbbb0f7a637c05f7bffc7b26ba5e6502054eb3c86a800577e6dc77ac2bab6a1",
-        "bytes": 570083
+      "tests/data/wrf471_diff_opt1/wrf471.npz": {
+        "sha256": "461e735c1105391e5b9f095e0a1d188d80d36624b6d18ba38b685b1355c09788",
+        "bytes": 1357832
+      },
+      "tests/data/wrf471_diff_opt1/wrf471.json": {
+        "sha256": "1db2eb92cb3ab286f304136678e6df5af95002a42c22f91ce30b49d6010f28d8",
+        "bytes": 17277
+      },
+      "tests/data/wrf471_diff_opt1/merged-gpu.npz": {
+        "sha256": "508de1e310977aabf905ee01a2ec55b1d42302ca6b3fae93c90e2c81e0463de5",
+        "bytes": 491382
+      },
+      "tests/data/wrf471_diff_opt1/merged-gpu.json": {
+        "sha256": "80d741474fa131f1f7f9935f936acd896d524b2c08b3a63b8aba38db0ad728e9",
+        "bytes": 45013
       }
     },
-    "tip-acoustic": {
+    "base-acoustic": {
       "gpuwm/core/kernels/acoustic.cu": {
         "sha256": "0b3db7972296e83963b0291f35b3b74e0633b16711a67267a4b2d826f2a5729a",
         "bytes": 128809
@@ -397,12 +331,78 @@
         "sha256": "adbbb0f7a637c05f7bffc7b26ba5e6502054eb3c86a800577e6dc77ac2bab6a1",
         "bytes": 570083
       }
+    },
+    "tip-acoustic": {
+      "gpuwm/core/kernels/acoustic.cu": {
+        "sha256": "0b3db7972296e83963b0291f35b3b74e0633b16711a67267a4b2d826f2a5729a",
+        "bytes": 128809
+      },
+      "gpuwm/core/kernels/common.cuh": {
+        "sha256": "c78b17cb02ef67a2ad24d19e06e1129d7d5bcda74b972b38470fd33a6e58ff43",
+        "bytes": 332
+      },
+      "gpuwm/core/kernels/__init__.py": {
+        "sha256": "fbfe264c51522ec6a05fc25da927b71f1a4371ad4aa4c4be249f84ee15210751",
+        "bytes": 134507
+      },
+      "gpuwm/core/constants.py": {
+        "sha256": "5f1878bc3bb2b13f458814d7dc43a0062ac7e6c16363397ebda29169481d2c35",
+        "bytes": 5308
+      },
+      "gpuwm/core/acoustic.py": {
+        "sha256": "08175d252b75b902afc7347d1c4e6d9e8f2e6531d23a7f802248e9af19b04782",
+        "bytes": 53098
+      },
+      "gpuwm/verify/smallstep_vertical_oracle.py": {
+        "sha256": "30f0d7f058fc412aa0d674c1923d186ea6f90ea848c8b81f3ecec9dd8d927808",
+        "bytes": 30636
+      },
+      "gpuwm/verify/smallstep_oracle.py": {
+        "sha256": "8e8db7b72c07bdbe62c9ae7d2ecc4dd66331dbcabd6c1dc87f93d63659f2fb39",
+        "bytes": 6068
+      },
+      "gpuwm/verify/default_kernel_source.py": {
+        "sha256": "79b0ad7e9cf251e22d619dc29f2aec132a1ade92c681660647819c2efa530490",
+        "bytes": 3670
+      },
+      "gpuwm/core/fp32_ulp.py": {
+        "sha256": "e7a63f76f5457bddcb16ecf28288c25ba210a372aa31e5c8f6a5eb136f01cfe2",
+        "bytes": 7856
+      },
+      "gpuwm/wrf_exact.py": {
+        "sha256": "1793507729dfdcc2acb51e4e01a0414bc7617d99f18f3662a0d027fee9eefce7",
+        "bytes": 7091
+      },
+      "gpuwm/nvrtc_ptx_cache.py": {
+        "sha256": "7485cf05cd5a6ca623d0f0798172d81f6f175c0f3e33902e042d95dc50c961c4",
+        "bytes": 19302
+      },
+      "tools/assembled_legacy_replay.py": {
+        "sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
+        "bytes": 22340
+      },
+      "tools/smallstep_wrf471_oracle/vertical_workspace.py": {
+        "sha256": "ba19d104cbee78aab0ea3381f39b2e372a90737e33c5368c53c6e793a17b489b",
+        "bytes": 2174
+      },
+      "tests/data/wrf471_smallstep/vertical-reference.npz": {
+        "sha256": "1df27b8ead3dfd65b6c6a3059eba5ef27bf669b86d20656ad1762408f89189ad",
+        "bytes": 1926358
+      },
+      "tests/data/wrf471_smallstep/cases.json": {
+        "sha256": "52993ba05d61a7778e461ea146c995e6fad67313b2444dea9d36568d7193992b",
+        "bytes": 8000
+      },
+      "tests/data/wrf471_smallstep/real-state.npz": {
+        "sha256": "adbbb0f7a637c05f7bffc7b26ba5e6502054eb3c86a800577e6dc77ac2bab6a1",
+        "bytes": 570083
+      }
     }
   },
   "generator": "tools/assembled_legacy_replay.py",
   "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
   "recorder": "tools/battery/fusion_source_receipt.py",
-  "recorder_sha256": "034d0af0801761ca264884742a4a406d073071adb3fcf0a6d76f7161dcded693",
+  "recorder_sha256": "f0e1a7ce86919fdf8fce1436b45ea3cfc77b5073b297f47afb72683b76513c97",
   "numerics": "strict",
   "scope": "unchanged base/tip words; coordinate native exact and acoustic published exact"
 }

@@ -649,7 +649,7 @@ def catalog(*, source: str | None = None) -> dict[str, Any]:
                                           described_in or "the default suite with this scheme swapped in, which the engine refuses; no Create-page suite carries it")
                 scheme["cost"] = (_cost(cfg, reference_cfg) if not scheme["is_default"] else
                                   {"rung": None, "relative": 1.0, "measured": True,
-                                   "words": "The default: every cost here is measured against it."})
+                                   "words": "Every cost here is measured against it."})
                 scheme["resolution"] = _resolution(settings, component.get("selector_keys") or ())
                 scheme["cards"] = _card_fit(cfg)
             else:
@@ -673,7 +673,7 @@ def catalog(*, source: str | None = None) -> dict[str, Any]:
                          summary=facts["summary"],
                          cost=_cost(_probe(facts["switches"], dx_km=PROBE_DX_KM, nz=PROBE_NZ), reference_cfg))
         suites.append(entry)
-    return {
+    document = {
         "schema": SCHEMA,
         "physics_registry_sha256": registry_sha256(),
         "default_suite": reference_suite,
@@ -684,15 +684,26 @@ def catalog(*, source: str | None = None) -> dict[str, Any]:
         "spacing_defaults": spacing_default_menu_rows(
             source or default_source()),
         "source": source or default_source(),
-        "cost_reference": {"suite": reference_suite, "words": "Cost is per model step against the default suite, "
+        "cost_reference": {"suite": reference_suite, "words": "Cost is per model step against this suite, "
                            "from the measured step rates in gpuwm.core.pace. A scheme the rates do not separate "
-                           "from the default says unmeasured."},
+                           "from its own says unmeasured."},
         "cards": list(cards()),
         "families": families,
         "scheme_count": sum(len(f["schemes"]) for f in families),
         "suites": suites,
         "presets": presets(),
     }
+    # THE BREAKAGE: ``is_default`` marks the suite the costs are measured
+    # against, and a reader of the JSON took it for what `gpuwm domain` writes.
+    defaults = _spacing_suites(document)
+    components = {row["id"]: row["components"] for row in suites}
+    for row in suites:
+        row["default_at"] = [spacing for spacing, suite in defaults if suite == row["id"]]
+    for family in families:
+        for scheme in family["schemes"]:
+            scheme["default_at"] = [spacing for spacing, suite in defaults
+                                    if components.get(suite, {}).get(family["id"]) == scheme["id"]]
+    return document
 
 
 def presets() -> list[dict[str, Any]]:
@@ -709,10 +720,21 @@ def preset(preset_id: str) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ check
 
+def _check_keys(request: Mapping[str, Any], allowed: set[str], subject: str) -> None:
+    """Refuse extra fields before checking for missing ones, so a typo is named."""
+
+    unknown = [str(key) for key in request if key not in allowed]
+    if unknown:
+        import difflib
+
+        near = difflib.get_close_matches(unknown[0], sorted(allowed), n=1, cutoff=0.7)
+        hint = f" – did you mean {near[0]}?" if len(unknown) == 1 and near else "."
+        names = " or ".join(repr(key) for key in unknown)
+        raise CatalogError(f"{subject} has no {names}{hint}")
+
+
 def _choice_row(family: str, choice: str) -> dict[str, Any]:
-    rows = _menu().get(family)
-    if rows is None:
-        raise CatalogError(f"No physics family called {family!r}. Families: {', '.join(sorted(_menu()))}.")
+    rows = _menu()[family]
     if choice in rows:
         return rows[choice]
     matches = [row for row in rows.values() if row["registry_option_id"] == choice]
@@ -730,6 +752,7 @@ def _radiation_streams(value: Mapping[str, Any]) -> dict[str, Any]:
     uses for an independent pair; the switches themselves come last.
     """
 
+    _check_keys(value, {"longwave", "shortwave"}, "Radiation")
     try:
         wanted = {"ra_lw_physics": int(value["longwave"]), "ra_sw_physics": int(value["shortwave"])}
     except (KeyError, TypeError, ValueError) as error:
@@ -799,6 +822,33 @@ def experiment_toml(settings: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+#: The words of a check request beside the scheme families (:func:`check` says what each one is).
+REQUEST_KEYS = ("suite", "preset", "choices", "settings", "dx_km", "finest_dx_km", "domains", "nz", "source", "card",
+                "cycle", "hours", "lat", "lon")
+
+
+def _request_words(request: Mapping[str, Any]) -> dict[str, Any]:
+    """``request`` with its schemes under ``choices``, and no word in it that sets nothing.
+
+    THE BREAKAGE THIS PREVENTS: ``{"microphysics": "nssl2-mp18"}``, the form ``gpuwm domain --physics-choices`` takes,
+    was dropped here, and the check answered that the default suite runs, with its Thompson microphysics.
+    """
+
+    families = _menu()
+    _check_keys(request, {*REQUEST_KEYS, *families}, "A check request")
+    choices = request.get("choices") or {}
+    if not isinstance(choices, Mapping):
+        raise CatalogError("Give choices as a list of names and values in braces.")
+    _check_keys(choices, set(families), "The list of choices")
+    alone = {key: value for key, value in request.items() if key in families}
+    if not alone:
+        return dict(request)
+    twice = [key for key in alone if key in choices and choices[key] != alone[key]]
+    if twice:
+        raise CatalogError(f"The request names {', '.join(twice)} twice, by itself and under choices, with different schemes.")
+    return {**{key: value for key, value in request.items() if key not in families}, "choices": {**alone, **choices}}
+
+
 def _with_preset(request: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """``request`` with a preset's suite and spacing filled into its blanks.
 
@@ -807,7 +857,7 @@ def _with_preset(request: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, 
     the set the check names all agree for either spelling.
     """
 
-    request = dict(request)
+    request = _request_words(request)
     if isinstance(request.get("suite"), str):
         from gpuwm.physics_registry import canonical_template_id
 
@@ -1532,8 +1582,7 @@ def _settings(request: Mapping[str, Any]) -> tuple[str, dict[str, Any], dict[str
         for key in unknown:
             near = difflib.get_close_matches(key, sorted(_run_fields()), n=3, cutoff=0.75)
             words.append(f"No setting called {key!r}" + (f"; did you mean {' or '.join(near)}?" if near else "."))
-        raise CatalogError(" ".join(words) + " Settings take the switch names an experiment file's [shared] "
-                                              "table uses, such as mp_physics.")
+        raise CatalogError(" ".join(words))
     settings.update(overrides)
     return base, settings, chosen, blocked
 
@@ -1769,7 +1818,8 @@ def check(request: Mapping[str, Any]) -> dict[str, Any]:
     overrides), ``dx_km`` (the root's spacing), ``finest_dx_km`` and
     ``domains`` (a run with nests: its finest spacing and how many grids
     it has; one grid at ``dx_km`` when absent), ``nz``, ``source`` and
-    ``card``.
+    ``card``.  A family may stand by itself instead of under ``choices``,
+    as in ``gpuwm domain --physics-choices``; any other word is refused.
     """
 
     if not isinstance(request, Mapping):
@@ -2012,7 +2062,7 @@ def _print_human(document: Mapping[str, Any]) -> None:
     # THE BREAKAGE: this named the suite the costs are measured against as the
     # default, and `gpuwm domain` writes another one at every spacing.
     defaults = _spacing_suites(document)
-    reference = document["default_suite"]
+    reference, spaced = document["default_suite"], bool(defaults)
     if defaults:
         print("Default suite, by the finest grid spacing:")
         for spacing, suite in defaults:
@@ -2021,12 +2071,10 @@ def _print_human(document: Mapping[str, Any]) -> None:
     else:
         defaults = [("", reference)]
         print(f"Default suite: {reference}")
-    components = {row["id"]: row["components"] for row in document["suites"]}
     for family in document["families"]:
         print(f"\n{family['name']}: {family['what']}")
         for scheme in family["schemes"]:
-            where = [spacing for spacing, suite in defaults
-                     if components.get(suite, {}).get(family["id"]) == scheme["id"]]
+            where = scheme["default_at"] if spaced else [""] * scheme["is_default"]
             mark = "*" if where else " "
             cost = scheme["cost"]
             short = ("cost reference" if scheme["is_default"] and reference not in dict(defaults).values() else

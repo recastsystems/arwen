@@ -207,6 +207,49 @@ def test_unrouted_refusal(exp, route):
         refuse_unrouted_devices(replace(exp, devices=DeviceOptions(count=2)), route)
 
 
+def test_go_checks_local_card_ids_instead_of_counting_ranks(monkeypatch):
+    from gpuwm import go_cli
+    from gpuwm.core import devices
+
+    probe = {"visible_count": 1, "cards": {}}
+    monkeypatch.setattr(devices, "probe_devices", lambda: probe)
+    monkeypatch.delenv("GPUWM_HOSTS", raising=False)
+    check = go_cli._check_launch_cards
+    assert check(SimpleNamespace(), {"count": 2, "ids": [0, 0]}) is probe
+    with pytest.raises(go_cli.GoRefusal, match="Card 1 is not visible"):
+        check(SimpleNamespace(), {"count": 2, "ids": [0, 1]})
+    with pytest.raises(go_cli.GoRefusal, match="Try --devices 1"):
+        check(SimpleNamespace(), {"count": 2})
+    monkeypatch.setenv("GPUWM_HOSTS", "first.invalid:0,second.invalid:0")
+    assert check(SimpleNamespace(), None) is probe
+
+
+def test_go_does_not_probe_for_an_offline_plan_or_one_card(monkeypatch):
+    from gpuwm import go_cli
+    from gpuwm.core import devices
+
+    monkeypatch.setattr(devices, "probe_devices", lambda: pytest.fail("opened a card"))
+    monkeypatch.delenv("GPUWM_HOSTS", raising=False)
+    for flag in ("dry_run", "readiness", "prepare_only"):
+        assert go_cli._check_launch_cards(SimpleNamespace(devices=2, **{flag: True}), None) is None
+    assert go_cli._check_launch_cards(SimpleNamespace(devices=1), {"count": 2}) is None
+    assert go_cli._check_launch_cards(SimpleNamespace(), None) is None
+
+
+def test_go_stops_before_download_when_cards_are_unavailable(monkeypatch):
+    from gpuwm import go_cli
+    from gpuwm.core import devices
+
+    monkeypatch.delenv("GPUWM_HOSTS", raising=False)
+    monkeypatch.setattr(devices, "probe_devices", lambda: {"visible_count": 0, "cards": {}})
+    with pytest.raises(go_cli.GoRefusal, match="No cards visible.*gpuwm doctor"):
+        go_cli._check_launch_cards(SimpleNamespace(devices=2), None)
+    monkeypatch.setattr(devices, "probe_devices", lambda: None)
+    monkeypatch.setenv("GPUWM_NO_LOCAL_GPU", "1")
+    with pytest.raises(go_cli.GoRefusal, match="GPUWM_NO_LOCAL_GPU"):
+        go_cli._check_launch_cards(SimpleNamespace(devices=2), None)
+
+
 def test_card_id_and_flag_refusals(capsys):
     options = DeviceOptions(count=2)
     validate_device_count(options, 2)

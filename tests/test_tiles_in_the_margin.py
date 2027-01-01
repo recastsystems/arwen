@@ -77,9 +77,16 @@ def test_a_domain_with_a_road_is_never_asked(monkeypatch, profile, nx, ny, nz, f
 RRTM = "wsm6-ysu-mm5-ssib-rrtm-dudhia-v1"
 
 
+def as_it_was(monkeypatch):
+    """The search by time ends at 32 windows, and tiles of the usual share are never weighed against all of the card."""
+    from tilestream import autoplan
+    monkeypatch.setattr(autoplan, "MANY_WINDOWS", (33, 32))
+    monkeypatch.setattr(streaming, "CLEARLY_LESS_WORK", 0.0)
+
+
 def test_more_free_memory_never_means_much_more_work(monkeypatch):
-    """The usual share is asked first. With 8,700 MiB free it held 144 very small tiles, and with 8,500 none at all, where
-    all of the card held 48."""
+    """The usual share is asked first. With 8,700 MiB free it was given 144 very small tiles, and with 8,500 none at all,
+    where all of the card held 48. It holds 40 windows."""
     work, taken = [], []
     for free in range(8500, 9300, 200):
         found = asked(RRTM, 500, 500, 129, free)
@@ -89,8 +96,9 @@ def test_more_free_memory_never_means_much_more_work(monkeypatch):
     assert all(later <= 1.1 * earlier for earlier, later in zip(work, work[1:])), work
     told = streaming.tiles_in_plain_words({1: asked(RRTM, 500, 500, 129, 8700)})
     assert "30 tiles" in told and "kept back for other programs. A program that takes memory of this card can stop it" in told
-    assert "has room for 144 small tiles" in asked(RRTM, 500, 500, 129, 8700).explain()
-    monkeypatch.setattr(streaming, "CLEARLY_LESS_WORK", 0.0)                       # as it was
+    said = asked(RRTM, 500, 500, 129, 8700).explain()
+    assert "has room for 40 small tiles" in said and "9% less time a step" in said
+    as_it_was(monkeypatch)
     before = [asked(RRTM, 500, 500, 129, free).redundancy for free in range(8500, 9300, 200)]
     assert max(later / earlier for earlier, later in zip(before, before[1:])) > 1.3 and max(before) > 1.4 * max(work[1:])
 
@@ -111,7 +119,7 @@ def test_an_8_gb_card_keeps_large_tiles_with_a_little_more_memory(monkeypatch, r
         assert found.halo == halo and found.resident_bytes <= free << 20
         work.append(found.redundancy)
     assert all(later <= 1.1 * earlier for earlier, later in zip(work, work[1:])), work
-    monkeypatch.setattr(streaming, "CLEARLY_LESS_WORK", 0.0)                       # as it was
+    as_it_was(monkeypatch)
     assert asked(MYNN, 500, 500, 129, small, run=run, **EIGHT_GB).redundancy > 1.4 * work[0]
 
 
@@ -137,7 +145,8 @@ def test_a_door_without_a_tiles_table_is_answered_as_before():
     ("wsm6-mynn-mynn-noah-rte-rrtmgp-v1", 400, 400, 200, {})])
 def test_no_amount_of_free_memory_brings_clearly_more_work(profile, nx, ny, nz, run):
     """From 12 GiB down to the first refusal in steps of 100 MiB.  Where the plan has an expected time, that is what may
-    not grow: with room for two tiles at once a step does more work in less time."""
+    not grow: with room for two tiles at once a step does more work in less time.  Two tiles at once are taken only where
+    they are expected to win by TWO_BUFFER_LEAD, so their time counts with it, as in the plan."""
     from tilestream import autoplan
     plans = []
     for free in range(12288, 3071, -100):
@@ -151,6 +160,7 @@ def test_no_amount_of_free_memory_brings_clearly_more_work(profile, nx, ny, nz, 
     tiled = [(free, found) for free, found in reversed(plans) if found.stream]
     for free, found in tiled:
         ms = found.detail.get("predicted_ms")
+        ms = ms and ms * (autoplan.TWO_BUFFER_LEAD if found.nbuffers == 2 else 1.0)
         if ms is not None and least_ms is not None:
             assert ms <= 1.1 * least_ms, (free, ms, least_ms)
         else:

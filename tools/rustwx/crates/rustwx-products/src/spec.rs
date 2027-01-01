@@ -867,6 +867,7 @@ fn render_style_name(style: RenderStyle) -> &'static str {
         RenderStyle::WeatherReflectivity => "weather_reflectivity",
         RenderStyle::WeatherUh => "weather_uh",
         RenderStyle::WeatherVerticalVelocity => "weather_vertical_velocity",
+        RenderStyle::WeatherRotation => "weather_rotation",
         RenderStyle::WeatherTemperature => "weather_temperature",
         RenderStyle::WeatherDewpoint => "weather_dewpoint",
         RenderStyle::WeatherSpecificHumidity => "weather_specific_humidity",

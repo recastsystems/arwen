@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -91,11 +90,7 @@ _NATIVE_STATIC_GEOMETRY = frozenset({
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return npfiles.sha256_file(path)
 
 
 def native_geometry_contract(grid, cfg) -> dict[str, object]:

@@ -149,6 +149,36 @@ void flow_dependent_list(
     field[destination] = outflow ? field[source] : 0.0f;
 }
 
+// The first advective face is centred. A dry archive just outside an
+// outgoing wet column would halve the exported flux. Extend the live
+// predictor to that face only on outflow. Neither the time-t scalar nor
+// the parent tables are written. Corners touch no free face.
+extern "C" __global__
+void child_outflow(FLOW_LIST_PARAM list,
+                   const real* __restrict__ u, const real* __restrict__ v,
+                   int zone, int nz, int ny, int nx, int frame, int sides)
+{
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= nz * frame) return;
+    int k = t / frame, j, i, d;
+    if (!flow_frame_point(t - k * frame, ny, nx, zone, &j, &i, &d)) return;
+    int y = min(max(j, zone), ny - 1 - zone);
+    int x = min(max(i, zone), nx - 1 - zone);
+    if (x != i && y != j) return;
+    bool outward;
+    if (j != y) {
+        bool south = j < zone;
+        real vel = v[I3(k, south ? zone : ny - zone, i, ny + 1, nx)];
+        outward = (sides & (south ? 1 : 2)) && (south ? vel < 0.0f : vel > 0.0f);
+    } else {
+        bool west = i < zone;
+        real vel = u[I3(k, j, west ? zone : nx - zone, ny, nx + 1)];
+        outward = (sides & (west ? 4 : 8)) && (west ? vel < 0.0f : vel > 0.0f);
+    }
+    real* q = list.field[blockIdx.y];
+    if (outward) q[I3(k, j, i, ny, nx)] = q[I3(k, y, x, ny, nx)];
+}
+
 extern "C" __global__
 void zero_gradient_w(real* __restrict__ field,
                      int spec_zone, int nz, int ny, int nx, int frame_count)

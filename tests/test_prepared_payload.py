@@ -133,6 +133,8 @@ def test_replaced_verified_file_is_refused(native_hasher, tmp_path):
     payload = prepared_store._CachePayload(reader, log=lambda _: None)
     replacement = reader.path / "replacement.npy"
     np.save(replacement, np.zeros(64, dtype=np.float32), allow_pickle=False)
+    if os.name == "nt":
+        pytest.skip("Windows does not replace a file that is mapped")
     replacement.replace(reader.path / "a00000.npy")
     with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
         payload["field/0"]
@@ -185,6 +187,8 @@ def _access_time(path):
 def _equal_copy(path):
     copy = path.with_suffix(".copy")
     copy.write_bytes(path.read_bytes())
+    if os.name == "nt":
+        pytest.skip("Windows does not replace a file that is mapped")
     copy.replace(path)
 
 
@@ -261,6 +265,8 @@ def test_an_equal_copy_does_not_hide_a_change_of_the_mapped_file(native_hasher, 
     _flip_last_byte(path)               # the bytes the run has mapped
     copy = path.with_suffix(".copy")
     copy.write_bytes(good)
+    if os.name == "nt":
+        pytest.skip("Windows does not replace a file that is mapped")
     copy.replace(path)
     with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
         payload["field/0"]

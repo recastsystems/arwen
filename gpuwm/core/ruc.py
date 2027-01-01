@@ -8149,7 +8149,7 @@ def ruc_surface_temperature_step(
     assert shape is not None
     horizontal_shape = shape[1:]
     ncolumn = int(np.prod(horizontal_shape))
-    from gpuwm.core.ruc_tier import ruc_snow_form, snow_books
+    from gpuwm.core.ruc_tier import ruc_snow_form, snow_books, snow_melt_share, snow_parts
     snow_form = ruc_snow_form(snow)
     snow_v461 = _ruc_snow_lineage_mask(snow_form, ncolumn, np)
     from gpuwm.core.ruc_spp import pattern_inputs
@@ -8282,6 +8282,8 @@ def ruc_surface_temperature_step(
     # The host transcription always follows the WRF lineage. A CUDA
     # snow leaf may also account for the whole grid cell's water.
     books = leaf["snow_soil"] is not RUC_SFCTMP_HOST_LEAVES["snow_soil"] and snow_books()
+    # So may a CUDA soil leaf start the open part of a cell with patchy snow from its own vapour.
+    parts = leaf["soil"] is not RUC_SFCTMP_HOST_LEAVES["soil"] and snow_parts() and snow_form == "wrf_45"
 
     # Shadow (snow-free fraction) copies -- WRF's ``*s`` locals.  Only the
     # columns the mosaic reaches are ever filled.
@@ -8335,6 +8337,7 @@ def ruc_surface_temperature_step(
         spp_arguments = _spp_arguments(mask)
         free = leaf["soil"](
             {
+                **({"_own_vapour": True} if parts else {}),
                 "soilmois": state["soilm1d"][:, mask],
                 "tso": state["ts1d"][:, mask],
                 "smfrkeep": state["smfrkeep"][:, mask],
@@ -8749,7 +8752,7 @@ def ruc_surface_temperature_step(
                 state["smelt"][mask] * timestep * np.float32(1.0e3))
         for name in (("snoh", "snflx") if books else ("smelt", "snoh", "snflx", "snom")):
             state[name][mask] = np.where(
-                snow_v461[mask],
+                snow_v461[mask] & (not (name == "snoh" and books and snow_melt_share())),
                 state[name][mask],
                 np.float32(state[name][mask] * snowfrac),
             ).astype(np.float32)

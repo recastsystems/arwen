@@ -39,7 +39,7 @@ def load_initial_cuda(manifest_path, *, device_id):
     if sys.byteorder != 'little':
         raise RuntimeError('Noah-OWP initial slabs require little-endian payload transport')
     path = Path(manifest_path).resolve()
-    manifest = json.loads(path.read_text())
+    manifest = json.loads(path.read_text(encoding="utf-8"))
     schema_bytes = Path(__file__).with_name('schema.json').read_bytes()
     schema = json.loads(schema_bytes)
     if (manifest.get('schema') != 'arwen.noahowp.initial.v1' or

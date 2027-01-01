@@ -306,7 +306,7 @@ def test_standalone_staging_ships_the_exact_small_generation_harness(tmp_path, m
     stage = tmp_path / "standalone"
     report = release._stage_rw_wps_python_project(stage)
     package_data = tomllib.loads((stage / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]["gpuwm"]
-    assert "data/thompson/fork-build/*.F90" in package_data
+    assert "data/**/*" in package_data
     for name, digest in HARNESS_PINS.items():
         relative = "gpuwm/data/thompson/fork-build/" + name
         assert relative in report["files"]

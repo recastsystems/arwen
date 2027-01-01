@@ -377,10 +377,10 @@ def _cgroup_cpu_quota():
     for group, v2 in groups:
         try:
             if v2:
-                quota, period = (group / "cpu.max").read_text().split()
+                quota, period = (group / "cpu.max").read_text(encoding="utf-8").split()
             else:
-                quota = (group / "cpu.cfs_quota_us").read_text().strip()
-                period = (group / "cpu.cfs_period_us").read_text().strip()
+                quota = (group / "cpu.cfs_quota_us").read_text(encoding="utf-8").strip()
+                period = (group / "cpu.cfs_period_us").read_text(encoding="utf-8").strip()
         except (OSError, ValueError):
             continue
         if quota in ("max", "-1") or int(period) <= 0:
@@ -540,7 +540,7 @@ def _constructed_manifest(request, key):
     import os
     _, model_path, manifest_path = _constructed_paths(request, key)
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest["key"] != key or os.stat(model_path).st_size != manifest["bytes"]:
             return None
         for asset in manifest["assets"]:
@@ -606,7 +606,7 @@ def build_constructed(request, loader_inputs, kwargs, workers):
     key = constructed_identity(request, loader_inputs, kwargs)
     root, model_path, manifest_path = _constructed_paths(request, key)
     root.mkdir(parents=True, exist_ok=True)
-    with (root / (model_path.stem + ".lock")).open("a") as lock, exclusive_lock(lock):
+    with (root / (model_path.stem + ".lock")).open("a", encoding="utf-8") as lock, exclusive_lock(lock):
         manifest = _constructed_manifest(request, key)
         if manifest is not None:
             return dict(path=str(model_path), bytes=manifest["bytes"], cache_hit=True,
@@ -630,7 +630,7 @@ def build_constructed(request, loader_inputs, kwargs, workers):
         manifest = dict(key=key, bytes=model_path.stat().st_size, assets=assets,
                         input_coords=input_coords, model_class=request["model_class"])
         temporary = manifest_path.with_suffix(".json.new")
-        temporary.write_text(json.dumps(manifest, indent=2) + "\n")
+        temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         temporary.replace(manifest_path)
         return dict(path=str(model_path), bytes=manifest["bytes"], cache_hit=False,
                     input_coords=input_coords, weights=assets)
@@ -684,7 +684,7 @@ def loader_cache_lock(request):
     with ExitStack() as stack:
         for root in roots:
             root.mkdir(parents=True, exist_ok=True)
-            lock = stack.enter_context((root / ".gpuwm-loader-inputs.lock").open("a"))
+            lock = stack.enter_context((root / ".gpuwm-loader-inputs.lock").open("a", encoding="utf-8"))
             stack.enter_context(exclusive_lock(lock))
         yield
 
@@ -714,7 +714,7 @@ def prepare_loader_inputs(request):
         signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         manifest = path.with_suffix(path.suffix + ".gpuwm.json")
         try:
-            saved = json.loads(manifest.read_text())
+            saved = json.loads(manifest.read_text(encoding="utf-8"))
             asset = _sha256(path)
             cache_hit = saved["signature"] == signature and saved["sha256"] == asset["sha256"]
         except (OSError, ValueError, KeyError, TypeError):
@@ -738,7 +738,7 @@ def prepare_loader_inputs(request):
         temporary.replace(path)
         asset = _sha256(path)
         temporary_manifest = manifest.with_suffix(manifest.suffix + ".new")
-        temporary_manifest.write_text(json.dumps(dict(signature=signature, **asset)) + "\n")
+        temporary_manifest.write_text(json.dumps(dict(signature=signature, **asset)) + "\n", encoding="utf-8")
         temporary_manifest.replace(manifest)
         receipts.append(dict(asset, source=type(source).__name__, cycle=clock, cache_hit=False,
                              variables=preparation["variables"], seconds=round(time.perf_counter() - begin, 3),

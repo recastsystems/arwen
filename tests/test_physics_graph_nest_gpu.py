@@ -50,6 +50,26 @@ def test_a_card_keeps_a_bounded_number_of_graphs(monkeypatch):
     assert graph.entry(int(cp.cuda.Device().id)).key[0] == 9
 
 
+def test_an_entry_that_leaves_gives_its_memory_back(monkeypatch):
+    """THE BREAKAGE THIS PREVENTS: with one key more than a card keeps, each call left its temporaries on the card."""
+    import cupy as cp
+    from gpuwm.core import physics_graph
+    monkeypatch.setattr(physics_graph, "KEPT", 3)
+    graph, field, pools = physics_graph.StepGraph("the leaving test"), cp.zeros(1 << 20, dtype=cp.float32), []
+
+    def body():
+        mask = field > 1.0
+        del mask
+
+    for step in range(3):
+        for key in range(4):
+            assert graph.run(key, body) == "warm"
+            pools.append(graph.entry(int(cp.cuda.Device().id)).pool)
+    assert [pool.total_bytes() > 0 for pool in pools] == [False] * 9 + [True] * 3
+    graph.clear()
+    assert not any(pool.total_bytes() for pool in pools)
+
+
 def test_a_key_that_keeps_changing_stops_making_graphs(monkeypatch):
     """THE BREAKAGE THIS PREVENTS: a call keyed by the time step was captured again at every change of the adaptive
     clock, and each capture left card memory behind."""

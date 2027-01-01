@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import os
 import sys
 import threading
 
@@ -171,39 +172,96 @@ def spill_heap_bytes(cfgs) -> int:
     return SPILL_HEAP_BYTES + (8 << 20) if lanes else 0
 
 
+#: Card memory this process may take in all, in MiB, as the driver counts it: a user's own ceiling, for a card shared with a game.
+MEMORY_ENV = "GPUWM_CARD_MEMORY_MIB"
+#: Kept free under that ceiling for what the driver takes beside the pool once the steps run: the code of the kernels a run
+#: loads after its start. THE BREAKAGE: without it four runs of two domains went 70 to 132 MiB over their ceiling.
+LOADED_LATER_BYTES = 160 << 20
+#: The pool's limit :func:`keep_inside` has set, and the one it found.
+_kept: tuple[int, int] | None = None
+
+
+def ceiling_bytes() -> int | None:
+    """``GPUWM_CARD_MEMORY_MIB`` in bytes, None without one."""
+    raw = os.environ.get(MEMORY_ENV, "").strip()
+    if raw in ("", "0"):
+        return None
+    if not raw.isdigit() or int(raw) < 512:
+        raise ValueError(f"{MEMORY_ENV} takes whole MiB from 512 on, or 0 for no ceiling, got {raw!r}")
+    return int(raw) << 20
+
+
 def keep_to_lease(at_exit, cfgs=()) -> int | None:
-    """Hold the pool, its unused blocks among them, to what a memory lease leaves beside the driver's context, the
-    kernels' stack and the heap the domains ``cfgs`` need. Returns the limit, None without a lease. Somebody set this
-    one, so it never gives way.
+    """Hold the pool, its unused blocks among them, to what a memory lease or the user's ceiling leaves beside the driver's
+    context, the kernels' stack and the heap the domains ``cfgs`` need. Returns the limit, None without either. Somebody set
+    this one, so it never gives way.
 
     A run held whole was priced inside the lease and its pool then took what was free: blocks it had used once.
     THE BREAKAGE: 382 x 306 x 49 with Grell-Freitas under a lease of 14,000 MiB held 14,236; its heap was in no count.
     """
     from gpuwm.core.card_queue import granted_cards
     from gpuwm.core.device_probe import pool_lease_budget_bytes
-    if not granted_cards():
+    ceiling = ceiling_bytes()
+    if not granted_cards() and ceiling is None:
         return None
     import cupy as cp
-    lease = pool_lease_budget_bytes(int(cp.cuda.runtime.getDevice()))
-    if lease is None:
+    lease = pool_lease_budget_bytes(int(cp.cuda.runtime.getDevice())) if granted_cards() else None
+    if lease is None and ceiling is None:
         return None
+    if lease is None or (ceiling is not None and ceiling < lease):
+        lease, whose, way_out = ceiling, f"{MEMORY_ENV} gives this run", "Raise it, or draw a smaller box"
+        later = LOADED_LATER_BYTES
+    else:
+        whose, way_out = "the card queue leased this run", "Ask the queue for a larger lease, or draw a smaller box"
+        later = 0
     from gpuwm.core import kernel_stack, preflight
     profile = preflight.live_device_local_memory_profile()
     beside = kernel_stack.held_bytes() + int(preflight.CUDA_CONTEXT_BYTES if profile is None else profile.cuda_context_bytes)
-    beside += spill_heap_bytes(cfgs)
+    beside += spill_heap_bytes(cfgs) + later
     pool = cp.get_default_memory_pool()
     limit, before = lease - beside, int(pool.get_limit())
     if limit <= int(pool.used_bytes()):
         from gpuwm.core.streaming import StreamingRefused
         raise StreamingRefused(
-            f"the card queue leased this run {lease / 2**30:.2f} GiB of graphics memory. The driver and the kernels take "
+            f"{whose} {lease / 2**30:.2f} GiB of graphics memory. The driver and the kernels take "
             f"{beside / 2**30:.2f} GiB of it and the start of the run {pool.used_bytes() / 2**30:.2f} GiB, so no step fits. "
-            "Ask the queue for a larger lease, or draw a smaller box", resource="vram", budget_bytes=lease)
+            f"{way_out}", resource="vram", budget_bytes=lease)
     if before and before <= limit:
         return before
     pool.free_all_blocks()
     at_exit(lambda: pool.set_limit(size=before))
     pool.set_limit(size=limit)
+    return limit
+
+
+def keep_inside(total_mib, cfgs=()) -> int:
+    """For a program that runs the engine itself: the whole process stays inside ``total_mib`` MiB of the card from here on.
+
+    Call it after the model is built and before its first step. Runs of the ``gpuwm`` command read ``GPUWM_CARD_MEMORY_MIB``
+    themselves. Called again it sets the new number, also a larger one. Returns the pool's limit in bytes; the rest is the
+    driver's context and the kernels.
+    """
+    global _kept
+    before = os.environ.get(MEMORY_ENV)
+    os.environ[MEMORY_ENV] = str(int(total_mib))
+    try:
+        ceiling_bytes()
+    except ValueError:
+        os.environ.pop(MEMORY_ENV) if before is None else os.environ.update({MEMORY_ENV: before})
+        raise
+    import cupy as cp
+    pool = cp.get_default_memory_pool()
+    mine = _kept is not None and int(pool.get_limit()) == _kept[0]
+    found = _kept[1] if mine else int(pool.get_limit())
+    if mine:                                    # its own limit of the last call is nobody else's wish
+        pool.set_limit(size=found)
+    try:
+        limit = keep_to_lease(lambda undo: None, cfgs)
+    except Exception:
+        if mine:
+            pool.set_limit(size=_kept[0])
+        raise
+    _kept = (limit, found) if limit != found else None
     return limit
 
 

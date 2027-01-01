@@ -17,7 +17,9 @@ Inside :func:`deferred_checks` (the preparation door, ``gpuwm.source_cli.dispatc
 - every digest taken without a read, and every re-check of a snapshot after validation,
   is still a full re-read and compare. The re-check compares the file's identity on the
   caller (cheap, and it catches any change made through the file system). The full
-  re-read runs on a background pool across the cores, beside the decode, and
+  re-read runs on a background pool across the cores. For the same donor on
+  many storm-following grids it runs once after the last request. Other
+  files are read beside the decode. In both cases
   :func:`join` waits for it before the prepared cache is sealed
   (``gpuwm.mapped_direct``) and again when the scope ends. Any difference fails the
   preparation.
@@ -29,7 +31,6 @@ byte is identical.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import stat
@@ -38,7 +39,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-_BLOCK = 8 * 1024 * 1024
 _ROUTE_MANIFEST_NAME = "fetch-manifest.json"  # gpuwm.fetch_routes.MANIFEST_NAME
 #: How far above a file the route manifest of the fetch that wrote it is looked for.
 _ROUTE_MANIFEST_DEPTH = 3
@@ -48,6 +48,8 @@ _depth = 0
 _pool: ThreadPoolExecutor | None = None
 _memo: dict[tuple, str] = {}
 _queued: dict[tuple, Future] = {}
+_shared: set[Path] = set()
+_at_join: dict[tuple, tuple] = {}
 _futures: list[Future] = []
 _route_manifests: dict[str, tuple[int, dict[str, tuple[int, str]]]] = {}
 _counts = {"held": 0, "fetch_recorded": 0, "hashed": 0, "deferred": 0,
@@ -120,11 +122,20 @@ def map_parallel(function, items) -> list:
 
 
 def hash_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(_BLOCK), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from gpuwm.io.npfiles import sha256_file
+    return sha256_file(path)
+
+
+def shared_donors(paths) -> None:
+    """One full check after all batches using the same donor, before publication.
+
+    HAFS moves its grid every lead. Each batch used to start a fresh read
+    of the same GFS soil while earlier reads were still in progress.
+    """
+    if active():
+        resolved = {Path(path).resolve() for path in paths}
+        with _lock:
+            _shared.update(resolved)
 
 
 def remember(path: Path, status: os.stat_result, sha256: str) -> None:
@@ -243,12 +254,19 @@ def defer_verify(path: Path, status: os.stat_result, sha256: str, why: str) -> N
     """
     key = _key(path, status)
     with _lock:
-        queued = _queued.get(key)
-        if queued is not None and not queued.running() and not queued.done():
-            return
-        future = _executor().submit(_verify, path, key, sha256, why)
-        _queued[key] = future
-        _futures.append(future)
+        if path in _shared:
+            # Group only identical snapshots and digests. A different
+            # identity or expectation still gets its own check.
+            if (key, sha256) in _at_join:
+                return
+            _at_join[key, sha256] = (path, key, sha256, why)
+        else:
+            queued = _queued.get(key)
+            if queued is not None and not queued.running() and not queued.done():
+                return
+            future = _executor().submit(_verify, path, key, sha256, why)
+            _queued[key] = future
+            _futures.append(future)
         _counts["deferred"] += 1
         _counts["deferred_bytes"] += int(status.st_size)
 
@@ -277,6 +295,8 @@ def join() -> None:
         with _lock:
             pending = list(_futures)
             _futures.clear()
+            pending.extend(_executor().submit(_verify, *args) for args in _at_join.values())
+            _at_join.clear()
         if not pending:
             break
         for future in pending:
@@ -323,6 +343,8 @@ def deferred_checks():
                 if _depth == 0:
                     _memo.clear()
                     _queued.clear()
+                    _shared.clear()
+                    _at_join.clear()
                     _route_manifests.clear()
                     for key in _counts:
                         _counts[key] = 0

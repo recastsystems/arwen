@@ -514,3 +514,68 @@ def test_a_config_carrying_the_table_splits_back_into_the_prepared_bytes(tmp_pat
     base, table = fh.split_experiment_text(middle)
     assert table == '[radar_heating]\nwindows = "w"\n\n'
     assert tomllib.loads(base) == tomllib.loads(_experiment_text())
+
+
+def test_a_fixed_nest_can_ask_for_its_own_heating_before_the_download(tmp_path):
+    from gpuwm.config import experiment_preparation_refusals
+
+    table = f'[radar_heating]\nwindows = "{tmp_path}/{{domain}}"\n'
+    nested = E.build_experiment(tomllib.loads(_experiment_text(NEST + table)), source="nested")
+    assert experiment_preparation_refusals(nested) == ()
+
+
+def _heated_pair(tmp_path):
+
+    heating = RadarHeatingConfig(windows=str(tmp_path / "heat" / "{domain}"), active_minutes=15)
+    exp = E.build_experiment(tomllib.loads(_experiment_text(NEST)), source="nested")
+    bundles, domains = [], []
+    for grid, domain in enumerate(exp.domains, 1):
+        shape = NZ, NY, NX + grid
+        bundle = _prepared_root(tmp_path / str(grid), nz=NZ, nx=shape[-1], native=False)
+        bundles.append(SimpleNamespace(grid_id=grid, bundle=bundle))
+        domains.append(SimpleNamespace(grid_id=grid, run=SimpleNamespace(nz=NZ, ny=NY, nx=shape[-1]),
+                                       follow=None, spawn=None, retire=None, rearm=None))
+        end, = fh.window_ends(heating, START)
+        _window(tmp_path / "heat" / f"d{grid:02d}", end, fh.prepared_grid_identity(bundle), shape=shape)
+    return SimpleNamespace(start_time=START, domain_start_time=lambda n: START, domains=domains,
+                           feedback=1, relocation=exp.relocation, radar_heating=heating), bundles
+
+
+def test_every_heated_grid_is_checked_before_the_first_attach(tmp_path):
+    exp, bundles = _heated_pair(tmp_path)
+    hooks = fh.tree_heating(exp, bundles)
+    assert hooks.domains[1].identity != hooks.domains[2].identity
+    child = next((tmp_path / "heat" / "d02").glob("*/ref.json"))
+    data = json.loads(child.read_text())
+    data["grid"]["identity_sha256"] = hooks.domains[1].identity
+    child.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="grid"):
+        fh.tree_heating(exp, bundles)
+
+
+def test_a_partial_heating_attach_unwinds_and_never_authorizes_a_step(tmp_path, monkeypatch):
+    exp, bundles = _heated_pair(tmp_path)
+    hooks = fh.tree_heating(exp, bundles)
+    visited = []
+    def attach(self, node):
+        visited.append(node.number)
+        if node.number == 2:
+            raise fh.ForecastHeatingRefused("bad child")
+    monkeypatch.setattr(fh.ForecastHeating, "_attach_resident", attach)
+    monkeypatch.setattr(fh.ForecastHeating, "detach", lambda self: visited.append(-1))
+    model = SimpleNamespace()
+    nodes = {n: SimpleNamespace(number=n, cfg=SimpleNamespace(grid_id=n), state=SimpleNamespace())
+             for n in (1, 2)}
+    with pytest.raises(fh.ForecastHeatingRefused, match="bad child"):
+        hooks.attach(model, nodes, {}, restored_seconds=None)
+    assert visited == [1, 2, -1, -1]
+    with pytest.raises(fh.ForecastHeatingRefused, match="does not attach"):
+        fh.require_routed(model, exp)
+
+
+@pytest.mark.parametrize("reason", ("spawn", "follow", "retire", "rearm"))
+def test_grid_bound_heating_never_moves_a_window_to_another_storm(tmp_path, reason):
+    exp, bundles = _heated_pair(tmp_path)
+    setattr(exp.domains[1], reason, object())
+    with pytest.raises(fh.ForecastHeatingRefused, match="fixed"):
+        fh.tree_heating(exp, bundles)

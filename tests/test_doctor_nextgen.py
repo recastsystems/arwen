@@ -1,4 +1,5 @@
 """Hydro artifact readiness must be visible without running a forecast or fetching."""
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,7 +39,7 @@ def test_hydro_checks_use_consumer_loaders_and_only_execute_version(probes):
         "NextGen rw_nextgen_verify", "NextGen rw_nextgen_output"}
     assert all(c.status == "verified" for c in checks)
     args, kwargs = probes[2][0]
-    assert args == ["/verify", "--version"]
+    assert args == [str(Path("/verify")), "--version"]
     assert kwargs["check"] and kwargs["timeout"] == 10
     assert len(probes[2]) == 1
 

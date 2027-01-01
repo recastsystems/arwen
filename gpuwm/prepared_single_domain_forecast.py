@@ -1788,11 +1788,9 @@ class _PreparedLayout:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    # The tree launcher rechecks static archives on both sides of the
+    # forecast. Always read the current bytes, including same-size edits.
+    return npfiles.sha256_file(path)
 
 
 def _canonical(value) -> str:
@@ -9042,7 +9040,7 @@ def _devices_lake_mask(cfg, *, geography=None, inventory=None, landuse=None):
 def _admit_devices_forecast(exp, cfg, *, geography, forcing_intervals,
                             inventory=None, source=None, template=None,
                             boundaries=None, stream_head=None, landuse=None,
-                            static=None):
+                            static=None, say=None):
     from gpuwm.core.adaptive_clock import maximum_map_factor
     from gpuwm.core.devices import validate_device_count, DevicesRefused
     from gpuwm.core.preflight import estimate_devices, host_available_bytes
@@ -9160,7 +9158,10 @@ def _admit_devices_forecast(exp, cfg, *, geography, forcing_intervals,
             rank_inputs=rank_inputs)
         if advice:
             gate["verdict"] += "\n" + advice
-    print(gate["verdict"], flush=True)
+    if say is None:
+        print(gate["verdict"], flush=True)
+    else:
+        say(gate["verdict"])
     if gate["refuse"]:
         from gpuwm.core.resident_admission import memory_gate_overridden
         if memory_gate_overridden():
@@ -9204,7 +9205,8 @@ class DevicesCardsTooSmall(_DevicesRefused):
     """The split's parts do not fit their cards (not the host)."""
 
 
-def _cards_stream_decision(exp, cfg, table, *, reason, stream_head=None, before_the_split=False):
+def _cards_stream_decision(exp, cfg, table, *, reason, stream_head=None, before_the_split=False,
+                           boundary_bytes=None, restart_bytes=0):
     """:func:`gpuwm.core.streaming.decide_over_cards` on the cards as they are
     now: planned on the one with the least room, less what a preparation
     still running beside this forecast needs on it.
@@ -9221,13 +9223,28 @@ def _cards_stream_decision(exp, cfg, table, *, reason, stream_head=None, before_
         from tilestream.cards import cards_that_share
         cards = cards_that_share(cfg, cards)
     reserved = bool(_stream_producer_reserve(stream_head))
+
+    def measured(dev):
+        # A configured host cap cannot make the available RAM larger.
+        # Where there is no host reading it is the only budget we have.
+        from tilestream.autoplan import CannotPlan
+        try:
+            return Machine.detect(device=dev)
+        except CannotPlan as error:
+            if error.resource != "host" or table.host_budget_bytes is None:
+                raise
+            return Machine.detect(device=dev, host_bytes=table.host_budget_bytes)
+
     machine = min((_stream_reserved_machine(
-        Machine.detect(device=dev, host_bytes=table.host_budget_bytes),
+        measured(dev),
         stream_head, device=dev,
         identity=cuda_device_identity(dev) if reserved else None)
         for dev in cards), key=lambda found: found.vram_bytes)
+    if stream_head is not None:
+        table = _stream_reserved_options(table, machine, stream_head)
     return streaming.decide_over_cards(exp, table, cards, machine=machine,
-                                       reason=reason, cfg=cfg)
+                                       reason=reason, cfg=cfg, boundary_bytes=boundary_bytes,
+                                       restart_bytes=restart_bytes)
 
 
 def cards_decision_options(exp):
@@ -9237,7 +9254,49 @@ def cards_decision_options(exp):
     return tiles_set_aside(getattr(exp, "tiles", None), exp.domains)
 
 
-def _split_or_stream_over_cards(exp, cfg, admit, *, stream_head=None):
+def _admission_head(inputs, *, ended=None):
+    """The head of the running preparation, without its reserves once that one has ended."""
+    from gpuwm.ingest.boundary_stream import prepared_tree_complete
+
+    head = getattr(inputs, "stream_head", None)
+    if head is None or not (prepared_tree_complete(inputs.prepared_root) if ended is None else ended):
+        return head
+    decision = {**(head.get("decision") or {}), "producer_reserve_bytes": 0}
+    if isinstance(decision.get("host"), Mapping):
+        decision["host"] = {**decision["host"], "producer_host_bytes": 0}
+    return {**head, "decision": decision}
+
+
+def _admit_split(admit, inputs, *, wait=True):
+    """``admit(head, say)``; a split that only the running preparation keeps off its cards is asked again after it.
+
+    THE BREAKAGE: 910 x 728 x 49 over two cards of 16 GB was admitted before the download and refused 48 s later. The
+    preparation still had 3.9 GiB of the first card reserved for its next batch, and the advice asked for a third card.
+    """
+    head, said = _admission_head(inputs), []
+    try:
+        admission = admit(head, said.append)
+    except _DevicesRefused:
+        reserved = max(_stream_producer_reserve(head), _stream_host_producer_reserve(head))
+        try:
+            alone = wait and reserved and admit(_admission_head(inputs, ended=True), lambda line: None)
+        except _DevicesRefused:
+            alone = None
+        if not alone:
+            print("\n".join(said), flush=True)
+            raise
+    else:
+        print("\n".join(said), flush=True)
+        return admission
+    print(f"prepared forecast: this split fits its cards once the preparation has ended, which still keeps up to "
+          f"{reserved / (1 << 30):.1f} GiB for its next hours; the forecast starts then", flush=True)
+    from gpuwm.ingest.boundary_stream import StreamedIntervals
+
+    StreamedIntervals(inputs.prepared_root, head=inputs.stream_head).wait_sealed()
+    return admit(_admission_head(inputs, ended=True), lambda line: print(line, flush=True))
+
+
+def _split_or_stream_over_cards(exp, cfg, admit, *, stream_head=None, boundary_bytes=None, restart=None):
     """``(split admission, None)`` or ``(None, several-card decision)``.
 
     ``[tiles] mode = "on"`` beside ``[devices]`` streams the domain over the
@@ -9248,10 +9307,17 @@ def _split_or_stream_over_cards(exp, cfg, admit, *, stream_head=None):
     from gpuwm.core.devices import tiles_set_aside
     table = tiles_set_aside(getattr(exp, "tiles", None), exp.domains)
     mode = getattr(table, "mode", "off")
+
+    def tiled(reason):
+        from tilestream.hostroom import decoded_restart_bytes
+        host = {} if boundary_bytes is None else {"boundary_bytes": boundary_bytes}
+        if restart is not None:
+            host["restart_bytes"] = decoded_restart_bytes(restart)
+        return None, _cards_stream_decision(exp, cfg, table, reason=reason,
+                                            stream_head=stream_head, **host)
+
     if mode == "on":
-        return None, _cards_stream_decision(
-            exp, cfg, table, reason="[tiles] mode = 'on' beside [devices]",
-            stream_head=stream_head)
+        return tiled("[tiles] mode = 'on' beside [devices]")
     try:
         return admit(), None
     except DevicesCardsTooSmall as refusal:
@@ -9261,9 +9327,7 @@ def _split_or_stream_over_cards(exp, cfg, admit, *, stream_head=None):
         print("prepared forecast: [devices] the split's parts do not fit the "
               "cards; [tiles] auto streams the domain over them instead",
               flush=True)
-        return None, _cards_stream_decision(
-            exp, cfg, table, stream_head=stream_head,
-            reason="the split's parts do not fit the cards, and [tiles] is auto")
+        return tiled("the split's parts do not fit the cards, and [tiles] is auto")
 
 
 def _devices_stepper(bundle, node, exp, decisions, *, admission=None,
@@ -10227,6 +10291,7 @@ def run_prepared_forecast(
         inputs: PreparedForecastInputs, *, output_directory: Path,
         observer=None, first_products=None, stream_init: str = "auto",
         progress_options=None, preflight_seconds: float | None = None,
+        preflight_ended_unix_ms: int | None = None,
         kernel_cache_census=None, restart: Path | None = None,
         health_debug: bool = False,
         ensemble_bootstrap=None,
@@ -10303,6 +10368,7 @@ def run_prepared_forecast(
             run_prepared_forecast, inputs, output_directory=output_directory,
             observer=observer, first_products=first_products, stream_init=stream_init,
             progress_options=progress_options, preflight_seconds=preflight_seconds,
+            preflight_ended_unix_ms=preflight_ended_unix_ms,
             kernel_cache_census=kernel_cache_census, restart=restart,
             health_debug=health_debug, ensemble_bootstrap=ensemble_bootstrap,
             **({"prestaged_boundaries": prestaged_boundaries}
@@ -10331,7 +10397,9 @@ def run_prepared_forecast(
     # plan for the next run (2026-10-17 04:52Z, v2 image).
     from gpuwm import kernel_prewarm as _kernel_prewarm
     if prewarmed_execution is None:
-        _kernel_prewarm.start_plan(inputs.experiment)
+        from gpuwm.timeline.ledger import span
+        with span("boot.forecast.kernel_plan"):
+            _kernel_prewarm.start_plan(inputs.experiment)
     else:
         from gpuwm.standby_runtime import PreparedExecution
         if not isinstance(prewarmed_execution, PreparedExecution):
@@ -10487,7 +10555,11 @@ def run_prepared_forecast(
     # scales with the prepared cache, was dark.
     if preflight_seconds is not None:
         timing["preflight_verify"] = float(preflight_seconds)
-    step_log.phase("preflight_verify", preflight_seconds)
+    # The log opens after the kernel plan, runtime imports and disk checks.
+    # Its publication time cannot stand in for the end of verification.
+    step_log.phase("preflight_verify", preflight_seconds, **(
+        {} if preflight_ended_unix_ms is None else
+        {"measured_end_unix_ms": preflight_ended_unix_ms}))
     # The kernel cache as it was BEFORE this run compiled anything.
     # Pure filesystem, no device, and taken here rather than at the
     # announcement below because by then this run's own first kernels
@@ -10554,6 +10626,21 @@ def run_prepared_forecast(
     urban_line = urban_columns_line(urban_columns)
     if urban_line is not None:
         print(f"prepared forecast: {urban_line}", flush=True)
+    def options_of(one):
+        return _whole_domain_map_factor(_stream_reserved_options(
+            streaming.options_for_domain(one.root, getattr(one, "tiles", None)), admission_machine, stream_head,
+            identity=admission_identity), cfg, inputs)
+
+    # Before the roads are weighed: a run that none takes may have one with fewer columns of its radiation at once.
+    fitted = streaming.radiation_pieces_that_run(exp, lambda one: streaming.run_starts(
+        one, machine=planning_machine, door_machine=admission_machine,
+        options=options_of, source=priced_boundary,
+        urban_columns=urban_columns, forcing_intervals=(1 if stream_head is not None
+                                                        else _retained_interval_count(inputs.cache_reader)),
+        boundary_bytes=streaming._boundary_series_host_bytes(
+            cfg, forcing_intervals=_retained_interval_count(inputs.cache_reader), source=priced_boundary)))
+    if fitted is not exp:
+        exp, inputs, tiles_options = fitted, replace(inputs, experiment=fitted), options_of(fitted)
     main_workspace = main_price = None
     from gpuwm.tiles_flags import TilesUse
     tiles_use = None
@@ -10563,13 +10650,27 @@ def run_prepared_forecast(
     cards_decision = None
     if getattr(getattr(exp, "devices", None), "enabled", False):
         devices_admission, cards_decision = _split_or_stream_over_cards(
-            exp, cfg, lambda: _admit_devices_forecast(
+            exp, cfg, lambda: _admit_split(lambda head, say: _admit_devices_forecast(
                 exp, cfg, geography=inputs.static,
                 forcing_intervals=_retained_interval_count(inputs.cache_reader),
-                source=priced_boundary, stream_head=getattr(inputs, "stream_head", None),
-                landuse=getattr(inputs, "landuse_identity", None)),
-            stream_head=stream_head)
+                source=priced_boundary, stream_head=head, say=say,
+                landuse=getattr(inputs, "landuse_identity", None)), inputs,
+                # [tiles] auto has another road beside the preparation.
+                wait=getattr(getattr(exp, "tiles", None), "mode", "off") != "auto"),
+            stream_head=stream_head, restart=restart,
+            boundary_bytes=streaming._boundary_series_host_bytes(
+                cfg, forcing_intervals=_retained_interval_count(inputs.cache_reader), source=priced_boundary))
         if cards_decision is not None:
+            if cards_decision.write_mode == "ring":
+                # Record once while there is still room, before allocating
+                # either worker's buffers. The plan can then price those lists.
+                if streaming.record_before_the_plan([exp.root], {int(exp.root.grid_id): cards_decision}):
+                    cards_decision = _cards_stream_decision(
+                        exp, cfg, cards_decision_options(exp), reason=cards_decision.reason,
+                        stream_head=stream_head,
+                        boundary_bytes=streaming._boundary_series_host_bytes(
+                            cfg, forcing_intervals=_retained_interval_count(inputs.cache_reader), source=priced_boundary),
+                        restart_bytes=cards_decision.detail["cards_host"]["restart_bytes"])
             print(f"prepared forecast: {cards_decision.explain()}", flush=True)
             tiles_use = TilesUse.of(cfg, cards_decision_options(exp), cards_decision,
                                     source=priced_boundary)
@@ -10601,6 +10702,8 @@ def run_prepared_forecast(
     if init_road != "store" and "gpuwm.early_compile" in sys.modules:
         sys.modules["gpuwm.early_compile"].refine(exp, stream_decision)
     store_budget = getattr(tiles_options, "host_budget_bytes", None)
+    if cards_decision is not None:
+        store_budget = cards_decision.detail["cards_host"]["store_budget_bytes"]
     if (init_road == "store" and stream_decision is not None
             and getattr(admission_machine, "phase_room", None) is not None):
         # Include the live forcing inventory and the rings which will be
@@ -11246,7 +11349,7 @@ def run_prepared_forecast(
         # card sweeping its share of the tiles (gpuwm.core.streaming.attach).
         grid = int(node.cfg.grid_id)
         steppers = {grid: streaming.make_stepper(
-            node.state, cfg, decision=cards_decision,
+            node.state, cfg, options=cards_decision_options(exp), decision=cards_decision,
             build=streaming.store_domain_builder(bundle, clock=node.clock))}
         streaming_decisions[grid] = cards_decision
         devices_admission = {"road": "tiles over cards",
@@ -11259,7 +11362,7 @@ def run_prepared_forecast(
             forcing_intervals=_retained_interval_count(inputs.cache_reader),
             inventory=bundle.store, source=priced_boundary, template=bundle.template,
             boundaries=bundle.boundaries,
-            stream_head=getattr(inputs, "stream_head", None),
+            stream_head=_admission_head(inputs),
             landuse=getattr(inputs, "landuse_identity", None),
             static=inputs.static)
         steppers = _devices_stepper(bundle, node, exp, streaming_decisions,
@@ -13318,6 +13421,7 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
                 inputs = _sealed_binding(inputs, outdir=outdir,
                                          observer=observer)
         preflight_seconds = time.perf_counter() - preflight_started
+        preflight_ended_unix_ms = time.time_ns() // 1_000_000
         preflight_complete = True
         verification = dict(inputs.physics_receipt).get("verification")
         if (isinstance(verification, dict)
@@ -13340,6 +13444,7 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
                     first_products=products, stream_init=args.stream_init,
                     progress_options=ProgressOptions.from_args(args),
                     preflight_seconds=preflight_seconds,
+                    preflight_ended_unix_ms=preflight_ended_unix_ms,
                     kernel_cache_census=kernel_cache_census,
                     restart=restart, health_debug=args.health_debug,
                     columns=columns,

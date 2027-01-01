@@ -1,0 +1,9 @@
+{"rows": [
+ {"products": ["swath_rotation"], "variables": ["rotation_max [s-1]"], "title": "Where It Rotated at the Ground", "unit": "10⁻² s⁻¹", "levels": [0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 7, 10, 15, 20], "ramp": "heat", "range": [0.5, 20], "clear": 0.5, "solid": 1, "pool": "max", "town_scale": true},
+ {"products": ["swath_wind"], "variables": ["wind_max [m s-1]"], "title": "Strongest Wind 10 m Above the Ground", "unit": "mph", "like": "wind10", "range": [0, 130], "pool": "max", "town_scale": true},
+ {"products": ["swath_uh"], "variables": ["uh_max [m2 s-2]"], "title": "Where the Updraft Rotated, 2-5 km Up", "unit": "m² s⁻²", "levels": [100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000], "ramp": "storm", "range": [100, 6000], "clear": 100, "solid": 300, "pool": "max", "town_scale": true},
+ {"products": ["swath_pressure"], "variables": ["pressure_dip_max [hPa]"], "title": "Deepest Pressure Dips, Against the 10 km Around", "unit": "mb", "levels": [1, 1.5, 2, 3, 4, 6, 8, 10, 15, 20, 30], "ramp": "dips", "range": [1, 30], "clear": 1, "solid": 2, "pool": "max", "town_scale": true},
+ {"products": ["swath_ground"], "variables": ["ground_m [m]"], "title": "Height of the Ground", "unit": "m", "ramp": "terrain", "opaque": true},
+ {"products": ["storm_uh_2to5km"], "variables": [], "title": "Updraft Helicity 2-5 km", "unit": "m² s⁻²", "levels": [100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000], "ramp": "storm", "range": [100, 6000], "clear": 100, "solid": 300, "pool": "max", "magnitude": true, "town_scale": true}
+],
+"ramps": {"dips": {"day": ["#eadff3", "#ccb3e4", "#a983cf", "#8a55b8", "#6f2f9c", "#521477", "#33084f"], "night": ["#3b2a52", "#5d3f85", "#8258b5", "#a678d6", "#c79bea", "#e2c4f7", "#fbeeff"]}}}

@@ -276,7 +276,7 @@ def cli_main(args) -> int:
     try:
         import json
         stations = ({} if args.stations is None
-                    else {k.upper(): v for k, v in json.loads(args.stations.read_text()).items()})
+                    else {k.upper(): v for k, v in json.loads(args.stations.read_text(encoding="utf-8")).items()})
         places = [point(p, stations) for p in args.point]
         rows = read_points(args.run, places, domain=args.domain, member=args.member, out=args.out, init=args.init,
                            table_only=args.table_only)

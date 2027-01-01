@@ -918,7 +918,36 @@ def child_condensate(cfg, fields):
                  if n in fields and n not in {"nwfa", "nifa", "nn", "qnn"})
 
 
-def serve_child_edge(boundaries, cfg, seconds):
+def serve_child_edge(boundaries, cfg, seconds, *, prepared_report=None):
+    """Set the same condensate rule for full histories, strips and precomputed edges.
+
+    A storm in two archive frames can keep raining out of the same
+    columns between frames. Keep the parent on the specified ring so
+    advection can carry the storm in. Inside that ring the child already
+    settles the particles. Relaxing their mass and moments back towards
+    the archive would replace them every step, even in still air.
+    """
+    from gpuwm import numerics, wrf_exact
+
+    if prepared_report is None:
+        boundaries, report = _measure_child_edge(boundaries, cfg, seconds)
+    else:
+        report = prepared_report
+        if report["near_zero"]:
+            from gpuwm.explain import tell
+            from gpuwm.ingest.lateral_bc import edge_condensate_words
+            tell(edge_condensate_words(report["near_zero"], "this run"))
+
+    if (not wrf_exact.ENABLED and not numerics.is_strict()
+            and getattr(cfg, "lbc_outflow", "model") == "model"):
+        fields = child_condensate(cfg, boundaries.intervals[0].fields)
+        if fields:
+            boundaries = replace(boundaries, advected_condensate=frozenset(fields))
+            report["advection_only"] = list(fields)
+    return boundaries, report
+
+
+def _measure_child_edge(boundaries, cfg, seconds):
     """Measure the actual FP32 outer rows before the first step, once per domain.
 
     Apply a nonzero envelope on the complete edge before any tile slices
@@ -1259,6 +1288,23 @@ LES_CHILD_THREE_DIMENSIONAL_CLOSURES = (2, 3)
 #: only behind an acknowledgement the user writes out in full
 #: (``gpuwm.config``'s ``KM_OPT_ZERO_ACK``), so that child was told.
 LES_CHILD_NO_VERTICAL_MIXING_CLOSURES = (1, 4)
+
+
+def check_fine_acoustics(cfg, initial, child_config_path):
+    """The archive-only review cannot see the child's new ridges."""
+    from gpuwm.acoustic_adaptation import adapt_run_to_terrain, steepest_slope
+
+    fields = initial.fields
+    reading = steepest_slope(fields["HGT"], float(cfg.dx), float(cfg.dy),
+                             msfu=fields["MAPFAC_U"], msfv=fields["MAPFAC_V"],
+                             label=f"d{int(cfg.grid_id):02d}")
+    try:
+        return adapt_run_to_terrain(
+            cfg, reading, grid_id=int(cfg.grid_id),
+            auto_epssm=child_epssm_is_auto(child_config_path),
+            say=lambda sentence, why: _warn_resolution_once(sentence, why=why))
+    except ValueError as error:
+        raise OfflineChildContractError(str(error)) from error
 
 
 def child_inherits_parent_levels(cfg, *, child_levels_spec,
@@ -2985,6 +3031,7 @@ class ChildSurfaceState:
     identity: Mapping[str, object]
     receipt: Mapping[str, object]
     geogrid: bool = False
+    terrain_lapse: object = None
 
 
 def _whole_numbers(field) -> bool:
@@ -4975,6 +5022,8 @@ def _onto_child_terrain(fields, source_mixing, *, geography, child_cfg,
     for _drop in ("HGT", "MUB", "PB", "PHB", "T", "PH", "P", "PSFC"):
         out.pop(_drop, None)
     base = columns.base
+    if not boundary_only and getattr(child_cfg, "nest_storm_start", False):
+        out["START_HGT"] = terrain_interpolated
     lowest = host_arrays.scan(columns.theta_shift[0])
     out.update({
         "MUB": base.mub, "PB": base.pb, "PHB": base.phb,

@@ -105,7 +105,7 @@ def _change_by_row(before, after, nests=()) -> np.ndarray | None:
     return change
 
 
-def blended_rows(footprints, configured: int, *, beside_nests: bool = True) -> int:
+def blended_rows(footprints, configured: int) -> int:
     """How many rows from its edge the ground of a moving parent is not its own.
 
     ``configured`` is ``spec_bdy_width + blend_width`` of the parent.  The
@@ -114,7 +114,7 @@ def blended_rows(footprints, configured: int, *, beside_nests: bool = True) -> i
     does (a parent on its own parent's terrain, or on the sea), more than
     ``configured`` when the rows behind them change as well (a checkpoint
     that does not say its ``blend_width``).  Ground the parent's own two-way
-    nests changed is left out, unless ``beside_nests`` is false.
+    nests changed is left out.
     """
     moves = [(a, b) for a, b in zip(footprints, footprints[1:])
              if (a.origin_i, a.origin_j) != (b.origin_i, b.origin_j)]
@@ -125,7 +125,7 @@ def blended_rows(footprints, configured: int, *, beside_nests: bool = True) -> i
 
     with ThreadPoolExecutor(max_workers=_workers(len(moves))) as pool:
         changes = [change for change in pool.map(
-            lambda pair: _change_by_row(*pair, nest_places(pair).values() if beside_nests else ()), moves)
+            lambda pair: _change_by_row(*pair, nest_places(pair).values()), moves)
             if change is not None]
     if not changes:
         return configured

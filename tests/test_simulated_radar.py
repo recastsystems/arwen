@@ -574,12 +574,11 @@ def _late_domain_writers(monkeypatch, simulated_radar):
     return writers, built
 
 
-def test_a_spawned_nest_reports_no_frames_without_radar_as_in_2_8_3(monkeypatch):
-    """2.8.3 built a late domain's writer with no landing observer, so a
-    spawned or lifecycle nest wrote no output_committed events. With radar
-    off the event stream must stay exactly that."""
-    _writers, built = _late_domain_writers(monkeypatch, None)
-    assert built["landing_observer"] is None
+def test_a_nest_that_starts_during_the_run_reports_its_frames(monkeypatch):
+    """A late domain's writer had no landing observer, so a storm nest's maps were drawn after the run's end only and
+    the run's page did not hold them."""
+    writers, built = _late_domain_writers(monkeypatch, None)
+    assert built["landing_observer"] is writers._output_observer is not None
 
 
 def test_a_spawned_nest_feeds_radar_when_it_is_asked_for(monkeypatch):

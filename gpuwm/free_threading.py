@@ -70,20 +70,8 @@ def gil_enabled() -> bool:
     return True if probe is None else bool(probe())
 
 
-#: The sentence every multi-card door prints on an interpreter whose lock is
-#: on (:func:`multi_card_lock_reason`), and the remedy the doctor row prints.
-#: What it reports: every rank thread waits its turn on the interpreter lock,
-#: so the cards step one after another; on free-threaded 3.14t 1/2/4 cards ran
-#: 33/20/17 s per forecast hour (2026-10-06).  It quotes no GIL figure: the
-#: 0.78x of 2026-10-08 was taken on 2.8.7, while every step also copied the
-#: whole state to the host and back (fixed in 2.8.8, CHANGELOG), so it measured
-#: that copy as much as the lock.  It is speed only: histories are
-#: byte-identical with and without the lock, so the split runs and this line
-#: says why it is slower than it could be.
-MULTI_CARD_GIL_REFUSAL = (
-    "multi-card stepping is serialised by the GIL: the cards take turns on "
-    "one interpreter lock; install with install.sh (python3.14t, "
-    "PYTHON_GIL=0) or run under python3.14t with PYTHON_GIL=0")
+# The name is retained for callers. This is advice on speed, never a refusal.
+MULTI_CARD_GIL_REFUSAL = "cards take turns"
 MULTI_CARD_GIL_WARNING = MULTI_CARD_GIL_REFUSAL
 
 
@@ -104,29 +92,52 @@ def multi_card_lock_reason() -> str | None:
     return None
 
 
-def multi_card_gil_warning(count: int, route: str) -> str | None:
-    """The one line a ``count > 1`` split prints on an interpreter whose lock is on."""
+def multi_card_setup(*, free_threaded: bool) -> tuple[str, str]:
+    """Two commands for the current shell. Keep the active environment intact."""
+    from gpuwm import bridges, doctor, gpu_smi
+
+    clear = "$env:PYTHON_GIL = $null" if bridges.WINDOWS_SHELL else "unset PYTHON_GIL"
+    if free_threaded:
+        # A fresh CLI invocation keeps the lock off unless the user forces it
+        # on. Setting PYTHON_GIL=0 shell-wide would break ordinary Python.
+        return clear, "gpuwm doctor"
+    note = ""
+    if gpu_smi.is_amd():
+        extra = "rocm"
+    else:
+        major = doctor._cuda_major_to_install(doctor._toolkit_major())
+        extra = doctor._GPU_EXTRA_BY_MAJOR.get(major)
+        if extra is None:
+            extra, note = "gpu-cu12", "  # For CUDA 13 use gpu-cu13"
+    install = f"uv pip install --python .venv-t 'gpuwm[{extra}]'"
+    activate = r".\.venv-t\Scripts\Activate.ps1" if bridges.WINDOWS_SHELL else ". .venv-t/bin/activate"
+    if os.environ.get("PYTHON_GIL") == "1":
+        activate = bridges.run_if_first_succeeds(activate, clear)
+    return "uv venv --python 3.14t .venv-t", bridges.run_if_first_succeeds(install, activate) + note
+
+
+def multi_card_gil_warning(count: int, route: str, *, report=None) -> str | None:
+    """Print-ready advice for a split. The same commands apply at every entry point."""
     if int(count or 1) <= 1:
         return None
-    reason = multi_card_lock_reason()
-    if reason is None:
+    if report is None:
+        if multi_card_lock_reason() is None:
+            return None
+        report = host_threads_report()
+    elif not report["gil_enabled"]:
         return None
-    return (f"gpuwm: {route}: a {int(count)}-card split on this interpreter "
-            f"({reason}) runs with its rank threads taking turns: "
-            f"{MULTI_CARD_GIL_REFUSAL}")
+    first, second = multi_card_setup(free_threaded=report["free_threaded_build"])
+    return f"{first}  # {int(count)} {MULTI_CARD_GIL_WARNING}. For speed, run both lines.\n{second}"
 
 
-def refuse_multi_card_under_gil(count: int, route: str) -> None:
-    """Warn, once, when a ``count > 1`` card split runs on an interpreter whose lock is on.
-
-    The split runs: the lock costs speed, never the answer (byte-identical
-    histories, CHANGELOG 2.8.6).  The name is kept for its callers.
-    """
-    line = multi_card_gil_warning(count, route)
-    if line is None or line in _WARNED:
+def refuse_multi_card_under_gil(count: int, route: str, *, report=None) -> None:
+    """Warn once per process. A split still runs and writes the same history."""
+    if _WARNED:
         return
-    _WARNED.add(line)
-    print(line, file=sys.stderr, flush=True)
+    line = multi_card_gil_warning(count, route, report=report)
+    if line is not None:
+        _WARNED.add(line)
+        print(line, file=sys.stderr, flush=True)
 
 
 _WARNED: set[str] = set()
@@ -165,11 +176,7 @@ _JOB_SILENT_BREAKAWAY_OK = 0x1000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 
 #: What :func:`keep_gil_disabled` says when Windows will not make the job.
-NO_JOB_WARNING = (
-    "gpuwm: Windows would not create the job object that ties a re-run to "
-    "this process, so this run keeps the interpreter lock: the slab threads of "
-    "a multi-card [devices] forecast will take turns (set PYTHON_GIL=0 for "
-    "this command to avoid it)")
+NO_JOB_WARNING = "gpuwm: Windows could not restart Python safely. Several cards may take turns."
 
 
 def _kill_on_close_job():

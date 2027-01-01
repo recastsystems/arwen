@@ -98,6 +98,17 @@ def preview(monkeypatch):
     return obj
 
 
+def test_preview_reports_the_first_uncached_compile_once(preview, monkeypatch, capsys):
+    from gpuwm import kernel_images
+
+    monkeypatch.setattr(kernel_images, "_SAID", set())
+    preview.schedule(None, (56, 320, 400))
+    preview.schedule(None, (56, 320, 390))
+    assert len(preview.pool.calls) == 2
+    line = capsys.readouterr().err
+    assert "56 levels" in line and "minutes" in line and line.count("\n") == 1
+
+
 def test_only_exact_program_joins(preview):
     obj = preview
     obj.schedule(None, obj.shape)

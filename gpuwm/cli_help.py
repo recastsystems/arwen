@@ -26,6 +26,7 @@ Continue a forecast
   gpuwm resume CONFIG --outdir RUN_DIR
                                   Find a checkpoint in an existing run
   gpuwm go --help                  Prepared-bundle and explicit restart options
+  gpuwm hunt RUN_DIR               Its best rotating storm again at about 100 m
 
 Set up or troubleshoot
   gpuwm setup --with-geog          Install native tools, tables and geography
@@ -43,9 +44,9 @@ Presets are starting points. Your configuration keeps every setting editable.
 #: "More commands", so a new one is never missing from the list.
 GROUPS = (
     ("Make and run a forecast", (
-        "gui", "tui", "assistant", "domain", "domain-fit", "domain-tiles", "research", "case-catalog", "cyclone-setup",
+        "gui", "tui", "assistant", "domain", "domain-fit", "domain-sync", "domain-tiles", "research", "case-catalog", "cyclone-setup",
         "preset", "companion-setups", "import-namelist", "go", "ensemble", "run", "resume", "branch", "downscale",
-        "nests", "standby", "race", "suite", "multi-run", "stream", "cycle")),
+        "hunt", "nests", "standby", "race", "suite", "multi-run", "stream", "cycle")),
     ("Input data and geography", (
         "sources", "fetch", "fetch-geog", "cds-credentials", "adapt", "prep", "sim")),
     ("Maps and output", (

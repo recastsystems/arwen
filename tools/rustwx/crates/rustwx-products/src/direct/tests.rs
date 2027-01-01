@@ -2261,7 +2261,7 @@ fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts()
     const QUANTITIES: &[&[&str]] = &[
         &["Sea Level Pressure"], &["Height"], &["Wind Speed"], &["Winds"], &["Wind Component"], &["Direction"], &["Temperature"],
         &["Dewpoint"], &["Relative Humidity"], &["Vorticity"], &["Reflectivity"], &["Updraft Helicity"], &["Theta-e"],
-        &["Vapor Transport", "IVT"],
+        &["Vapor Transport", "IVT"], &["Rotation"], &["Wind at the Lowest"],
     ];
     let quantity = |recipe: &rustwx_models::PlotRecipe, wind: bool| -> &'static str {
         if wind { return "Wind Speed"; }
@@ -2273,8 +2273,10 @@ fn a_difference_of_a_map_of_several_fields_is_titled_by_the_field_it_subtracts()
             CanonicalField::RelativeHumidity => "Relative Humidity",
             CanonicalField::AbsoluteVorticity => "Vorticity",
             CanonicalField::CompositeReflectivity | CanonicalField::RadarReflectivity => "Reflectivity",
-            CanonicalField::PressureReducedToMeanSeaLevel => "Sea Level Pressure",
+            CanonicalField::PressureReducedToMeanSeaLevel | CanonicalField::LowestLevelSeaPressure => "Sea Level Pressure",
             CanonicalField::GeopotentialHeight => "Height",
+            CanonicalField::LowestLevelVorticity => "Rotation",
+            CanonicalField::LowestLevelWind => "Wind at the Lowest",
             _ => "Vapor Transport",
         }
     };

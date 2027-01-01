@@ -253,6 +253,7 @@ def test_mean_files_of_strict_numerics_keep_the_native_count(monkeypatch):
 def test_the_first_file_of_extremes_is_handed_over_as_the_domain_starts(monkeypatch, tmp_path):
     """The breakage this prevents: the history writer took on a new question to itself, and gpuwm downscale and gpuwm run
     of one domain stopped at their start where the settings ask for extremes or means."""
+    from gpuwm.filesystem_paths import time_in_name
     from gpuwm.io import wrfout
     handed = []
     monkeypatch.setattr(wrfout, "AsyncDomainWrfoutWriter", lambda **_: SimpleNamespace(
@@ -261,4 +262,4 @@ def test_the_first_file_of_extremes_is_handed_over_as_the_domain_starts(monkeypa
     cfg = config(output_diagnostics=1, auxhist3_interval=60)
     side_files.SideFiles.of(cfg, SimpleNamespace(), side_files.LoopClock(cfg.dt), tmp_path, START, grid=lambda: None, attrs={},
                             metadata=lambda: words)
-    assert handed == [(f"auxhist3_d01_{START:%Y-%m-%d_%H:%M:%S}", words)]
+    assert handed == [("auxhist3_d01_" + time_in_name(f"{START:%Y-%m-%d_%H:%M:%S}"), words)]

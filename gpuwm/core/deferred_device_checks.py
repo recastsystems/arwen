@@ -15,7 +15,10 @@ returns at once; the scope reads every recorded flag in ONE transfer when it
 closes and runs the verdicts in the order they were recorded, so the first
 failing guard raises the same exception with the same message it raised
 before.  Nothing the call returns is visible to the caller before the scope
-closes, so a failed guard still means no result is used.  Outside a scope
+closes, so a failed guard still means no result is used.  In a forecast's
+resident domain the joined flags are read a little later
+(:mod:`gpuwm.core.late_verdicts`): the step goes on with the result, and the
+run stops with the same error before anything is written.  Outside a scope
 :func:`check` reads the flag at once, exactly as before.  A guard flag must
 be a value nothing writes after the check is recorded (copy reused scratch).
 """
@@ -102,13 +105,24 @@ def deferred():
         parent.extend(sink)
         return
     # The values' own bytes in one array and one read: no value is converted on the card.
-    host = cp.asnumpy(cp.concatenate([cp.ravel(value).view(cp.uint8) for value, _ in sink]))
-    offset = 0
-    for value, verdict in sink:
-        size = int(value.nbytes)
-        part = np.frombuffer(host[offset:offset + size].tobytes(), dtype=value.dtype).reshape(value.shape)
-        offset += size
-        verdict(np.array(part))
+    joined = cp.concatenate([cp.ravel(value).view(cp.uint8) for value, _ in sink])
+    # What the verdicts need of each value; the values themselves are free as soon as they are joined.
+    guards = [(int(value.nbytes), value.dtype, value.shape, verdict) for value, verdict in sink]
+
+    def verdicts(host):
+        offset = 0
+        for size, dtype, shape, verdict in guards:
+            part = np.frombuffer(host[offset:offset + size].tobytes(), dtype=dtype).reshape(shape)
+            offset += size
+            verdict(np.array(part))
+
+    from gpuwm.core.late_verdicts import active
+    late = active()
+    if late is None:
+        verdicts(cp.asnumpy(joined))
+    else:
+        # A forecast's resident domain: read when the card has them, at most STEPS_LATE outer steps on.
+        late.queue(joined, verdicts, step=late.step + 1, phase="radiation guards")
 
 
 __all__ = ["any_set", "check", "deferred"]

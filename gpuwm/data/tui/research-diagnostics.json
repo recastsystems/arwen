@@ -2,11 +2,11 @@
   "schema": "arwen.research.diagnostics.v1",
   "scope": "A reviewed subset of products supported by the ArWen WRF-history import path. Product membership is source-capability metadata, not forecast-skill or GPU qualification. The renderer still checks actual saved fields and complete time windows.",
   "authority": {
-    "tools/rustwx/crates/rw-wrfbatch/src/wrf_process.rs": "19c881340a1c8b2bb0cbd73806a58bc2663585f94b23a0c5e1d8e7a2d79c801e",
-    "tools/rustwx/crates/rw-wrfbatch/src/local_import.rs": "3a632d635671c2fc91a197815ccfe3675872e49f92eb3cd2d62966e13512ffb3",
+    "tools/rustwx/crates/rw-wrfbatch/src/wrf_process.rs": "b7a8771b5fcc27d6d6ec2ef3f1dec4cfd84aec421472d40ec480ccdff67ea653",
+    "tools/rustwx/crates/rw-wrfbatch/src/local_import.rs": "d92694aa85a70f6e00cf35bb22913801d0d088af2e2fa677bfd02be7fa631d35",
     "tools/rustwx/crates/rustwx-products/src/windowed.rs": "86e4a116c4788ec9129a43e7cf0e8e3195794f4e9e8ce72e30802e2b836fea32",
-    "tools/rustwx/crates/rw-wrfbatch/src/derived_diagnostics.rs": "f2ad023509cbe94b8e4593fa13d061bfa29c80b7399edc632c023bba8dc781b6",
-    "tools/rustwx/crates/rustwx-calc/src/derived.rs": "68de8c649cbcd900ed5371b3288e16eb24872a0cee5e3f2ec2efe0ea97a743e6"
+    "tools/rustwx/crates/rw-wrfbatch/src/derived_diagnostics.rs": "d8608d37c423e8d684dd31717172885a8b37aaf499727ffd25cf65be7e9b4132",
+    "tools/rustwx/crates/rustwx-calc/src/derived.rs": "4d2dd9d8bd1ef999a0b08b7bfc646e2ceef826bc0d7ae0f2b83837612af6e49f"
   },
   "products": {
     "10m_wind_1h_max": {

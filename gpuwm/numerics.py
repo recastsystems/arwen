@@ -225,7 +225,9 @@ def install(compiler=None) -> None:
             text = as_written(text, error)
             if text is None:
                 raise
-        return original_cache(text, effective_options(options), *args, **kwargs)
+        # as_written has marked this unit for binary64. Take the same
+        # source passes as its next compile, including the graupel loop fix.
+        return original_cache(source_for(text, options), effective_options(options), *args, **kwargs)
 
     @functools.wraps(original_program)
     def program(self, options=(), log_stream=None):

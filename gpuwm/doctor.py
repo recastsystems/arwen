@@ -799,70 +799,30 @@ def _overlapping_cupy_check(wheels: list[tuple[str, int | None]]) -> Check:
 
 
 def _host_threads_check() -> Check:
-    """The interpreter and its lock: whether ``--devices N>1`` will run here.
-
-    THE BREAKAGE THIS NAMES: every slab of a multi-card forecast steps from
-    its own Python thread, and on a GIL build those threads take turns on
-    one interpreter lock (free-threaded 3.14t ran 33/20/17 s per forecast
-    hour on 1/2/4 cards).  So every multi-card door prints one line on such
-    an interpreter
-    and runs (:func:`gpuwm.free_threading.refuse_multi_card_under_gil`), and
-    this row says so before a run does.  Never blocking: one-card forecasts do
-    not care, and a GIL build still runs every one-card forecast.
-    """
-    from gpuwm.free_threading import (MULTI_CARD_GIL_REFUSAL, free_threaded_build,
-                                      multi_card_lock_reason)
+    """Show how to speed up a split without changing the active environment."""
+    from gpuwm.free_threading import free_threaded_build, multi_card_lock_reason, multi_card_setup
 
     name = "multi-card host threads"
     version = ".".join(str(v) for v in sys.version_info[:3])
     gil_env = os.environ.get("PYTHON_GIL")
-    interpreter = (f"{sys.executable} (Python {version}, "
-                   f"{'free-threaded' if free_threaded_build() else 'GIL'} build, "
-                   f"PYTHON_GIL={gil_env if gil_env is not None else 'unset'})")
+    build = "free-threaded" if free_threaded_build() else "standard"
+    setting = f", PYTHON_GIL={gil_env}" if gil_env is not None else ""
+    interpreter = f"{sys.executable} ({build} Python {version}{setting})"
     reason = multi_card_lock_reason()
     if reason is None:
         return Check(name, "verified",
-                     f"{interpreter}: the interpreter lock is off in this "
-                     "process, so --devices N>1 slab threads run at once "
-                     "(command lines re-run themselves with PYTHON_GIL=0)",
-                     brief=f"free-threaded {version}, GIL off")
-    # install.sh and install.ps1 make .venv on free-threaded 3.14t by
-    # default (2.8.8), so the remedy is to let them make it again; a
-    # pip-only environment is remade on a 3.14t uv provides.
-    #
-    # Every line is a comment, deliberately.  The closing line of the
-    # report says every remedy line is a command "to run as printed, in
-    # the order printed", so a pasted report would have deleted .venv --
-    # the environment this report runs in, and on a pip install whatever
-    # .venv the reader's own directory holds -- part-way through the
-    # other gaps' commands, then called an installer a pip install does
-    # not have.  Remaking an environment is a choice made on purpose, not
-    # a line in a select-all paste; it is spelled out here for the shell
-    # the rest of the report is spelled for (bridges.WINDOWS_SHELL, which
-    # tests force both ways), not the host's os.name.
-    if bridges.WINDOWS_SHELL:
-        rebuild = "Remove-Item -Recurse -Force .venv; .\\install.ps1"
-        installer = ".\\install.ps1"
-    else:
-        rebuild = "rm -rf .venv && bash install.sh"
-        installer = "install.sh"
-    remedy = (f"# {MULTI_CARD_GIL_REFUSAL}\n"
-              "# for multi-card forecasts, remake the environment on free-threaded Python 3.14t\n"
-              "# (not pasted as a command: it deletes the environment this report runs in);\n"
-              f"# in a source checkout {installer} provisions 3.14t by default, so from its root:\n"
-              f"#   {rebuild}\n"
-              "# a pip install: uv venv --seed --python 3.14t, then in it\n"
-              "#   pip install --prefer-binary gpuwm (cftime 1.6.6 has no 3.14t wheel)\n"
-              "#   and export PYTHON_GIL=0 in the venv's activate")
+                     f"{interpreter}. Several cards can work at once.",
+                     brief=f"Python {version}, cards can work at once")
+    # Optional advice stays commented: pasting the complete repair list must
+    # not switch environments halfway through the other repairs.
+    steps = multi_card_setup(free_threaded=free_threaded_build())
+    remedy = "\n".join(f"# {line}" for line in steps)
     return Check(
         name, "info",
-        f"{interpreter}: {reason}, so gpuwm go/preflight/sim/ensemble run "
-        "--devices N>1 here slower than they could (multi-card slab threads take "
-        "turns on the lock; answers are unchanged); "
-        "one-card forecasts are unaffected",
-        remedy,
-        action="remake the environment on free-threaded python3.14t with PYTHON_GIL=0 for multi-card forecasts",
-        brief="GIL on: --devices N>1 slow", blocking=False)
+        f"{interpreter}. With --devices 2 the cards take turns. "
+        "Same forecast, slower run. For more speed, omit the first # on each line.",
+        remedy, action="Run both commands without the leading #.",
+        brief="Several cards take turns", blocking=False)
 
 
 def _hidden_cards_check(reason: str) -> Check | None:
@@ -2477,6 +2437,10 @@ def _card_checks() -> list[Check]:
     driver = cards.driver_version()
     rows = []
     for index, card in enumerate(found):
+        if not card.memory_bytes:
+            words = f"{card.name}, memory unknown, {card.architecture}, driver {driver or 'unknown'}"
+            rows.append(Check(f"card {index}", "info", words, brief=words, blocking=False))
+            continue
         total, free = card.memory_bytes / 2 ** 30, card.free_bytes / 2 ** 30
         words = f"{card.name}, {total:.0f} GiB ({free:.1f} free), {card.architecture}, driver {driver or 'unknown'}"
         note = ""
@@ -7595,6 +7559,14 @@ def _console_scripts_check() -> Check:
         return Check(name, "verified",
                      f"{_FRONT_DOOR_SCRIPT} resolves from {reachable[0]}",
                      brief=_short(str(reachable[0])))
+    # Calling the environment's Python or launcher directly works without
+    # activation. Only the short command needs the directory on PATH.
+    scripts = Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin")
+    if sys.prefix != sys.base_prefix and any(_same_dir(scripts, directory) for directory in holders):
+        launcher = scripts / (_FRONT_DOOR_SCRIPT + (".exe" if os.name == "nt" else ""))
+        if launcher.is_file() and os.access(launcher, os.X_OK):
+            return Check(name, "info", f"Use {launcher} or activate this environment.",
+                         brief="Use the full path or activate this environment.", blocking=False)
     directory = holders[0]
     # The SHELL decides the remedy's syntax, and it is declared once for
     # the whole report -- `os.name` above answers a different question

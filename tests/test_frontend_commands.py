@@ -52,7 +52,7 @@ def test_a_run_and_its_restart_take_the_short_times_and_are_compared(tmp_path, m
     command(case, "03-fetch-prefetch", "fetch --prefetch /data/run/x.toml")
     met.mkdir(parents=True)
     (met / "namelist.wps").write_text(WPS)
-    with netCDF4.Dataset(met / "met_em.d01.2024-05-21_18:00:00.nc", "w") as f:
+    with netCDF4.Dataset(met / "met_em.d01.2024-05-21_18_00_00.nc", "w") as f:
         f.createDimension("num_metgrid_levels", 5); f.createDimension("x", 1)
         for name in ("ST000010", "ST010040"):
             f.createVariable(name, "f4", ("x",))

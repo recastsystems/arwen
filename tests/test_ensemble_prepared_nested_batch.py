@@ -559,3 +559,85 @@ def test_hybrid_retirement_attempts_all_cleanup_owners_and_keeps_primary_error()
     batch.packed, batch.completion_wait = None, lambda: None
     batch.close()
     assert batch._closed
+
+
+@pytest.mark.parametrize("exact, on", [(False, True), (True, True), (False, False)])
+def test_packed_finalize_folds_the_pressure_of_each_member_as_its_own_coupler_does(monkeypatch, tmp_path, exact, on):
+    """THE BREAKAGE THIS PREVENTS: a packed edge finishes the feedback of all members together and the coupler's own finalize
+    does not run, so the pressure under the nest stood in a member's file and not in its MSLP_MIN and MSLP_MAX."""
+    import _severe_host as host
+    from gpuwm.core import diagnostics, severe_diagnostics as severe
+    from gpuwm.core.nest import NestCoupler
+    from gpuwm.ensemble.prepared_nested_batch import ResidentNestedEdgeFactory
+    from test_nest_bounded_operands import _numpy_device
+    from test_nest_coupler import _nodes
+    from test_severe_kernel import columns
+    if host.compiler() is None:
+        pytest.skip("needs a C++ compiler")
+    launches = []
+    host.use(monkeypatch, {name: (lambda *args, name=name, launch=launch: (launches.append(name), launch(*args)))
+                           for name, launch in host.build(tmp_path).items()})
+    _numpy_device(monkeypatch)
+    monkeypatch.setattr("gpuwm.wrf_exact.ENABLED", exact)
+    shape = (60, 16, 16)
+
+    def pressure(state):                               # any column-local pressure of the fed-back fields will do
+        return state.calm * (1 - state.thp / 5e4)
+
+    def diagnose(state, option, *, window):
+        j, i, nj, ni = window
+        state.p[:, j:j+nj, i:i+ni] = pressure(state)[:, j:j+nj, i:i+ni]
+
+    monkeypatch.setattr(diagnostics, "update_diagnostics", diagnose)
+
+    def member(number):
+        """One member between its feedback's commit and finalize; its parent has made and counted its own step."""
+        parent, child = _nodes()
+        child.coupler = NestCoupler(child, feedback=1, smooth_option=0)
+        state, _ = columns(np.random.default_rng(31 + number), shape)
+        state.calm = state.p.copy()
+        state.p[:] = pressure(state)
+        parent.cfg.run, parent.state = host.config(shape, spec_zone=1, hypsometric_opt=2, enable_severe_diagnostics=on), state
+        severe.update(state, parent.cfg.run)
+        state.stepped = {slot: plane.copy() for slot, plane in state._scratch.items()}
+        j0, j1, i0, i1 = child.coupler._feedback_ground(child)
+        state.thp[:, j0:j1+1, i0:i1+1] += np.float32(2 + number)
+        child.coupler._prepared_feedback = {}
+        return child
+
+    alone, together = ([member(number) for number in range(2)] for _ in range(2))
+    launches.clear()
+    for child in alone:
+        child.coupler.feedback_finalize(child)
+    expected, bank = list(launches), []
+    launches.clear()
+    edge = SimpleNamespace(feedback=1, _wrf_exact=exact, feedback_finalize=lambda: bank.extend(
+        pressure(child.parent.state) for child in together))
+
+    def write_back(names):
+        assert "p" in names and not exact
+        for child, made in zip(together, bank, strict=True):
+            child.parent.state.p[:] = made
+
+    factory = ResidentNestedEdgeFactory(qualification_receipt={"scope": "packed finalize on the host"})
+    factory.nodes, factory.edges = {2: tuple(together)}, {2: edge}
+    factory.banks = {1: SimpleNamespace(validate_originals=lambda: None, copy_mutations_to_originals=write_back),
+                     2: SimpleNamespace(validate_originals=lambda: None)}
+    factory.execute(SimpleNamespace(kind="feedback_finalize", requests=[SimpleNamespace(
+        grid_id=2, args=(child,), binding=SimpleNamespace(context=copy_context(), callbacks={
+            "feedback_finalize": lambda node: node.coupler.feedback_finalize(node)})) for child in together]))
+    made = list(launches)
+    for one, other in zip(alone, together, strict=True):
+        left, right = one.parent.state, other.parent.state
+        assert other.coupler._prepared_feedback is None and np.array_equal(left.p, right.p)
+        assert left._scratch.keys() == right._scratch.keys() and bool(right._scratch) is on
+        if not on:
+            continue
+        for slot in severe.PRESSURE_SLOTS:
+            assert np.array_equal(left._scratch[slot], right._scratch[slot]), slot
+        low, high = (right._scratch[slot] for slot in severe.PRESSURE_SLOTS)
+        assert ((low < right.stepped["sv_mslp_min"]) | (high > right.stepped["sv_mslp_max"])).any()
+        frame = [np.zeros(shape[1:], "f4") for _ in severe.PRESSURE_SLOTS]
+        severe.fold_pressure(right, frame)             # the pressure a map makes from the file
+        assert (low <= frame[0]).all() and (frame[1] <= high).all()
+    assert made == expected == ["severe_sea_level_pressure"] * (2 * on)          # one for each member, none with the set off

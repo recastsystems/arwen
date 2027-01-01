@@ -141,7 +141,7 @@ _ABSENT_LOCK = threading.Lock()
 
 def _absent(directory):
     try:
-        return {line.strip() for line in (Path(directory) / "ABSENT.txt").read_text().splitlines()}
+        return {line.strip() for line in (Path(directory) / "ABSENT.txt").read_text(encoding="utf-8").splitlines()}
     except OSError:
         return set()
 
@@ -149,7 +149,7 @@ def _absent(directory):
 def _mark_absent(path):
     with _ABSENT_LOCK:
         if path.name not in _absent(path.parent):
-            with (path.parent / "ABSENT.txt").open("a") as listing:
+            with (path.parent / "ABSENT.txt").open("a", encoding="utf-8") as listing:
                 listing.write(path.name + "\n")
 
 
@@ -176,13 +176,13 @@ def land_cells(root, progress=print):
     run). A roster that cannot be fetched is left out: those sources are asked
     tile by tile as before, sea answering 403/404.
     """
-    table = json.loads(rosters_table_path().read_text())
+    table = json.loads(rosters_table_path().read_text(encoding="utf-8"))
     cells = {}
     for name, roster in table["rosters"].items():
         path = Path(root) / "rosters" / f"{name}.txt"
         try:
             _download(roster["url"], path, timeout=120, attempts=3)
-            cells[name] = {cell for cell in map(_cell, path.read_text().split()) if cell is not None}
+            cells[name] = {cell for cell in map(_cell, path.read_text(encoding="utf-8").split()) if cell is not None}
         except (OSError, RuntimeError) as error:
             progress(f"hydro sources: land roster {name} unavailable ({error}); asking its tiles one by one")
     return table["sources"], cells
@@ -213,7 +213,7 @@ def _geog_soilcomp(bbox=None):
             return None
         if bbox is None:
             return path
-        index = dict(line.split("=", 1) for line in (path / "index").read_text().splitlines() if "=" in line)
+        index = dict(line.split("=", 1) for line in (path / "index").read_text(encoding="utf-8").splitlines() if "=" in line)
         number = lambda key: float(index[key].strip().strip('"'))  # noqa: E731
         dx, dy, tx, ty = number("dx"), number("dy"), int(number("tile_x")), int(number("tile_y"))
         lon0, lat0 = number("known_lon"), number("known_lat")
@@ -266,7 +266,7 @@ def _extract(archive, destination):
             shutil.rmtree(target) if target.is_dir() else target.unlink()
         os.replace(item, target)
     shutil.rmtree(staging, ignore_errors=True)
-    stamp.write_text(str(archive) + "\n")
+    stamp.write_text(str(archive) + "\n", encoding="utf-8")
 
 
 def _archive_jobs(source_table, rows, regions=()):
@@ -305,14 +305,15 @@ def _unpack_archives(root, archives):
     jobs = list({item['extracted']: (root / item['archive'], root / item['extracted'])
                  for item in archives}.values())
     if not jobs:
-        return []
+        return [], 0
     from gpuwm.ingest.cpu_backend import available_cpu_count
-    with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), available_cpu_count()))) as pool:
+    workers = max(1, min(len(jobs), available_cpu_count()))
+    with ProcessPoolExecutor(max_workers=workers) as pool:
         timings = list(pool.map(_unpack, jobs))
     for item in archives:
         if not (root / item['local']).exists():
             raise RuntimeError(f"archive {item['archive']} has no {item['local']}")
-    return [{'archive': str(path), 'seconds': seconds} for (path, _), seconds in zip(jobs, timings)]
+    return [{'archive': str(path), 'seconds': seconds} for (path, _), seconds in zip(jobs, timings)], workers
 
 
 def _partition_archives(source_table, row_id, root, bbox, builder_exe):
@@ -327,7 +328,7 @@ def _partition_archives(source_table, row_id, root, bbox, builder_exe):
     _unpack_archives(root, boundary)
     argv = [str(builder_exe), 'regions', '--sources', str(source_table_path()), '--row', row_id,
             '--data-root', str(root), '--bbox', ','.join(map(str, bbox))]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(f"hydro processing-unit selection: {result.stderr[-1000:]}")
     regions = json.loads(result.stdout)
@@ -345,7 +346,7 @@ def _builder_rows(source_table, requested):
 def _dem_tiles(exe, table, row, bbox, root):
     argv = [str(exe), "tiles", "--sources", str(table), "--row", row,
             "--bbox", ",".join(repr(float(v)) for v in bbox), "--data-root", str(root)]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(f"rw_hydro_world tiles failed: {(result.stderr or result.stdout).strip()[-1000:]}")
     return json.loads(result.stdout)
@@ -384,8 +385,8 @@ def acquire(*, footprint, data_root, builder_exe, builder_row, recipe, progress=
     root.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     bbox = [footprint[k] for k in ("west", "south", "east", "north")]
-    source_table = json.loads(source_table_path().read_text())
-    params = json.loads(params_table_path().read_text())
+    source_table = json.loads(source_table_path().read_text(encoding="utf-8"))
+    params = json.loads(params_table_path().read_text(encoding="utf-8"))
     partition_started = time.perf_counter()
     partition_archives, regions = [], []
     if builder_row != 'auto':
@@ -557,13 +558,13 @@ def acquire(*, footprint, data_root, builder_exe, builder_row, recipe, progress=
             counts[kind][status] += 1
             fetched_bytes += size
         unpack_start = time.perf_counter()
-        unpack = _unpack_archives(root, archives)
+        unpack, unpack_workers = _unpack_archives(root, archives)
         unpack_seconds = time.perf_counter() - unpack_start
     receipt = {"schema": "gpuwm-hydro-acquire.v1", "data_root": str(root), "bbox": bbox,
                "counts": counts, "fetched_bytes": fetched_bytes,
                "processing_units": regions, "partition_seconds": partition_seconds,
                "unpack_seconds": unpack_seconds, "unpack": unpack,
-               "unpack_parallelism": f"{os.cpu_count() or 1} archive processes (all cores)",
+               "unpack_parallelism": f"{unpack_workers} archive process" + ("" if unpack_workers == 1 else "es"),
                "soil": ({"source": "WPS_GEOG soilgrids/soilcomp (our geography mirror)", "dir": geog_soilcomp,
                          **({"reason": "SoilGrids WCS out of reach"} if primary is None else {})}
                         if geog_soilcomp else

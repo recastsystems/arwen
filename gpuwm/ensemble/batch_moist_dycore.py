@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from gpuwm.ensemble.batch_state import BatchedDomainState, BatchStateUnsupported
+from gpuwm.ensemble.batch_state import BatchedDomainState, BatchStateUnsupported, ordinary_step_diagnostics
 
 
 def workspace_specs(cfg):
@@ -101,7 +101,7 @@ def prepare_moist_step(state, *, physics_adapter=None, tables=None, boundary_clo
         raise BatchStateUnsupported('this forecast graph needs its open/nested stage producer before advancing those boundaries')
     if cfg.specified and (tables is None or boundary_clock is None):
         raise BatchStateUnsupported('specified forcing requires admitted member tables and a common solve-entry clock')
-    if (cfg.zadvect_implicit or cfg.nwp_diagnostics or cfg.tke_budget
+    if (cfg.zadvect_implicit or cfg.nwp_diagnostics or cfg.tke_budget or ordinary_step_diagnostics(cfg)
             or cfg.use_adaptive_time_step or ENABLED):
         raise BatchStateUnsupported('optional or strict moist RK operations require their complete stage identity proof')
     if cfg.time_step_sound < 2 or cfg.time_step_sound % 2:

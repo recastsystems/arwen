@@ -20,7 +20,7 @@ def _args(tmp_path, *paths, **more):
 
 
 def test_one_command_for_each_domain(tmp_path):
-    for name in ("wrfout_d01_2026-01-02_03:05:00", "wrfout_d02_2026-01-02_03:05:00", "wrfout_d02_2026-01-02_03:10:00"):
+    for name in ("wrfout_d01_2026-01-02_03_05_00", "wrfout_d02_2026-01-02_03_05_00", "wrfout_d02_2026-01-02_03_10_00"):
         (tmp_path / name).write_bytes(b"")
     found = render_quick.commands("rw", _args(tmp_path, *expand_inputs([tmp_path])))
     assert [c[c.index("--out") + 1] for c in found] == [str(tmp_path / "maps/quick" / d) for d in ("d01", "d02")]

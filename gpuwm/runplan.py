@@ -3256,7 +3256,7 @@ def _schema_default_resolutions(raw: Mapping[str, Any]) -> list[dict[str, Any]]:
     spelled |= {name for name in raw if name != "experiment"}
     resolutions = []
     for field in dataclasses.fields(ExperimentConfig):
-        if field.name in {"devices", "simulated_radar"}:
+        if field.name in {"devices", "simulated_radar", "column_chunk_by"}:
             # OFF contributes no new schema row to an existing plan.
             continue
         if field.name == "physics_params" and field.default is None:
@@ -7327,7 +7327,7 @@ def _staged_chem_fetch(exp, observer) -> None:
             command.extend(("--source", name))
         command.extend(("--area", area, "--start", start, "--end", source_end))
         print(f"chem fetch: {', '.join(group)} over {area} through {source_end}", flush=True)
-        completed = subprocess.run(command, capture_output=True, text=True)
+        completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if completed.returncode != 0:
             raise PlanError(
                 f"the chem fetch for {', '.join(group)} failed (exit "
@@ -10108,6 +10108,11 @@ def estimate_plan(plan: RunPlan) -> dict[str, Any]:
     free = (int(free) if isinstance(free, int) and not isinstance(free, bool)
             else None)
     machine = _estimate_planner_machine(exp, probe, profile)
+    if machine is not None:
+        # As the run's door does; the page and the run name one width.
+        from gpuwm.core import streaming
+        exp = streaming.radiation_pieces_that_run(
+            exp, lambda one: streaming.run_starts(one, machine=machine, source=boundary_source), log=None)
     # The card holds one forcing interval on every route
     # (chained_resident_forcing_slots); the ingest keeps the whole schedule.
     from gpuwm.ingest.boundary_stream import chained_resident_forcing_slots

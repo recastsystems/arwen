@@ -18,7 +18,7 @@ def compile_unit(strict):
     flags = ["--std=c++17", "--ftz=false"]
     if strict:
         flags += ["--fmad=false", "--prec-div=true", "--prec-sqrt=true"]
-    return compile_module(Path(__file__).with_suffix(".cu").read_text(), flags,
+    return compile_module(Path(__file__).with_suffix(".cu").read_text(encoding="utf-8"), flags,
                           "nextgen.runoff.routing")
 
 

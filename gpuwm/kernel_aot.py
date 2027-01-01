@@ -420,7 +420,14 @@ def direct_metadata(filename):
 
 def raw_metadata(bound):
     """Identity of an already-finalized NVRTC request, including its aliases."""
-    return {"route": RAW_ROUTE, "filename": str(bound.get("filename", "kern.cu")),
+    filename = str(bound.get("filename", "kern.cu"))
+    if isinstance(bound.get("source"), str):
+        # Older recordings used CuPy's path-dependent name. Compile the
+        # recipe under the same basename as the reader. Renaming an image
+        # after compilation would leave the wrong name embedded in symbols.
+        from gpuwm.kernel_warm_pack import program_name
+        filename = program_name(bound["source"], filename)
+    return {"route": RAW_ROUTE, "filename": filename,
             "name_expressions": (list(bound["name_expressions"])
                                  if bound.get("name_expressions") else None),
             "cache_in_memory": bool(bound.get("cache_in_memory", False)),
@@ -457,6 +464,19 @@ def recipe(entry):
             "compile_request": metadata}
 
 
+def _outer_entry(bound, metadata):
+    """Record the source and options the cached or direct bridge actually looks up.
+
+    The recorder wraps the bridge. Hashing its unprocessed input stored images
+    the reader could never select, even in strict mode where the reflectivity
+    search is still rewritten. Final NVRTC requests already carry the result.
+    """
+    from gpuwm.fp32 import source_for
+    options = bound.get("options") or ()
+    return {"source": source_for(bound["source"], options),
+            "options": list(effective_options(options)), **metadata}
+
+
 @contextmanager
 def capture_requests():
     """Record the complete real CuPy requests for a build catalog or a test.
@@ -476,8 +496,7 @@ def capture_requests():
     def recording(*args, **kwargs):
         bound = cached_route_arguments(original, args, kwargs)
         if isinstance(bound.get("source"), str) and not header_route:
-            keep({"source": bound["source"], "options": list(effective_options(bound.get("options") or ())),
-                  "arch": bound.get("arch"), **request_metadata(bound)})
+            keep({"arch": bound.get("arch"), **_outer_entry(bound, request_metadata(bound))})
         return original(*args, **kwargs)
     def recording_raw(*args, **kwargs):
         bound = dict(zip(_DIRECT_FIELDS, args))
@@ -550,10 +569,9 @@ class Pack:
                     extra_path = bundle_path(measured) or extra_path
                 if not extra_path.is_file():
                     # A source distribution has no windowed pack. Other packs
-                    # may still cover requests: count_compile names the file once a kernel is compiled.
+                    # may still cover requests: count_compile names the compiler once a kernel is compiled.
                     if family == "windowed" and default_install:
-                        compiler = _compiler_words(measured.get("served_install") or measured)
-                        _NO_WINDOWED[:] = [f"no matching windowed kernel pack for {compiler} (missing {extra_path.name})"]
+                        _NO_WINDOWED[:] = [(_compiler_words(measured.get("served_install") or measured), extra_path.name)]
                     continue
                 extra = Pack(extra_path, identity=measured)
                 if extra.reason:
@@ -593,9 +611,13 @@ class Pack:
             return
         if not path.is_file():
             self.reason = "pack_missing"
-            _warn_once(_FALLBACK if default_install else ("missing", str(path)),
-                       f"no prebuilt kernel pack at {path}; retained images and CuPy's disk cache "
-                       "remain available; missing requests compile through NVRTC")
+            if default_install:
+                _fallback("; ".join([f"no prebuilt kernel pack at {path}", *(
+                    f"no windowed kernel pack for {compiler} ({name})" for compiler, name in _NO_WINDOWED)]))
+            else:
+                _warn_once(("missing", str(path)),
+                           f"no prebuilt kernel pack at {path}; retained images and CuPy's disk cache "
+                           "remain available; missing requests compile through NVRTC")
             return
         try:
             # Verify pack version stays unchanged across digest + parse (retry once if replaced mid-read)
@@ -726,6 +748,7 @@ class Pack:
         compatible_options = [row for row in sources if row.get("options") == portable]
         if not compatible_options:
             return None, "options_mismatch"
+        another_release = False
         for row in compatible_options:
             if row.get("compile_request") == metadata:
                 from gpuwm.kernel_dependencies import (
@@ -740,15 +763,23 @@ class Pack:
                                 or re.search(r'["<](?:/|\.\./)', source + ' '.join(options))):
                             raise ValueError("header dependency may escape the include roots")
                         with _BRIDGE_LOCK:
-                            actual = include_tree_dependencies(options, self._header_snapshots)
+                            asked = [include_tree_dependencies(options, self._header_snapshots)]
                             # Images built where the toolkit folder held only
                             # compiler headers stay valid beside CUDA library
                             # headers this source never names (cupy[ctk]).
-                            if not same_headers(actual, row["include_trees"]):
-                                actual = include_tree_dependencies(
-                                    options, self._header_snapshots, source=source)
-                        if not same_headers(actual, row["include_trees"]):
-                            return None, "header_tree_mismatch"
+                            if not same_headers(row["include_trees"], *asked):
+                                asked.append(include_tree_dependencies(
+                                    options, self._header_snapshots, source=source))
+                            # CuPy 14.2.0's Windows wheel holds its headers with CR LF, the Linux wheel, over
+                            # which the images were built, with LF.
+                            if not same_headers(row["include_trees"], *asked):
+                                asked.append(include_tree_dependencies(
+                                    options, self._header_snapshots, source=source, equal_line_ends=True))
+                        if not same_headers(row["include_trees"], *asked):
+                            # CuPy 14.1 and 14.2 ask for a kernel in the same words over other headers of their own:
+                            # each has its row, and the other release's row does not end the search.
+                            another_release = True
+                            continue
                     else:
                         # These rows bind no header: one this machine holds is refused.  One no folder holds was
                         # skipped by the compile that made the image (the Grell-Freitas unit's host-only <cstdlib>
@@ -760,7 +791,7 @@ class Pack:
                     _warn_once(("unbound-header", str(error)), f"prebuilt image dependency is unbound; using ordinary compiler/cache: {error}")
                     return None, "unbound_header_dependency"
                 return row, None
-        return None, "compile_request_mismatch"
+        return None, "header_tree_mismatch" if another_release else "compile_request_mismatch"
 
     def image(self, row):
         """The row's verified cubin bytes, or None when they fail their digest or do not unpack.
@@ -870,7 +901,8 @@ def _fallback(reason):
     # windowed pack for its compiler, whenever the build came to install before the thread had said so.
     with _SAID_LOCK:
         try:
-            _warn_once(_FALLBACK, f"{reason}. Uncached kernels without images compile through NVRTC on first use.")
+            _warn_once(_FALLBACK, f"{reason}. Kernels without an image compile through NVRTC on first use and come from "
+                                  "the cache afterwards.")
         except (OSError, ValueError):
             pass  # A closed diagnostic stream cannot prevent compilation.
 
@@ -1305,9 +1337,6 @@ def raw_entry(bound):
     if (not isinstance(bound.get("source"), str) or bound.get("jitify") or bound.get("log_stream") is not None
             or bound.get("cache_in_memory") or bound.get("method") is not None):
         return None
-    from gpuwm.kernel_warm_pack import program_name
-    # the name NVRTC is given (the raw bridge and the plan's funnel both name the program from its source)
-    bound = dict(bound, filename=program_name(bound["source"], bound.get("filename", "kern.cu")))
     return {"source": bound["source"],
             "options": list(effective_options(bound.get("options") or ())),
             **raw_metadata(bound)}
@@ -1347,16 +1376,14 @@ def _install_recorder():
         bound = cached_route_arguments(cached, args, kwargs)
         # CuPy 14.3: recorded at the final NVRTC request (recording_raw, the plan's funnel), where it is complete.
         if isinstance(bound.get("source"), str) and not header_route:
-            _keep({"source": bound["source"], "options": list(effective_options(bound.get("options") or ())),
-                  **request_metadata(bound)})
+            _keep(_outer_entry(bound, request_metadata(bound)))
         return cached(*args, **kwargs)
 
     def recording_direct(*args, **kwargs):
         bound = dict(zip(_DIRECT_FIELDS, args))
         bound.update(kwargs)
         if isinstance(bound.get("source"), str) and not bound.get("name_expressions"):
-            _keep({"source": bound["source"], "options": list(effective_options(bound.get("options") or ())),
-                  **direct_metadata(bound.get("filename"))})
+            _keep(_outer_entry(bound, direct_metadata(bound.get("filename"))))
         return direct(*args, **kwargs)
 
     def recording_raw(*args, **kwargs):
@@ -1419,8 +1446,10 @@ def count_compile(source=None, filename=None):
             and not os.environ.get("GPUWM_AOT_PACK")
             and os.environ.get("GPUWM_AOT", "").lower() not in ("off", "0", "false", "no")):
         name = Path(str(filename or "kern.cu")).name
-        _fallback(f"no matching image for kernel {name!r} (source SHA-256 {source_hash(source)[:16]}) "
-                  "with the requested options and target" + "".join(f"; {text}" for text in _NO_WINDOWED))
+        # No file is called missing here: a kernel without an image is the ordinary case for a physics set that is not a
+        # default one, and no wheel has carried a windowed pack since 3.1.4.
+        _fallback(f"kernel {name!r} (source SHA-256 {source_hash(source)[:16]}) has no ready image for this card and these "
+                  "options" + "".join(f" with {compiler}" for compiler, _ in _NO_WINDOWED))
 
 
 def _install_compile_counter(compiler):
@@ -1474,6 +1503,15 @@ def receipt():
 #: before any fetch or preparation, when no prebuilt pack serves this install's compiler.
 REQUIRED_ENV = "GPUWM_KERNEL_PACK_REQUIRED"
 
+# NVRTC builds identify the machine code. The CuPy release can independently
+# change the source it requests. Keep this list tied to the measured installs
+# in tests/test_kernel_pack_fresh_resolve.py, without changing lookup keys.
+RECORDED_CUPY = ("14.2.0", "14.3.0")
+# Older installs share request keys with 14.2. Pack.select checks the
+# matching header tree for each image. This release is outside the current
+# fresh-install matrix, but a matching pack can still serve it.
+_SHARED_HEADER_RELEASES = ("14.1.0",)
+
 
 def pack_status(identity=None) -> dict:
     """Which prebuilt kernel packs serve THIS install's compiler, read before any kernel loads.
@@ -1485,8 +1523,8 @@ def pack_status(identity=None) -> dict:
     box or a door can say it (or refuse) before the preparation, not after it.
 
     ``status``: ``matched`` (a pack for this exact compiler is on this machine: the compiler-patch pack, the
-    family pack built for this identity, or the whole first-run pack), ``mismatched`` (none is; ``remedy`` names
-    the install the family pack was built with), ``disabled`` (``GPUWM_AOT=off``), ``hip`` (the ROCm backend
+    family pack built for this identity, or the whole first-run pack), ``mismatched`` (none is or the
+    installed CuPy is outside the supported releases), ``disabled`` (``GPUWM_AOT=off``), ``hip`` (the ROCm backend
     binds its images otherwise) or ``unknown`` (the compiler identity cannot be measured).  Reads files only:
     no CUDA context, no compile.
     """
@@ -1498,7 +1536,8 @@ def pack_status(identity=None) -> dict:
         from gpuwm.hip_backend import active
         if active():
             return {"status": "hip", "reason": "the ROCm backend binds its own images"}
-        measured = serving(compiler_identity()) if identity is None else identity
+        installed = compiler_identity() if identity is None else identity
+        measured = serving(installed) if identity is None else identity
     except Exception as error:  # noqa: BLE001 - a status, never a failure
         return {"status": "unknown", "reason": f"compiler identity unavailable ({type(error).__name__}: {error})"}
     # Packs are bound to the NVRTC build (gpuwm.kernel_pack.binding), not the CuPy release; identity_sha256 names
@@ -1537,6 +1576,15 @@ def pack_status(identity=None) -> dict:
         if unit.is_file() and not (name == "firstrun" and here is not None):
             out["served_by"].append({"pack": name, "path": str(unit)})
     if out["served_by"]:
+        # serving() can substitute another NVRTC build. Check the CuPy that
+        # will generate the source even when that substitution drops its name.
+        release = installed.get("cupy") or str(installed.get("cupy_package") or "").partition("==")[2]
+        if release and release not in RECORDED_CUPY + _SHARED_HEADER_RELEASES:
+            out.update(status="mismatched",
+                       reason=f"CuPy {release} was not recorded for the prebuilt packs. "
+                              "New kernel requests can compile at first use",
+                       remedy=f"use CuPy {RECORDED_CUPY[-1]} or allow compilation of missing kernels")
+            return out
         out["status"] = "matched"
         return out
     out["status"] = "mismatched"

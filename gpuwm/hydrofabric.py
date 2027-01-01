@@ -44,7 +44,7 @@ def _artifact(env: str, filename: str) -> Path:
 def prepare(config: str | Path) -> dict:
     exe = _artifact(BINARY_ENV, "rw_hydrofabric.exe" if os.name == "nt" else "rw_hydrofabric")
     try:
-        result = subprocess.run([str(exe), "prepare", str(config)], check=True, capture_output=True, text=True)
+        result = subprocess.run([str(exe), "prepare", str(config)], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.CalledProcessError as error:
         from gpuwm.prep_output import tool_reason
         raise ValueError(tool_reason(error.stderr, "rw_hydrofabric")
@@ -60,7 +60,7 @@ def prepare_cell_overlap(config: str | Path) -> dict:
     """
     exe = _artifact(BINARY_ENV, "rw_hydrofabric.exe" if os.name == "nt" else "rw_hydrofabric")
     result = subprocess.run([str(exe), "prepare-cell-overlap", str(config)],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise ValueError(result.stderr.strip() or "Rust cell-overlap preparation failed")
     return json.loads(result.stdout)
@@ -167,7 +167,7 @@ def load_cuda(manifest_path: str | Path, *, device_id: int, array_module=None) -
     if sys.byteorder != "little":
         raise RuntimeError("Hydrofabric GPU payload transport currently requires a little-endian host")
     path = Path(manifest_path).resolve()
-    metadata = json.loads(path.read_text())
+    metadata = json.loads(path.read_text(encoding="utf-8"))
     if metadata.get("schema") != SCHEMA:
         raise ValueError("Unsupported hydrofabric manifest schema")
     roster_hash = metadata.get("auxiliary", {}).get("network.json", {}).get("sha256")

@@ -29,6 +29,7 @@ one, via a synthetic package small enough to build in seconds.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,7 @@ PINNED_PINS = {
 def _env(**extra: str) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("GPUWM_ALLOW_UNPINNED_WHEEL", None)
+    env.pop("GPUWM_WINDOWS_FORWARDERS", None)
     env.update(extra)
     return env
 
@@ -226,6 +228,53 @@ def test_a_pinned_tree_builds_a_wheel(tmp_path):
         modes = {info.filename: info.external_attr >> 16 for info in wheel.infolist()
                  if info.filename.startswith("gpuwm/libexec/bridges/")}
     assert modes and set(modes.values()) == {0o100755}, modes
+
+
+def _windows_bundle(tmp_path, launcher=b"MZ gpuwm-win-forwarder-v1", *, changed=False, missing=False):
+    from gpuwm.native_forwarders import PROGRAMS
+    bundle = tmp_path / "gpuwm-bridges-v9.9.9-win-x86_64.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        for program in PROGRAMS:
+            if missing and program == "met_intermediate":
+                continue
+            payload = launcher if program == "rw_ensbatch" else b"target"
+            if changed and program == "rw_ensbatch":
+                payload += b"?"
+            archive.writestr(program + ".exe", payload)
+    pin = {"artifact": "rw_ensbatch", "filename": "rw_ensbatch.exe", "bytes": len(launcher),
+           "sha256": hashlib.sha256(launcher).hexdigest()}
+    tree = _synthetic_tree(tmp_path, {**PINNED_PINS, "platforms": {"win-x86_64": {"binaries": [pin]}}})
+    project = tree / "pyproject.toml"
+    project.write_text(project.read_text().replace('[tool.setuptools]',
+                       'dependencies = ["gpuwm-native==9.9.9"]\n[tool.setuptools]'))
+    return tree, bundle
+
+
+def test_windows_starters_belong_to_the_engine_wheel_and_use_the_pinned_launcher(tmp_path):
+    """An upgrade from 3.0.19 removes the legacy .exe files after installing gpuwm-native."""
+    from gpuwm.native_forwarders import PROGRAMS
+    tree, bundle = _windows_bundle(tmp_path)
+    result = _bdist_wheel(tree, _env(GPUWM_WINDOWS_FORWARDERS=str(bundle)))
+    assert result.returncode == 0, result.stdout + result.stderr
+    prefix = "gpuwm/libexec/bridges/"
+    with zipfile.ZipFile(next(tree.glob("dist/*.whl"))) as wheel:
+        programs = {name for name in wheel.namelist() if name.endswith(".exe")}
+        assert programs == {prefix + program + ".exe" for program in PROGRAMS}
+        assert {wheel.read(name) for name in programs} == {b"MZ gpuwm-win-forwarder-v1"}
+        assert wheel.read(prefix + "NATIVE_VERSION").strip() == b"9.9.9"
+    assert not list((tree / "gpuwm").rglob("*.exe"))
+
+
+@pytest.mark.parametrize("problem", ["old", "changed", "missing", "wrong-version"])
+def test_windows_starters_refuse_an_unusable_launcher(tmp_path, problem):
+    tree, bundle = _windows_bundle(tmp_path, b"MZ renderer only" if problem == "old" else b"MZ gpuwm-win-forwarder-v1",
+                                   changed=problem == "changed", missing=problem == "missing")
+    if problem == "wrong-version":
+        project = tree / "pyproject.toml"
+        project.write_text(project.read_text().replace("gpuwm-native==9.9.9", "gpuwm-native==9.9.8"))
+    result = _bdist_wheel(tree, _env(GPUWM_WINDOWS_FORWARDERS=str(bundle)))
+    assert result.returncode and "Windows starter" in result.stderr
+    assert not list(tree.glob("dist/*.whl"))
 
 
 def test_the_dev_override_builds_and_says_unpublishable(tmp_path):

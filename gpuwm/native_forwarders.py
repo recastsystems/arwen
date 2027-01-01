@@ -14,14 +14,18 @@ standard streams and signals are the program's own.  A library's file is an
 ELF object with no code whose one dependency is the library in gpuwm-native;
 ``dlopen`` resolves every symbol through it.
 
-Only Linux is served: a shell script and an ELF object do nothing on Windows,
-and the published packages that read the folder run on Linux only.  This module imports
-nothing of gpuwm, because ``setup.py`` runs it by path.
+On Windows the release build adds the small launcher from the pinned
+Windows bundle under the old .exe names. The engine wheel must own these
+paths because an upgrade removes the old engine after installing its new
+dependencies. The source archive carries no executables. This module
+imports nothing of gpuwm, because ``setup.py`` runs it by path.
 """
 
 from __future__ import annotations
 
+import hashlib
 import struct
+import zipfile
 
 #: Where the wheel holds them, inside the ``gpuwm`` package.
 SUBDIR = "libexec/bridges"
@@ -161,8 +165,26 @@ def library(name: str) -> bytes:
 
 
 def contents(version: str, native: str | None = None) -> dict[str, bytes]:
-    """File name -> bytes of everything the wheel holds in :data:`SUBDIR`."""
+    """The Linux starter files in :data:`SUBDIR`."""
 
     files = {name: script(name, version, native) for name in PROGRAMS}
     files.update({name: library(name) for name in LIBRARIES})
     return files
+
+
+def windows_starters(bundle, pins: dict, native: str) -> dict[str, bytes]:
+    """Reuse the Windows launcher's job and argument handling at the old paths."""
+    platform = pins.get("platforms", {}).get("win-x86_64", {})
+    rows = [row for row in platform.get("binaries", ()) if row.get("filename") == "rw_ensbatch.exe"]
+    if pins.get("release") != "v" + native or len(rows) != 1:
+        raise SystemExit(f"Windows starters need the launcher pin of gpuwm-native {native}")
+    names = {program + ".exe" for program in PROGRAMS}
+    with zipfile.ZipFile(bundle) as archive:
+        missing = names.difference(archive.namelist())
+        if missing:
+            raise SystemExit(f"Windows starter targets missing from the bundle: {sorted(missing)}")
+        launcher = archive.read("rw_ensbatch.exe")
+    if (len(launcher) != rows[0]["bytes"] or hashlib.sha256(launcher).hexdigest() != rows[0]["sha256"]
+            or not launcher.startswith(b"MZ") or b"gpuwm-win-forwarder-v1" not in launcher):
+        raise SystemExit("Windows starters need the pinned rw_ensbatch.exe with legacy path support")
+    return {**dict.fromkeys(sorted(names), launcher), "NATIVE_VERSION": (native + "\n").encode("ascii")}
