@@ -34,6 +34,9 @@ def scheme_settings() -> dict:
                  for key in GRELL_FAMILY_DEFAULTS})
     rows.update(kfeta_trigger=_is("cu_physics", 1), bmj_rad_feedback=_is("cu_physics", 2),
                 spp_conv=_is("cu_physics", 3))
+    rows.update(dict.fromkeys(
+        ("rad_shade", "rad_shade_mode", "rad_shade_anvil_hops", "rad_shade_terrain"),
+        lambda run: (run.ra_sw_physics if getattr(run, "ra_sw_physics", -1) != -1 else getattr(run, "ra_physics", 0)) == 4))
     rows.update(dict.fromkeys(("bl_mynn_tkeadvect", *MYNN_QN_MIX_KEYS), _is("bl_pbl_physics", 5)))
     # WRF turns scalar_pblmix off domain by domain, where MYNN mixes its own numbers (share/module_check_a_mundo.F).
     rows["scalar_pblmix"] = lambda run: not (run.bl_pbl_physics == 5 and any(getattr(run, key) == 1
@@ -44,6 +47,7 @@ def scheme_settings() -> dict:
     rows["bl_mynn_mixlength"] = lambda run: run.bl_pbl_physics == 5 or run.bl_mynn_mixlength != 0
     rows.update(dict.fromkeys(("spp_pbl", "pbl3d_opt"),
                               lambda run: run.bl_pbl_physics == 5 and run.sf_sfclay_physics == 5))
+    rows.update(dict.fromkeys(("winter_pbl",), _is("bl_pbl_physics", 5)))
     rows["topo_wind"] = _is("bl_pbl_physics", *TOPO_WIND_PBL_SCHEMES)
     rows["tc_horizontal_length_m"] = lambda run: run.km_opt in (3, 4) and run.diff_opt == 2
     # The prognostic TKE closure has a budget of its own.
@@ -51,6 +55,8 @@ def scheme_settings() -> dict:
     rows.update(dict.fromkeys(SASE_FAIL_CLOSED_DEFAULTS, _is("bl_pbl_physics", SASE_PBL_SCHEME)))
     rows.update(dict.fromkeys(("sf_surface_mosaic", "opt_thcnd", "rdmaxalb", "ua_phys"), _is("sf_surface_physics", 2)))
     rows["spp_lsm"] = _is("sf_surface_physics", 3)
+    rows.update(dict.fromkeys(("ruc_version", "land_flux", "land_flux_use_urban_frac"),
+                              _is("sf_surface_physics", 3)))
     rows["noahmp_wetland"] = _is("sf_surface_physics", 4)
     rows["ifsnow"] = _is("sf_surface_physics", 1)
     # WRF's sea-ice column runs beside Noah and Noah-MP.
@@ -61,6 +67,9 @@ def scheme_settings() -> dict:
     rows.update(dict.fromkeys((key for key in fields if key.startswith("nssl_")), _is("mp_physics", 18)))
     # tempo_version and tempo_hailhyperaware are taken under any scheme and stay as written.
     rows.update(dict.fromkeys(("tempo_ml_for_bl_nc", "tempo_surface_emission_before", "tempo_rain_snow_limiter",
+                               "wet_hail", "wet_hail_refl_mode",
+                               "wet_hail_refl_blend", "wet_hail_phys_frac",
+                               "wet_hail_physics", "wet_hail_radar", "wet_hail_cloud_riming",
                                "tempo_precision", "tempo_inner_seconds", "tempo_sedi_semi", "tempo_decfl",
                                "tempo_profile"), _is("mp_physics", 900)))
     rows.update(dict.fromkeys(("wdm6_hail_opt", "wdm6_ccn_conc"), _is("mp_physics", *WDM_SCHEMES, 27)))

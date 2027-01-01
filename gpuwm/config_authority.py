@@ -95,7 +95,8 @@ def config_text(payload: bytes, source: str | Path | None = None) -> str:
 def config_tables(payload: bytes, source: str | Path | None = None) -> dict:
     """The parsed TOML of a configuration's bytes (see :func:`config_text`)."""
 
-    return tomllib.loads(config_text(payload, source))
+    from gpuwm.named_suite import with_named_suite
+    return with_named_suite(tomllib.loads(config_text(payload, source)))
 
 
 def read_config_text(path: str | Path) -> str:
@@ -108,7 +109,8 @@ def read_config_text(path: str | Path) -> str:
 def read_config_tables(path: str | Path) -> dict:
     """The parsed TOML of a configuration file (see :func:`config_text`)."""
 
-    return tomllib.loads(read_config_text(path))
+    from gpuwm.named_suite import with_named_suite
+    return with_named_suite(tomllib.loads(read_config_text(path)))
 
 
 def authority_environment(*, source: str | Path, payload_path: str | Path,

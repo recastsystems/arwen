@@ -3031,7 +3031,7 @@ class CudaSW:
         #: GPUWM_RRTMG_FAST's module (gpuwm/core/rrtmg_fast.py), assembled from
         #: ``code`` and compiled the first time a call runs with the switch on.
         self._code = code
-        self._fast_module = None
+        self._fast_modules = {}       # quick (rrtmg_fast.quick) or not -> the module
         self._fast_lock = __import__("threading").Lock()
         self.tab_gpu = cp.asarray(packed)
         self.ngb_gpu = cp.asarray(np.asarray(tab.ngb, dtype=np.int32))
@@ -3092,32 +3092,34 @@ class CudaSW:
         return self.module.get_function(name)
 
     def _fast(self):
-        """The GPUWM_RRTMG_FAST module (experimental, opt-in), compiled once."""
+        """The GPUWM_RRTMG_FAST module (experimental, opt-in), compiled once; a quick call has its own."""
+        from gpuwm.core.rrtmg_fast import quick as quick_now
+        quick = quick_now()
         with self._fast_lock:
-            if self._fast_module is None:
+            if quick not in self._fast_modules:
                 cp = self.cp
                 from gpuwm import nvrtc_ptx_cache as _cc
                 from gpuwm.core import rrtmg_fast
-                code = rrtmg_fast.sw_fast_source(self._code)
-                ptx, _mapping = _cc.compile_using_nvrtc(
-                    code, ("-std=c++17", "--ftz=false"), None, "rrtmg_sw_fast.cu")
+                code = rrtmg_fast.sw_fast_source(self._code, quick=quick)
+                options = rrtmg_fast.QUICK_OPTIONS if quick else rrtmg_fast.FAST_OPTIONS
+                ptx, _mapping = _cc.compile_using_nvrtc(code, options, None, "rrtmg_sw_fast.cu")
                 module = cp.cuda.function.Module()
                 module.load(ptx.encode() if isinstance(ptx, str) else ptx)
                 from gpuwm.certify.kernel_manifest import record_module
-                record_module("gpuwm.core.rrtmg_sw:rrtmg_sw_fast", source=code,
-                              options=("-std=c++17", "--ftz=false"), module=module)
+                record_module("gpuwm.core.rrtmg_sw:rrtmg_sw_" + ("quick" if quick else "fast"), source=code,
+                              options=options, module=module)
                 fn = module.get_function("rsw_spcvmc_fused_b")
                 # Two (nlayers+1, 112) profiles exceed the 48 KiB a launch gets without
                 # asking from 54 layers on.  Ask only for what this card grants a block on
                 # request (rrtmg_fast.sw_fused_limit); rrtmg_fast.sw_fused_fits sends deeper
                 # columns to the ordinary pair.
-                limit = rrtmg_fast.sw_fused_limit()
+                limit = rrtmg_fast.sw_fused_limit() - quick * rrtmg_fast.SW_QUICK_EXTRA_SMEM
                 if limit > rrtmg_fast.SW_DEFAULT_DYNAMIC_SMEM:
                     from cupy_backends.cuda.api import driver as _drv
                     _drv.funcSetAttribute(
                         fn.ptr, _drv.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, limit)
-                self._fast_module = module
-            return self._fast_module
+                self._fast_modules[quick] = module
+            return self._fast_modules[quick]
 
     # ---- batched-chain workspace and chunk width ----------------------
 

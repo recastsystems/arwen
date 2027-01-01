@@ -1654,6 +1654,9 @@ def _borrowing_transient_block(method):
     return call
 
 
+from gpuwm.core.rrtmg_fast import quick_call as _quick_call  # noqa: E402
+
+
 def _with_deferred_device_checks(method):
     """Run ``method`` inside one :func:`gpuwm.core.deferred_device_checks.deferred` scope."""
     from functools import wraps
@@ -2483,6 +2486,7 @@ class RRTMGLegacyRadiation:
     @_with_a_width_that_fits
     @_with_deferred_device_checks
     @_borrowing_transient_block
+    @_quick_call
     def __call__(self, *, atmosphere, fields, state, cfg):
         import cupy as cp
 

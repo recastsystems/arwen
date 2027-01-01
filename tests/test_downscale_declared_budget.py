@@ -27,6 +27,12 @@ GIB = 1024 ** 3
 _WHOLE_CARD_BYTES = 47_263_776_768
 
 
+@pytest.fixture(autouse=True)
+def _first_run_of_the_process(monkeypatch):
+    """A test before this one may have run a child, and the second run of a process reads the card's memory pool."""
+    monkeypatch.setitem(downscale_pricing._before_any_run, "ran", False)
+
+
 def _whole_card():
     from tilestream.autoplan import Machine
 

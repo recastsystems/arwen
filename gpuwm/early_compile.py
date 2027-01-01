@@ -147,6 +147,17 @@ def _packs(identity):
     return result
 
 
+def _suite_texts(identity):
+    """The texts a named suite's own file holds: the run fetches that file when it asks for one, so none is built here."""
+    from gpuwm import kernel_images, kernel_pack
+    return kernel_images.suite_sources(kernel_pack.serving(identity))
+
+
+def _in_a_suite_file(arguments, texts):
+    from gpuwm import kernel_aot, kernel_images
+    return bool(texts) and kernel_aot.source_hash(arguments["source"])[:kernel_images.SOURCE_DIGITS] in texts
+
+
 def _covered(arguments, arch, packs):
     from gpuwm import kernel_aot
     source = arguments["source"]
@@ -161,6 +172,8 @@ def _covered(arguments, arch, packs):
 
 class Preview:
     """Jobs in the engine's memory-gated compiler pool, initially private."""
+
+    suite_texts = {}
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -197,6 +210,7 @@ class Preview:
                 self.images = kernel_warm_pack.WarmImages(
                     kernel_warm_pack.cache_root(), identity, "", arch)
                 self.packs = _packs(identity)
+                self.suite_texts = _suite_texts(identity)
             except Exception:
                 self.images, self.packs = None, ()
                 self.stats["errors"] += 1
@@ -226,7 +240,7 @@ class Preview:
                 # source, options, headers and the image digest on use.
                 covered = (plan._aot_cached(args, self.arch, self.coverage)
                            if self.coverage is not None else _covered(args, self.arch, self.packs))
-                if (covered
+                if (covered or _in_a_suite_file(args, self.suite_texts)
                         or (self.images is not None and self.images.get(args) is not None)):
                     self.stats["cached"] += 1
                     continue

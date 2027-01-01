@@ -1089,6 +1089,9 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # start-pack consistency runs at the forecast's cold start).
     "run.ruc_snow_closure",
     "run.ruc_hail_melt",
+    "run.ruc_version",
+    "run.land_flux",
+    "run.land_flux_use_urban_frac",
     "run.qv_relaxation_mass",
     # Theta relaxed on inflow cells only: read when the forecast relaxes the
     # zone (lateral_bc.outflow_free_bit), never while tables are prepared.
@@ -1209,12 +1212,16 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.wsm3_conservative_surface", "run.wsm5_conservative_surface",
     "run.wsm6_conservative_surface", "run.wsm7_conservative_surface",
     "run.wdm6_conservative_surface", "run.noahmp_melt_reset_esat",
+    # radiation shading hybrid surface coupling: step-time radiation keys; preparation never reads them.
+    "run.rad_shade", "run.rad_shade_mode", "run.rad_shade_anvil_hops",
+    "run.rad_shade_terrain",
     # cycling decides only what the first MYNN call keeps from the loaded
     # start; preparation computes nothing from it.
     "run.cycling",
     # Only the MYNN surface-layer column solver reads its generation;
     # preparation computes no surface exchange from it.
     "run.mynn_sfclay_variant",
+    "run.winter_pbl",
     "run.sf_mynn_sfcflux_land",
     "run.sf_mynn_sfcflux_water",
     "run.shalwater_z0",
@@ -1231,6 +1238,13 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.tempo_version",
     "run.tempo_hailhyperaware",
     "run.tempo_rain_snow_limiter",
+    "run.wet_hail",
+    "run.wet_hail_refl_mode",
+    "run.wet_hail_refl_blend",
+    "run.wet_hail_phys_frac",
+    "run.wet_hail_physics",
+    "run.wet_hail_radar",
+    "run.wet_hail_cloud_riming",
     # The column arithmetic of SA-TKE-EDMF and GFS SAS (gpuwm/core/
     # satmedmf_fast.py, gpuwm/core/sas.py): read only by the forecast.
     "run.satmedmf_precision",

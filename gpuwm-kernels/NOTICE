@@ -548,6 +548,34 @@ assets and checks them against pinned SHA-256 digests.
 
 --------------------------------------------------------------------------
 
+The HRRR-Next physics suite (docs/hrrr-next.md)
+
+gpuwm/core/kernels/mynn_v611.cu translates NCAR/MYNN-EDMF v6.1.1,
+https://github.com/NCAR/MYNN-EDMF, commit
+2b2da61b05a8ef9f9b06795c816dc01e347e0736: Copyright 2026, NOAA, UCAR/NCAR
+CU/CIRES, licensed under the Apache License, Version 2.0.  Modifications by
+the gpuwm project: translated from Fortran to a 32-bit CUDA kernel that runs
+one thread a column.
+
+The mynnsfc_v610 rows of gpuwm/core/mynnsfc_b66187f.py carry what
+NCAR/MYNN-SFC v6.1.0, https://github.com/NCAR/MYNN-SFC, commit
+a038a9ea35a12f0bf879fac8b64c99a77ffdae1c, changes in its earlier version:
+Copyright 2026, NOAA, CU/CIRES, UCAR/NCAR, licensed under the Apache License,
+Version 2.0.  Modifications by the gpuwm project: translated from Fortran to
+CUDA with explicitly rounded 32-bit operations.
+
+gpuwm/core/kernels/ruc_8c9f1a8.cu translates the RUC land surface model of
+NOAA's Global Systems Laboratory, https://github.com/NOAA-GSL/RUCLSM, commit
+8c9f1a8bb2cfb5fb8d115440fced566361fe0f20, a work of the United States
+Government.  NOAA asks to be credited; its use here implies no endorsement by
+or affiliation with NOAA.
+
+The suite's TEMPO microphysics and RRTMG radiation are those named elsewhere in
+this file.  gpuwm/core/kernels/wet_hail.cu, winter_pbl.cu, land_flux.cu and
+rad_shade.cu are the gpuwm project's own, licensed as ArWen itself.
+
+--------------------------------------------------------------------------
+
 NOAA EMC Unified Post Processor (UPP)
 
 HRRR's MASSDEN smoke field is written by UPP's sorc/ncep_post.fd/MDLFLD.f

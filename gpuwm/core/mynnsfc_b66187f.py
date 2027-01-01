@@ -173,15 +173,46 @@ def solved_search(text: str) -> str:
     return text
 
 
-def module_source(*, fast_libm: bool | None = None) -> str:
+#: What NCAR/MYNN-SFC v6.1.0 (a038a9e, Apache License 2.0) changes in b66187f, each with its source line; applied to
+#: the text for ``mynn_sfclay_variant = "mynnsfc_v610"`` alone.
+_V610_EDITS = (('m_land_mynnsfc_land', 1, 'if (flag_iter) {\nif ((itimestep==1)) {\nif (((lsm==lsm_ruc)&&(qsfc>0x0.0p+0f))) {\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n} else {\ntabs = __fadd_rn(__fmul_rn(0x1.fae1480000000p-1f,tskin),__fmul_rn(0x1.47ae140000000p-7f,t_1));\ne1 = __fmul_rn(0x1.38ef340000000p-1f,SL_EXP(__fdiv_rn(__fmul_rn(0x1.1ab8520000000p+4f,__fsub_rn(tabs,0x1.1126660000000p+8f)),__fsub_rn(tabs,0x1.da66660000000p+4f))));\nqsfc = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,__fmul_rn(0x1.8353dc0000000p-2f,e1)));\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n}\n} else {\nif (((lsm==lsm_ruc)&&(qsfc>0x0.0p+0f))) {\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n} else {\ntabs = tskin;\ne1 = __fmul_rn(0x1.38ef340000000p-1f,SL_EXP(__fdiv_rn(__fmul_rn(0x1.1ab8520000000p+4f,__fsub_rn(tabs,0x1.1126660000000p+8f)),__fsub_rn(tabs,0x1.da66660000000p+4f))));\nqsfc = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,__fmul_rn(0x1.8353dc0000000p-2f,e1)));\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n}\n}\n}\n', 'if (flag_iter) {\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_land.F90:289-302 @a038a9e (fca16e4: step-1 tabs blend removed)\nif (((lsm==lsm_ruc)&&(qsfc>0x0.0p+0f))) {\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n} else {\ntabs = tskin;\ne1 = __fmul_rn(0x1.38ef340000000p-1f,SL_EXP(__fdiv_rn(__fmul_rn(0x1.1ab8520000000p+4f,__fsub_rn(tabs,0x1.1126660000000p+8f)),__fsub_rn(tabs,0x1.da66660000000p+4f))));\nqsfc = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,__fmul_rn(0x1.8353dc0000000p-2f,e1)));\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n}\n}\n'), ('m_ice_mynnsfc_ice', 1, 'if (flag_iter) {\nif ((itimestep==1)) {\ntsk = tskin;\nif (((lsm==lsm_ruc)&&(qsfc>0x0.0p+0f))) {\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n} else {\ne1 = __fmul_rn(0x1.38ef340000000p-1f,SL_EXP(__fadd_rn(__fsub_rn(__fmul_rn(0x1.2280000000000p+12f,__fsub_rn(0x1.dfda840000000p-9f,__fdiv_rn(0x1.0000000000000p+0f,tsk))),__fmul_rn(0x1.747ae20000000p+3f,SL_LOG(__fdiv_rn(0x1.1126660000000p+8f,tsk)))),__fmul_rn(0x1.7318fc0000000p-6f,__fsub_rn(0x1.1126660000000p+8f,tsk)))));\nqsfc = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,__fmul_rn(0x1.8353dc0000000p-2f,e1)));\nqsfcmr = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,e1));\n}\n} else {\nif (((lsm==lsm_ruc)&&(qsfc>0x0.0p+0f))) {\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n} else {\ne1 = __fmul_rn(0x1.38ef340000000p-1f,SL_EXP(__fadd_rn(__fsub_rn(__fmul_rn(0x1.2280000000000p+12f,__fsub_rn(0x1.dfda840000000p-9f,__fdiv_rn(0x1.0000000000000p+0f,tskin))),__fmul_rn(0x1.747ae20000000p+3f,SL_LOG(__fdiv_rn(0x1.1126660000000p+8f,tskin)))),__fmul_rn(0x1.7318fc0000000p-6f,__fsub_rn(0x1.1126660000000p+8f,tskin)))));\nqsfc = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,__fmul_rn(0x1.8353dc0000000p-2f,e1)));\nqsfcmr = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,e1));\n}\n}\n}\n', 'if (flag_iter) {\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_ice.F90:276-286 @a038a9e (fca16e4: step-1 branch removed)\nif (((lsm==lsm_ruc)&&(qsfc>0x0.0p+0f))) {\nqsfcmr = __fdiv_rn(qsfc,__fsub_rn(0x1.0000000000000p+0f,qsfc));\n} else {\ne1 = __fmul_rn(0x1.38ef340000000p-1f,SL_EXP(__fadd_rn(__fsub_rn(__fmul_rn(0x1.2280000000000p+12f,__fsub_rn(0x1.dfda840000000p-9f,__fdiv_rn(0x1.0000000000000p+0f,tskin))),__fmul_rn(0x1.747ae20000000p+3f,SL_LOG(__fdiv_rn(0x1.1126660000000p+8f,tskin)))),__fmul_rn(0x1.7318fc0000000p-6f,__fsub_rn(0x1.1126660000000p+8f,tskin)))));\nqsfc = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,__fmul_rn(0x1.8353dc0000000p-2f,e1)));\nqsfcmr = __fdiv_rn(__fmul_rn(0x1.3e56120000000p-1f,e1),__fsub_rn(psfc,e1));\n}\n}\n'), (None, 6, 'nzol = (int)(__fmul_rn((-zolf),0x1.9000000000000p+6f));\nrzol = __fsub_rn(__fmul_rn((-zolf),0x1.9000000000000p+6f),nzol);\nif (((nzol+1)<1000)) {\n', 'nzol = (int)(__fmul_rn((-zolf),0x1.9000000000000p+6f));\nrzol = __fsub_rn(__fmul_rn((-zolf),0x1.9000000000000p+6f),nzol);\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_{land,water,ice}.F90:1680/1700,2081/2101,1482/1502 @a038a9e (1142f95)\nif (((nzol>=0)&&((nzol+1)<1000))) {\n'), (None, 2, 'float lakemask, float wat_depth, ', 'float lakemask, float wat_depth, float uoce, float voce, float &taux, float &tauy, '), ('m_water_mynnsfc_water', 1, 'wspd = SL_SQRT(__fadd_rn(__fmul_rn(u_1,u_1),__fmul_rn(v_1,v_1)));\n', '// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_water.F90:351 @a038a9e\nwspd = SL_SQRT(__fadd_rn(__fmul_rn(__fsub_rn(u_1,uoce),__fsub_rn(u_1,uoce)),__fmul_rn(__fsub_rn(v_1,voce),__fsub_rn(v_1,voce))));\n'), ('m_water_mynnsfc_water', 1, 'wspdi = fmaxf(SL_SQRT(__fadd_rn(__fmul_rn(u_1,u_1),__fmul_rn(v_1,v_1))),0x1.99999a0000000p-4f);\n', '// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_water.F90:682 @a038a9e\nwspdi = fmaxf(SL_SQRT(__fadd_rn(__fmul_rn(__fsub_rn(u_1,uoce),__fsub_rn(u_1,uoce)),__fmul_rn(__fsub_rn(v_1,voce),__fsub_rn(v_1,voce)))),0x1.99999a0000000p-4f);\n'), ('m_water_mynnsfc_water', 1, 'cm = 0x0.0p+0f;\n', 'cm = 0x0.0p+0f;\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_water.F90:727-728 @a038a9e\ntaux = 0x0.0p+0f;\ntauy = 0x0.0p+0f;\n'), ('m_water_mynnsfc_water', 1, 'cm = __fmul_rn(__fdiv_rn(0x1.99999a0000000p-2f,psix),__fdiv_rn(0x1.99999a0000000p-2f,psix));\n}\n}\nif (compute_diag) {\n', 'cm = __fmul_rn(__fdiv_rn(0x1.99999a0000000p-2f,psix),__fdiv_rn(0x1.99999a0000000p-2f,psix));\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_water.F90:810-811 @a038a9e\ntaux = (-__fdiv_rn(__fmul_rn(__fmul_rn(__fmul_rn(rho_1,ust),ust),__fsub_rn(u_1,uoce)),wspdi));\ntauy = (-__fdiv_rn(__fmul_rn(__fmul_rn(__fmul_rn(rho_1,ust),ust),__fsub_rn(v_1,voce)),wspdi));\n}\n}\nif (compute_diag) {\n'), ('m_water_mynnsfc_water', 2, 'u10 = __fdiv_rn(__fmul_rn(u_1,SL_LOG(__fdiv_rn(0x1.4000000000000p+3f,zntstoch))),SL_LOG(__fdiv_rn(za,zntstoch)));\n', 'u10 = __fadd_rn(uoce,__fdiv_rn(__fmul_rn(__fsub_rn(u_1,uoce),SL_LOG(__fdiv_rn(0x1.4000000000000p+3f,zntstoch))),SL_LOG(__fdiv_rn(za,zntstoch))));\n'), ('m_water_mynnsfc_water', 1, 'u10 = __fdiv_rn(__fmul_rn(u_1,psix10),psix);\n', 'u10 = __fadd_rn(uoce,__fdiv_rn(__fmul_rn(__fsub_rn(u_1,uoce),psix10),psix));\n'), ('m_water_mynnsfc_water', 2, 'v10 = __fdiv_rn(__fmul_rn(v_1,SL_LOG(__fdiv_rn(0x1.4000000000000p+3f,zntstoch))),SL_LOG(__fdiv_rn(za,zntstoch)));\n', 'v10 = __fadd_rn(voce,__fdiv_rn(__fmul_rn(__fsub_rn(v_1,voce),SL_LOG(__fdiv_rn(0x1.4000000000000p+3f,zntstoch))),SL_LOG(__fdiv_rn(za,zntstoch))));\n'), ('m_water_mynnsfc_water', 1, 'v10 = __fdiv_rn(__fmul_rn(v_1,psix10),psix);\n', 'v10 = __fadd_rn(voce,__fdiv_rn(__fmul_rn(__fsub_rn(v_1,voce),psix10),psix));\n'), ('m_drv_mynnsfc_driver', 1, 'float ztpert_1;\n', 'float ztpert_1;\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_driver.F90:379 @a038a9e\nfloat uoce_1;\nfloat voce_1;\nfloat taux_1;\nfloat tauy_1;\n'), ('m_drv_mynnsfc_driver', 1, 'if (((itimestep==1)&&((!restart)||(!loc_cycle)))) {\n', '// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_driver.F90:419-420,430 @a038a9e (f0c1839: cold start only when neither restart nor cycling; loc_iter=1, iter absent)\nif ((((itimestep==1)&&(iter==1))&&(!(restart||loc_cycle)))) {\n'), ('m_drv_mynnsfc_driver', 1, 'cqs_1 = cqs;\n', '// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_driver.F90:526 @a038a9e (cqs is intent(out); the input read is removed)\n'), ('m_drv_mynnsfc_driver', 1, 'wstar_1 = 0x0.0p+0f;\n', 'wstar_1 = 0x0.0p+0f;\n// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_driver.F90:511-514,544-545 @a038a9e (uoce/voce absent on the MPAS host)\nuoce_1 = 0x0.0p+0f;\nvoce_1 = 0x0.0p+0f;\ntaux_1 = 0x0.0p+0f;\ntauy_1 = 0x0.0p+0f;\n'), ('m_drv_mynnsfc_driver', 1, 'loc_iter = true;\nif (has_flag_iter) loc_iter = flag_iter;\n', '// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_driver.F90:257-259 @a038a9e (flag_iter removed; the schemes run the former flag_iter=.true. path)\nloc_iter = true;\n'), ('m_drv_mynnsfc_driver', 1, 'if (has_ztpert) {\nvegtype_1 = vegtype;\n', '// MYNN-SFC v6.1.0 src/module_sf_mynnsfc_driver.F90:573 @a038a9e (c047ae6)\nif (has_vegtype) {\nvegtype_1 = vegtype;\n'), ('m_drv_mynnsfc_driver', 1, 'lakemask_1,wat_depth_1,u_1,', 'lakemask_1,wat_depth_1,uoce_1,voce_1,taux_1,tauy_1,u_1,'))
+
+
+def _v610_span(text: str, name: str) -> tuple[int, int]:
+    match = re.search(r"__device__[^\n]*\b" + re.escape(name) + r"\([^\n]*\)\s*\{", text)
+    if match is None:
+        raise ValueError("MYNN-SFC v6.1.0 lost function " + name)
+    following = text.find("\n__device__", match.end())
+    return match.end(), len(text) if following < 0 else following
+
+
+def _apply_v610_edits(unit_text: str) -> str:
+    text = unit_text
+    for scope, expected, old, new in _V610_EDITS:
+        start, end = _v610_span(text, scope) if scope else (0, len(text))
+        found = text[start:end].count(old)
+        if found != expected:
+            raise RuntimeError(
+                f"MYNN-SFC v6.1.0 edit ({scope}) expected {expected} match(es), found {found}: {old[:60]!r}"
+            )
+        text = text[:start] + text[start:end].replace(old, new) + text[end:]
+    return text
+
+
+def module_source(*, fast_libm: bool | None = None, variant: str = "mynnsfc_b66187f") -> str:
     """The exact text handed to NVRTC (headers, then the unit)."""
     from gpuwm.core.mynn_surface import zolri_solve_enabled
-    text = _module_source(fast_libm=fast_libm)
+    text = _module_source(fast_libm=fast_libm, variant=variant)
     return solved_search(text) if zolri_solve_enabled() else text
 
 
-def _module_source(*, fast_libm: bool | None = None) -> str:
+def _module_source(*, fast_libm: bool | None = None, variant: str = "mynnsfc_b66187f") -> str:
     k = _KDIR
+    if variant not in ("mynnsfc_b66187f", "mynnsfc_v610"):
+        raise ValueError(f"MYNN-SFC: unknown variant {variant!r}")
+    unit = (k / "mynnsfc_b66187f.cu").read_text(encoding="utf-8")
+    if variant == "mynnsfc_v610":
+        unit = _apply_v610_edits(unit)
     if fast_libm is None:
         from gpuwm.core import regional_speed
         fast_libm = regional_speed.fast_libm_enabled()
@@ -191,7 +222,7 @@ def _module_source(*, fast_libm: bool | None = None) -> str:
                 "#define SL_POW powf\n#define SL_ATAN atanf\n"
                 "#define SL_SQRT __fsqrt_rn\n"
                 + (k / "mynn_libm.cuh").read_text(encoding="utf-8")
-                + (k / "mynnsfc_b66187f.cu").read_text(encoding="utf-8"))
+                + unit)
     # ATAN is glibc 2.39's atanf (mynn_glibc_atanf), the word the referee's
     # libm returns.  gpuwm-hex compiles this text with glibc_atanf, the
     # CORE-MATH atanf of glibc 2.41+ its GNU 15.2 referee links; against
@@ -201,7 +232,7 @@ def _module_source(*, fast_libm: bool | None = None) -> str:
             "#define SL_EXP mynn_glibc_expf\n#define SL_POW mynn_glibc_powf\n"
             "#define SL_ATAN mynn_glibc_atanf\n#define SL_SQRT __fsqrt_rn\n"
             + (k / "mynn_libm.cuh").read_text(encoding="utf-8")
-            + (k / "mynnsfc_b66187f.cu").read_text(encoding="utf-8"))
+            + unit)
 
 
 #: Every operation in the unit is an explicitly rounded intrinsic and every
@@ -210,7 +241,7 @@ OPTIONS = ("-std=c++17", "--ftz=false", "--prec-div=true", "--prec-sqrt=true",
            "--fmad=false")
 
 
-def module():
+def module(variant: str = "mynnsfc_b66187f"):
     """The compiled unit for the current device, psi tables filled.
 
     The first caller's stream fills them; another stream waits for that.
@@ -221,23 +252,23 @@ def module():
     fast_libm = regional_speed.fast_libm_enabled()
     dev = cp.cuda.runtime.getDevice()
     from gpuwm.core.mynn_surface import zolri_solve_enabled
-    cache_key = (dev, fast_libm, zolri_solve_enabled())
-    return cached_ready(cp, _MODULES, cache_key, lambda: _build_module(fast_libm))
+    cache_key = (dev, fast_libm, zolri_solve_enabled(), variant)
+    return cached_ready(cp, _MODULES, cache_key, lambda: _build_module(fast_libm, variant))
 
 
-def _build_module(fast_libm):
+def _build_module(fast_libm, variant: str = "mynnsfc_b66187f"):
     import cupy as cp
     from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
     from gpuwm.numerics import effective_options
-    source = module_source(fast_libm=fast_libm)
+    source = module_source(fast_libm=fast_libm, variant=variant)
     options = effective_options(OPTIONS)
-    key = ("gpuwm.core.kernels:mynnsfc_b66187f:fwd_speed_libm"
-           if fast_libm else "gpuwm.core.kernels:mynnsfc_b66187f")
+    unit_key = f"gpuwm.core.kernels:{variant}"
+    key = f"{unit_key}:fwd_speed_libm" if fast_libm else unit_key
     with observe_module_compile(key):
         binary, _ = compiler.compile_using_nvrtc(
-            source, options, None, "mynnsfc_b66187f.cu")
+            source, options, None, f"{variant}.cu")
         mod = cp.cuda.function.Module()
         mod.load(binary.encode() if isinstance(binary, str) else binary)
     record_module(key, source=source, options=options, module=None)
@@ -292,7 +323,8 @@ class MynnSfcB66187f:
                   for name in FIELDS]
         table = self._table(arrays)
         spp = int(getattr(cfg, "spp_pbl", 0))
-        module().get_function("mynnsfc_wrf_columns")(
+        variant = getattr(cfg, "mynn_sfclay_variant", "mynnsfc_b66187f")
+        module(variant).get_function("mynnsfc_wrf_columns")(
             ((self.n + _TPB - 1) // _TPB,), (_TPB,),
             (table, self.errors, np.float32(xice_threshold),
              np.uint64(present), np.int32(self.n), np.int32(spp),

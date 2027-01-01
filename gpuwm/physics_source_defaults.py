@@ -30,12 +30,12 @@ PHYSICS_SELECTOR_VALUES = {
     "mu_relax_version": ("wrf_481", "wrf_480"),
     "thompson_version": ("wrf_461", "wrf_39_noaa"),
     "thompson_fork_snow_fall": ("blend", "wrf_39_noaa"),
-    "mynn_sfclay_variant": ("wrf_461", "gsl_wrf39"),
+    "mynn_sfclay_variant": ("wrf_461", "gsl_wrf39", "mynnsfc_b66187f", "mynnsfc_v610"),
     "terrain_clock": ("measured", "pinned", "local_face"),
     "diff_6th_form": ("wrf_461", "noaa_wrf39", "wrf_461_whole_step"),
     "upper_wind_limiter_form": ("wrf_461", "noaa_wrf39"),
     "rrtmg_cloud_optics_form": ("wrf_461", "noaa_wrf39"),
-    "bl_mynn_version": ("wrf_461", "wrf_471", "wrf_480", "gsd_41"),
+    "bl_mynn_version": ("wrf_461", "wrf_471", "wrf_480", "gsd_41", "mynn_v611"),
     "bl_mynn_cloud_tendency_form": ("wrf_461", "gsd_41"),
 
     # ruc_soilprop has no stock-WRF key either. Without an entry here an
@@ -47,10 +47,16 @@ PHYSICS_SELECTOR_VALUES = {
     "ruc_hail_melt": (False, True),
     "ruc_qvg_cold_start": ("wrf", "air"),
     "ruc_2m_diagnostic": ("flux", "log_profile"),
+    "ruc_version": ("wrf_461", "ruc_8c9f1a8"),
+    "land_flux": (False, True),
+    "land_flux_use_urban_frac": (False, True),
     # The aer_opt = 3 form: the operational fork's (RunConfig default) or
     # WRF 4.6.1's.  No WRF key spells it; a stock namelist imports the
     # stock form and a fork namelist the fork's (gpuwm.namelist_import).
     "rrtmg_aer3_source": ("operational_fork", "wrf_461"),
+    "rad_shade": (False, True),
+    "rad_shade_mode": ("hybrid",),
+    "rad_shade_terrain": (True, False),
 }
 #: Settings the comment also carries, only where WRF's own keys read back as another value.
 #: THE BREAKAGE THIS PREVENTS: mp28_aerosol_source = "analysis" alone (without use_rap_aero_icbc, which adds WRF's
@@ -64,6 +70,7 @@ CARRIED_SETTING_VALUES = {
 #: whose preparation reads the namelists ("config True vs namelist False"), though the forecast runs them.
 CARRIED_RUN_FIELDS = (
     "relax_w", "relax_timescale_s", "vinterp_ground_floor", "nest_microphysics_transition",
+    "sf_mynn_sfcflux_land", "sf_mynn_sfcflux_water",
     "opt_snow_compact", "noahmp_snow_tinit", "noahmp_wetland",
     "snicar_bc_ppb", "snicar_dust_ppm", "snicar_ice_density", "snicar_bubble_radius_um", "snicar_fresh_grain_opt",
     "snicar_ice_ri_opt", "snicar_dust_optics_opt", "snicar_solver_opt",
@@ -79,6 +86,13 @@ CARRIED_RUN_FIELDS = (
     "do_radar_ref",
     # The station list, which WRF reads by file name beside its namelist, and what is read only with one.
     "tslist", "max_ts_locs", "max_ts_level", "ts_buf_size", "tslist_unstagger_winds",
+)
+#: Carried where a domain runs a scheme or stage of the suite hrrr_next (gpuwm.named_suite.whole_only), and by no other run.
+#: THE BREAKAGE THIS PREVENTS: a start folder with a namelist.input and no TOML (`gpuwm run --wrfinput FOLDER`) ran the
+#: suite without its hail and winter stages, and nothing said so.
+SUITE_RUN_FIELDS = (
+    "wet_hail", "wet_hail_refl_mode", "wet_hail_refl_blend", "wet_hail_phys_frac", "wet_hail_physics", "wet_hail_radar",
+    "wet_hail_cloud_riming", "winter_pbl", "rad_shade_anvil_hops", "tempo_ml_for_bl_nc", "bl_mynn_mixaerosols",
 )
 #: Read from a comment but no longer written: the forecast takes its wind farm from its own configuration
 #: (gpuwm.hrrr_route_inputs.ROUTE_FORECAST_TOML_FIELDS), and a set written before that still reads.
@@ -118,7 +132,7 @@ def _validate_physics_selectors(settings: dict) -> dict:
                     f"invalid physics selector comment value for {key}: "
                     f"{value!r} (a correct-mode key takes true or false)")
             continue
-        if key in CARRIED_RUN_FIELDS or key in FORMERLY_CARRIED_RUN_FIELDS:
+        if key in CARRIED_RUN_FIELDS or key in SUITE_RUN_FIELDS or key in FORMERLY_CARRIED_RUN_FIELDS:
             from gpuwm.config import RunConfig
             kind = type(RunConfig.__dataclass_fields__[key].default)
             if type(value) is not kind and not (kind is float and type(value) is int):
@@ -326,7 +340,8 @@ def suite_snow_note(profile: str | None, source: str | None, *, ruc_snow,
 #: (gpuwm.written_settings' readers), so a Noah, Noah-MP or slab suite on an
 #: hrrr start was handed them and told they were not used.
 RUC_LAND_SETTINGS = ("ruc_2m_diagnostic", "ruc_irrigation", "ruc_qvg_cold_start",
-                     "ruc_snow", "ruc_snow_closure", "ruc_hail_melt", "ruc_soilprop")
+                     "ruc_snow", "ruc_snow_closure", "ruc_hail_melt", "ruc_soilprop",
+                     "ruc_version", "land_flux", "land_flux_use_urban_frac")
 LAND_SCOPED_RECIPE_SETTINGS = {"rdlai2d": (2, 3), "usemonalb": (2, 3),
                                **dict.fromkeys(RUC_LAND_SETTINGS, (3,))}
 

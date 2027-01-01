@@ -204,6 +204,7 @@ def materialize_ranked_spawn(child_dc, parent_node, *, static_fields,
             slab = parent_only_init(child_dc, parent_node, grid=grid, window=window,
                                     clamp_undershoot=False)
             slab.state._tile_buffer = True
+            slab.state._tile_halo = int(decision.halo)
             slabs.append(replace(slab, static_fields=_static_window(fields, cfg, window)))
             times.append(time.perf_counter() - started)
     clamped = _clamp_moments(slabs, specs)

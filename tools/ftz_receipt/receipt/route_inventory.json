@@ -10,13 +10,13 @@
     "cupy.ReductionKernel",
     "cupy.cuda.compiler.compile_using_nvrtc"
   ],
-  "site_count": 697,
+  "site_count": 704,
   "site_count_by_kind": {
     "cupy.ElementwiseKernel": 75,
     "cupy.RawKernel": 91,
     "cupy.RawModule": 394,
     "cupy.ReductionKernel": 17,
-    "cupy.cuda.compiler.compile_using_nvrtc": 120
+    "cupy.cuda.compiler.compile_using_nvrtc": 127
   },
   "site_count_by_surface": {
     "other": {
@@ -27,7 +27,7 @@
       "cupy.RawKernel": 18,
       "cupy.RawModule": 183,
       "cupy.ReductionKernel": 13,
-      "cupy.cuda.compiler.compile_using_nvrtc": 61
+      "cupy.cuda.compiler.compile_using_nvrtc": 68
     },
     "tests": {
       "cupy.ElementwiseKernel": 8,
@@ -2410,6 +2410,24 @@
       "call_sha256": "360c933a27c9d24fe42c8388a7309ed4787657c8f1be3e8fec2b045584c0a08a"
     },
     {
+      "site": "gpuwm/core/land_flux.py::_LandFluxEngine._get_jit#0",
+      "file": "gpuwm/core/land_flux.py",
+      "qualname": "_LandFluxEngine._get_jit",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_jit",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "7441e30969890960b036209bf39dc30c7b4fb0d95228ff9349fc7d6c2d79cd2c"
+    },
+    {
       "site": "gpuwm/core/microphysics.py::_mp_zero_out_kernel#0",
       "file": "gpuwm/core/microphysics.py",
       "qualname": "_mp_zero_out_kernel",
@@ -2942,6 +2960,24 @@
       "call_sha256": "9a9dd413dca41869e4f6c5fc64ca28088fb785b5fe2711e00c7f9240dc2843eb"
     },
     {
+      "site": "gpuwm/core/mynn_v611_gpu.py::_get_kernel#0",
+      "file": "gpuwm/core/mynn_v611_gpu.py",
+      "qualname": "_get_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "3e76747cd622f8cf12de8a2caf7d95283b2d34d36c87576f8db7c30a8ab4d31b"
+    },
+    {
       "site": "gpuwm/core/mynn_w30.py::check_step#0",
       "file": "gpuwm/core/mynn_w30.py",
       "qualname": "check_step",
@@ -2993,7 +3029,7 @@
       "options_element_expressions": null,
       "options_are_literal": false,
       "text": "binary, _ = compiler.compile_using_nvrtc(",
-      "call_sha256": "b37020248a229d9aba3efe50873f4a7640425952226fa6210261101afce32df6"
+      "call_sha256": "d797b1e9ac5478d496b46d90f61ba12067e9ebccbe8c18724adbb07b58cf09b1"
     },
     {
       "site": "gpuwm/core/nest_interp.py::_nest_module#0",
@@ -3566,6 +3602,24 @@
       "call_sha256": "e572c975167175735f15c5ebba8bf41df94cde42f9c2d9899c51e6eed2fc41fc"
     },
     {
+      "site": "gpuwm/core/rad_shade.py::_get_rad_kernel#0",
+      "file": "gpuwm/core/rad_shade.py",
+      "qualname": "_get_rad_kernel",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_rad_kernel",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "65f6d4447456d9197ba0e358c47ae9f6a4f5464c2db89bf7dc27e4b0ae7f5549"
+    },
+    {
       "site": "gpuwm/core/refl.py::_morrison_dry_binary32#0",
       "file": "gpuwm/core/refl.py",
       "qualname": "_morrison_dry_binary32",
@@ -3816,18 +3870,12 @@
       "enclosing": "_gpu_module_fast",
       "takes_caller_options": true,
       "options_argument_present": true,
-      "options_expression": "(\"-std=c++17\", \"--ftz=false\")",
-      "options": [
-        "-std=c++17",
-        "--ftz=false"
-      ],
-      "options_element_expressions": [
-        "\"-std=c++17\"",
-        "\"--ftz=false\""
-      ],
-      "options_are_literal": true,
+      "options_expression": "rrtmg_fast.QUICK_OPTIONS if quick else rrtmg_fast.FAST_OPTIONS",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
       "text": "ptx, _mapping = _cc.compile_using_nvrtc(",
-      "call_sha256": "e3ffa0431141a24194480666641b88cd69f81dbcaaabdb427ce1a437d7be13c4"
+      "call_sha256": "a3cf355c60722645584da1feea93b920c1b2ab9ceb6c985694b50b559633f49f"
     },
     {
       "site": "gpuwm/core/rrtmg_mcica.py::_graph_descriptor_kernel#0",
@@ -3948,18 +3996,30 @@
       "enclosing": "_fast",
       "takes_caller_options": true,
       "options_argument_present": true,
-      "options_expression": "(\"-std=c++17\", \"--ftz=false\")",
-      "options": [
-        "-std=c++17",
-        "--ftz=false"
-      ],
-      "options_element_expressions": [
-        "\"-std=c++17\"",
-        "\"--ftz=false\""
-      ],
-      "options_are_literal": true,
-      "text": "ptx, _mapping = _cc.compile_using_nvrtc(",
-      "call_sha256": "a955548da63f44abed139464e4221a9239299e61b4d34364fa4ca6fa21c73522"
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "ptx, _mapping = _cc.compile_using_nvrtc(code, options, None, \"rrtmg_sw_fast.cu\")",
+      "call_sha256": "61800091c5de8e9ada79e84e938026e14c1cd37b66d5a194a4ac816070c7a80c"
+    },
+    {
+      "site": "gpuwm/core/ruc_8c9f1a8_gpu.py::_get_module#0",
+      "file": "gpuwm/core/ruc_8c9f1a8_gpu.py",
+      "qualname": "_get_module",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_module",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "380a17d1627ee8127c5cb146bbc18ab43e61e5b8cd3bb4ab1b53109f96118b62"
     },
     {
       "site": "gpuwm/core/ruc_fused.py::_defer_refusal#0",
@@ -4758,6 +4818,60 @@
       "options_are_literal": false,
       "text": "module = cp.RawModule(code=source, options=MODULE_OPTIONS,",
       "call_sha256": "94f74a5d76405799dbd7213f68be28fe2cdd72a114dd634b43c86f610a1a7fb9"
+    },
+    {
+      "site": "gpuwm/core/wet_hail.py::_WetHailEngine._get_bridge_kernels#0",
+      "file": "gpuwm/core/wet_hail.py",
+      "qualname": "_WetHailEngine._get_bridge_kernels",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_bridge_kernels",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "82ba87cf03c95a590f53914ed7f721247dcf9bab77647d29824727d7ddb79170"
+    },
+    {
+      "site": "gpuwm/core/wet_hail.py::_WetHailEngine._get_jit_kernels#0",
+      "file": "gpuwm/core/wet_hail.py",
+      "qualname": "_WetHailEngine._get_jit_kernels",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_jit_kernels",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "001a300b97e1a73be5f6bf7aca806364c478227568db8bfcbd8f52c5e27dc60e"
+    },
+    {
+      "site": "gpuwm/core/winter_pbl.py::_WinterPblEngine._get_jit#0",
+      "file": "gpuwm/core/winter_pbl.py",
+      "qualname": "_WinterPblEngine._get_jit",
+      "ordinal": 0,
+      "surface": "package",
+      "constructor": "compiler.compile_using_nvrtc",
+      "constructor_kind": "cupy.cuda.compiler.compile_using_nvrtc",
+      "enclosing": "_get_jit",
+      "takes_caller_options": true,
+      "options_argument_present": true,
+      "options_expression": "options",
+      "options": null,
+      "options_element_expressions": null,
+      "options_are_literal": false,
+      "text": "binary, _ = compiler.compile_using_nvrtc(",
+      "call_sha256": "a9af3eacdb61b9bd44c7198716d6bdea585b8f4883bc89563e86b347e5e61c9e"
     },
     {
       "site": "gpuwm/core/wrf_later.py::module#0",

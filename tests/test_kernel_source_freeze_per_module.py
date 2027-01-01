@@ -163,6 +163,12 @@ MP28_ACCUMULATOR_REWORK = "lane/cut286-mp28-g3 (2.8.6)"
 BASELINE_PINNED: dict[str, str] = {
     # The long adaptive step checks the local sum of wind components (test_wrf_cfl_histogram.py).
     "jet_cfl": "5676154b3c224a840404365f45bcb70ab06ae2fb79a72d6ba41056a179cb03ef",
+    # The modules of hrrr_next, all opt-in: each was run beside its reference library on the same columns.
+    "wet_hail": "0edcb36e7157c0ba076e4565d0d0ae16cc5fdc3d9914901ac7318285ccbe44d0",
+    "mynn_v611": "af72be38ae35d09a904cb437742567db5d352598c302a0c64dcd6c7b8b3fc3fe",
+    "land_flux": "7a6c95d071dde503cbbce2f6db95209839c76f130b455e0d662fef1ae563f4b8",
+    "ruc_8c9f1a8": "d38a3ca87140043b7cede01bbd34b5b5b9c6cf34aa51dd5a1fcb276a733c390e",
+    "winter_pbl": "a2a47792a225fe540200a2fdde811529989bf6bbed317322456f593c58de10fa",
     # Packs a history frame on the card (io/history_deflate.py): every chunk of it is unpacked with zlib
     # and compared in tests/test_history_deflate_gpu.py.  It computes no forecast value.
     "history_deflate": "a16ee389824e35b76a79fe0bbabfd7f616b1cfc574f28d396c25c673afe62593",
@@ -176,6 +182,7 @@ BASELINE_PINNED: dict[str, str] = {
     # RE-PINNED 2026-12-31: severe_sea_level_pressure folds the extremes of sea-level pressure in a launch of its own; the
     # three entries before it as they were (tests/test_severe_kernel.py, test_severe_kernel_card.py).
     "severe_diagnostics": "1ee2b00891896030d11e2ac3132133f95b9d065eb57493dc0e898ad5517ef97d",
+    "rad_shade": "a3c006e8da61837fa4574c53b6bd4b66e1ae36aa407d4aba406a033cb3a485ec",
     # The GFS v17 group's translation units (experimental, opt-in suite gfs_v17; 3.0.8): each graded
     # against NOAA's Fortran, built unchanged, by the gfs_v17 end-to-end harness and its own tests.
     "gfs_mp_post": '1c4fca6c237414865680ebba1e369c4f07cc55ec7e70169954056babaca93cdc',

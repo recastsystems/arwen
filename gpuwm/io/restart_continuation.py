@@ -172,12 +172,20 @@ def header_defaults(cfg, echo) -> dict:
     if _strict():  # goes on under this build alone; its defaults are WRF's
         return {}
     recorded, named = _recorded_defaults(), {}
+    _rad_skip = frozenset({"rad_shade", "rad_shade_mode", "rad_shade_anvil_hops",
+                           "rad_shade_terrain"}) if not getattr(cfg, "rad_shade", False) else frozenset()
     for field in dataclasses.fields(cfg):
+        if field.name in _rad_skip:
+            continue
         if field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING:
             continue
         default = _plain(restart._run_config_default(field.name))
         if field.name in recorded and recorded[field.name] == default:
             continue
+        if field.name in ("land_flux", "land_flux_use_urban_frac"):
+            from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+            if not _lsm_pb(getattr(cfg, "land_flux", False), "land_flux"):
+                continue
         if field.name in echo or _plain(getattr(cfg, field.name)) != default:
             named[field.name] = default
     return {DEFAULTS_KEY: named} if named else {}

@@ -6468,7 +6468,9 @@ def test_legacy_rrtmg_variant_prices_the_lw_chain_local_frame():
     # "terrain_drag_gwdo480" joined 2026-11-09 (port/wrf-480-L08): WRF
     # v4.8.0's gwd_opt = 1 kernel compiles after terrain_drag.cu in its own
     # unit, priced as terrain_drag_gwdo480_composed.
-    assert covered - {"terrain_drag_gwdo480"} == {
+    # The six units of physics_suite = "hrrr_next" joined 2026-12-30: each compiles with the options of its own module.
+    assert covered - {"terrain_drag_gwdo480", "mynn_v611", "ruc_8c9f1a8", "wet_hail", "land_flux", "rad_shade",
+                      "winter_pbl"} == {
         "rrtmg_sw", "rrtmg_lw_chain", "rrtmg_lw_taugb02_10_11_12",
         "rrtmg_lw_taugb03_05", "rrtmg_lw_taugb06_09",
         "rrtmg_lw_taugb13_16", "p3", "urban_bep_bem",

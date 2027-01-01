@@ -126,6 +126,18 @@ def _die_with_launcher() -> None:
 
 _die_with_launcher()
 
+
+def _no_card_without_a_driver() -> None:
+    """On Windows without an NVIDIA driver CuPy ends the process when asked for a card (:mod:`gpuwm.windows_driver`)."""
+    import os
+
+    if os.name == "nt":
+        from gpuwm.windows_driver import answer_without_one
+        answer_without_one()
+
+
+_no_card_without_a_driver()
+
 # An installed gpuwm keeps its tools, tilestream, configs and bridge folders
 # in gpuwm/_own; this makes `import tools.X` find them (gpuwm.own_folders).
 from gpuwm.own_folders import put_first as _own_folders_first  # noqa: E402

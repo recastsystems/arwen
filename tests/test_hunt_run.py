@@ -44,7 +44,7 @@ if sys.argv[1] in ("go", "resume"):          # a forecast of as many seconds as 
     for k in range(int(seconds // every) + 1):
         t = datetime(2024, 5, 25, 21) + timedelta(seconds=k * every)
         open(f"{folder}/wrfout_d01_{t.strftime(F)}", "w").write("x")
-        if sys.argv[1] == "go" and k == int(os.environ.get("HUNT_GO_FAILS", "-1")): sys.exit("gpuwm go: the power went out")
+        if sys.argv[1] == "go" and k == int(os.environ.get("HUNT_GO_FAILS", "-1")): sys.exit(os.environ.get("HUNT_GO_SAYS", "gpuwm go: the power went out"))
         if k == 1: open(one["--outdir"] + "/chain/run/gpuwmrst_d01_made.npz", "w").write("x")
         if os.environ.get("HUNT_GO_PACE"):
             json.dump({"model_elapsed_seconds": k * every}, open(one["--outdir"] + "/new", "w"))
@@ -867,6 +867,25 @@ def test_a_configuration_is_run_first_and_goes_on_after_a_stop(bench, capsys, tm
     assert bench("--minutes", "20", forecast=config) == 0
     assert [call["do"] for call in bench.forecasts()] == ["go", "resume"]
     assert bench("--minutes", "20", forecast=config) == 0 and len(bench.forecasts()) == 2
+
+
+@pytest.mark.parametrize("below", ["", "\nDetails: x/launch.log", "\nDetails: x/launch.log\n  .. waited 3 s for the kernel pre-warm (9 s in all)"])
+def test_a_forecast_that_fails_says_why_and_not_what_stands_below_it(bench, capsys, tmp_path, below):
+    """gpuwm go writes its log's place, and how long it waited for its kernels, below the reason. THE BREAKAGE: a hunt whose
+    forecast lacked a terrain file ended with "failed: .. waited 3 s for the kernel pre-warm (9 s in all)"."""
+    config = tmp_path / "run-x.toml"
+    config.write_text(CONFIG)
+    bench.patch.setenv("HUNT_GO_FAILS", "5")
+    bench.patch.setenv("HUNT_GO_SAYS", "go: prepare\ngo: [static.highres] could not download a tile" + below)
+    bench.patch.setattr(hunt_forecast, "TRIES", 1)
+    assert bench("--minutes", "20", forecast=config) == 1
+    assert "The forecast of run-x.toml failed: [static.highres] could not download a tile (the whole of it: " in capsys.readouterr().err
+
+
+def test_a_way_out_comes_with_what_is_wrong():
+    said = "go: hrrr f000 could not be heard from.\nwhat to do: launch it again once f000 posts.\nDetails: x/launch.log\n"
+    assert hunt_plan.last_sentence(said) == "hrrr f000 could not be heard from. what to do: launch it again once f000 posts."
+    assert hunt_plan.last_sentence("  .. waited 3 s") == ".. waited 3 s" and hunt_plan.last_sentence('{"event": 1}') == "it said nothing"
 
 
 def test_it_says_how_far_the_forecast_is(bench, capsys, tmp_path):

@@ -830,6 +830,11 @@ def restart_identity_payload(exp) -> dict:
         # The outflow edge at its default is absent; WRF's zone binds.
         if run.get("lbc_outflow", "model") == "model":
             run.pop("lbc_outflow", None)
+        from gpuwm.core.rad_shade import parse_bool_switch as _rad_pb
+        if not _rad_pb(run.get("rad_shade", False), "rad_shade"):
+            for _rk in ("rad_shade", "rad_shade_mode", "rad_shade_anvil_hops",
+                        "rad_shade_terrain"):
+                run.pop(_rk, None)
         # The isobaric ground floor, the default since 3.0.20: read while the
         # start and the edges are built and by nothing after, so the default
         # is absent; false binds.
@@ -845,6 +850,19 @@ def restart_identity_payload(exp) -> dict:
             run.pop("ruc_snow_closure", None)
         if not run.get("ruc_hail_melt", False):
             run.pop("ruc_hail_melt", None)
+        from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+        if run.get("ruc_version", "wrf_461") == "wrf_461":
+            run.pop("ruc_version", None)
+        _mod_lsm_on = _lsm_pb(run.get("land_flux", False), "land_flux")
+        if not _mod_lsm_on:
+            run.pop("land_flux", None)
+            run.pop("land_flux_use_urban_frac", None)
+        else:
+            run["land_flux"] = True
+            if not _lsm_pb(run.get("land_flux_use_urban_frac", False), "land_flux_use_urban_frac"):
+                run.pop("land_flux_use_urban_frac", None)
+            else:
+                run["land_flux_use_urban_frac"] = True
         if run.get("qv_relaxation_mass") == "standard":
             run.pop("qv_relaxation_mass")
         # New canopy controls bind selected nondefault physics while their
@@ -1056,6 +1074,13 @@ def restart_identity_payload(exp) -> dict:
             run.pop("tempo_hailhyperaware", None)
         if run.get("tempo_rain_snow_limiter", "auto") == "auto":
             run.pop("tempo_rain_snow_limiter", None)
+        if not bool(run.get("wet_hail", False)):
+            for _key in (
+                "wet_hail", "wet_hail_refl_mode",
+                "wet_hail_refl_blend", "wet_hail_phys_frac",
+                "wet_hail_physics", "wet_hail_radar", "wet_hail_cloud_riming",
+            ):
+                run.pop(_key, None)
         for _key in ("satmedmf_precision", "gfs_sas_precision", "gfs_photochem_precision"):
             if run.get(_key, "double") == "double":
                 run.pop(_key, None)
@@ -1086,6 +1111,8 @@ def restart_identity_payload(exp) -> dict:
         # The upstream MYNN v6.1 fixes, omitted at their default (off).
         if run.get("mynn_fixes_v61", False) is False:
             run.pop("mynn_fixes_v61", None)
+        if not bool(run.get("winter_pbl", False)):
+            run.pop("winter_pbl", None)
         # ... and the MYNN surface-layer generation, omitted at its wrf_461
         # default (what every earlier build ran) so no fingerprint moves.
         if run.get("mynn_sfclay_variant", "wrf_461") == "wrf_461":

@@ -2062,7 +2062,9 @@ def build_experiment_from_config_tables(raw: dict, *, source: str,
 
     from gpuwm.vertical_contract import validate_config_source_top
 
-    raw = with_settled_setting_types(copy.deepcopy(raw), source)
+    from gpuwm.named_suite import with_named_suite
+
+    raw = with_settled_setting_types(with_named_suite(copy.deepcopy(raw)), source)
     validate_config_source_top(raw, context=source)
     from gpuwm.config import anchor_experiment_file_paths
     anchor_experiment_file_paths(raw, base_dir / "experiment.toml")
@@ -3713,6 +3715,8 @@ def _parent_before_child(domain_tables: list, source: str) -> list:
 
 def build_experiment(raw: dict, source: str) -> ExperimentConfig:
     """Validate a parsed experiment TOML dict and build the config."""
+    from gpuwm.named_suite import with_named_suite
+    raw = with_named_suite(raw)
     if isinstance(raw, dict):
         raw = with_settled_setting_types(raw, source)
     known_tables = ("experiment", "shared", "projection", "domain",
@@ -6140,6 +6144,11 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
                           ("urban_water_balance", "wrf_471")):
         if run_document.get(name, default) == default:
             run_document.pop(name, None)
+    from gpuwm.core.rad_shade import parse_bool_switch as _rad_pb
+    if not _rad_pb(run_document.get("rad_shade", False), "rad_shade"):
+        for _rk in ("rad_shade", "rad_shade_mode", "rad_shade_anvil_hops",
+                    "rad_shade_terrain"):
+            run_document.pop(_rk, None)
     # ... and the scheme-scoped ones reach nothing while their
     # scheme is off, so they leave such a document whatever they say.
     if run_document.get("bl_pbl_physics", 0) != 1:
@@ -6150,6 +6159,19 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
             run_document.pop(_key, None)
     if run_document.get("cu_physics", 0) != 3:
         run_document.pop("cu_gf_version", None)
+    from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+    if run_document.get("sf_surface_physics", 0) != 3 or run_document.get("ruc_version", "wrf_461") == "wrf_461":
+        run_document.pop("ruc_version", None)
+    _exp_lsm_on = _lsm_pb(run_document.get("land_flux", False), "land_flux")
+    if run_document.get("sf_surface_physics", 0) != 3 or not _exp_lsm_on:
+        run_document.pop("land_flux", None)
+        run_document.pop("land_flux_use_urban_frac", None)
+    else:
+        run_document["land_flux"] = True
+        if not _lsm_pb(run_document.get("land_flux_use_urban_frac", False), "land_flux_use_urban_frac"):
+            run_document.pop("land_flux_use_urban_frac", None)
+        else:
+            run_document["land_flux_use_urban_frac"] = True
     # The TEMPO generation: a document written before it ran v3.0.3,
     # and the keys reach nothing while TEMPO is off.
     if (run_document.get("mp_physics", 0) != 900
@@ -6160,6 +6182,13 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
         run_document.pop("tempo_hailhyperaware", None)
     if run_document.get("tempo_rain_snow_limiter", "auto") == "auto":
         run_document.pop("tempo_rain_snow_limiter", None)
+    if not bool(run_document.get("wet_hail", False)):
+        for _key in (
+            "wet_hail", "wet_hail_refl_mode",
+            "wet_hail_refl_blend", "wet_hail_phys_frac",
+            "wet_hail_physics", "wet_hail_radar", "wet_hail_cloud_riming",
+        ):
+            run_document.pop(_key, None)
     for _key in ("satmedmf_precision", "gfs_sas_precision", "gfs_photochem_precision"):
         if run_document.get(_key, "double") == "double":
             run_document.pop(_key, None)
@@ -6201,6 +6230,8 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
                            ("mynn_fixes_v61", False)):
         if run_document.get(_key, _default) == _default:
             run_document.pop(_key, None)
+    if not bool(run_document.get("winter_pbl", False)):
+        run_document.pop("winter_pbl", None)
     if int(run_document.get("sf_urban_physics", 0) or 0) != 1:
         run_document.pop("urban_water_balance", None)
     # The ocean mixed layer (2.9.1): off, its selector and settings

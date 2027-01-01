@@ -80,26 +80,28 @@ def test_the_lateral_zone_of_a_ten_to_one_nest(storm, capsys):
 
 
 def test_a_nest_with_a_boundary_layer_scheme_names_the_setting(storm, capsys):
-    settled(child(use_theta_m=0))
+    settled(child(use_theta_m=0, obs_nudge_opt=1))
     assert [line for line in capsys.readouterr().err.splitlines() if "ordinary steps" in line] == [
-        "note: d01 (3 km) runs the ordinary steps, not the fast ones, because of: use_theta_m = 0. The forecast "
+        "note: d01 (3 km) runs the ordinary steps, not the fast ones, because of: obs_nudge_opt = 1. The forecast "
         "is the same to rounding; only the step takes longer. (docs/arwen-plus.md)"]
 
 
 def test_one_line_a_nest(storm, capsys):
-    cfg = child(use_theta_m=0, bl_pbl_physics=1)
+    cfg = child(use_theta_m=0, bl_pbl_physics=1, obs_nudge_opt=1)
     settled(cfg), settled(cfg), settled(replace(cfg, grid_id=3))
     said = [line for line in capsys.readouterr().err.splitlines() if "ordinary steps" in line]
     assert len(said) == 2 and "d01" in said[0] and "d03" in said[1]
 
 
-def test_many_settings_are_counted(clean):
-    cfg = child()
-    for name, value in dict(use_theta_m=0, km_opt=1, diff_opt=0, mp_physics=0, obs_nudge_opt=1, dfi_opt=1, chem_sets="smoke").items():
+@pytest.mark.parametrize("theta", [0, 1])
+def test_every_setting_that_does_it_is_named(clean, theta):
+    cfg = child(use_theta_m=theta)
+    held = dict(obs_nudge_opt=1, dfi_opt=1, chem_sets="smoke")
+    for name, value in held.items():
         cfg = replace_unchecked(cfg, name, value)
     with ap.offline_child_scope():
-        line = ap.child_line(cfg)
-        assert line.split("because of: ")[1].count(" = ") == 6 and f"; {len(ap.child_settings(cfg)) - 6} more. The forecast" in line
+        assert set(ap.child_settings(cfg)) == set(held)
+        assert ap.child_line(cfg).split("because of: ")[1].count(" = ") == 3
 
 
 @pytest.mark.parametrize("setting", [("ARWEN_PLUS", "0"), ("GPUWM_NUMERICS", "strict"), ("GPUWM_FAST_DEFAULTS", "0")])
@@ -108,7 +110,7 @@ def test_a_run_that_asked_for_the_ordinary_steps_hears_nothing(clean, monkeypatc
     monkeypatch.setenv(*setting)
     if setting[1] == "strict":
         monkeypatch.setattr(numerics, "_mode", "strict")
-    settled(child(use_theta_m=0))
+    settled(child(use_theta_m=0, obs_nudge_opt=1))
     assert "ordinary steps" not in capsys.readouterr().err
 
 

@@ -756,6 +756,7 @@ tests/test_moist_theta_diff_opt1.py
 tests/test_mynn_remaining_gpu.py
 tests/test_ordered_forecast_forms_gpu.py
 tests/test_rte_packed_branches_gpu.py
+tests/test_hrrr_next_shared_parts_gpu.py
 
 # ---------------------------------------------------------------------------
 # The cumulus reference family occupies shard 2 at the explicit marker.

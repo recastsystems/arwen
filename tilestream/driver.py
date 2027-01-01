@@ -527,6 +527,7 @@ _SCHEME_GEOGRAPHY: tuple[tuple[str, str], ...] = (
     # a slab built on neutral geography would put its sun at the poison
     # latitude.
     ("cloud_shadow", "cloud_shadow3d"),
+    ("rad_shade", "rad_shade"),
     # SSiB's season and crop calendar read the latitude row of its static
     # record (``device_geography``); a window kept the placeholder's 35 N.
     ("ssib", "column_surface_params"),

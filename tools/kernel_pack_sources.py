@@ -299,7 +299,8 @@ def _adjoint(precision, nz, held, name):
 #: name in the ledger -> the loader or assembler it runs.  ``call`` is for a factory or assembler of its own module,
 #: ``composed`` for a unit tools/cuda_rounding_check.py assembles as its launcher does.
 def _tempo(part):
-    """The three texts a forecast with TEMPO compiles: its columns, the radii of its clouds, and ArWen+'s fused columns.
+    """The texts a forecast with TEMPO compiles: its columns, the radii of its clouds, and ArWen+'s fused columns, whose
+    ``quick`` form a run of the hrrr_next suite takes.
 
     THE BREAKAGE (3.1.4, caught before the packs were made): ``--write`` had no call for them, so ``--prune`` took the
     rows of the TEMPO starts out of the wheel."""
@@ -308,7 +309,14 @@ def _tempo(part):
     if part == "radii":
         return tempo_runtime.plain_column_text(tempo_runtime.radii_text(tempo_runtime.composed_source(
             tempo_runtime._KERNEL, directory, {"tempo_common.cuh": tempo_fast.corrected_snow_moments})))
+    if part == "quick":
+        return arwen_plus_tempo.kernel_source(directory, "mass", quick=True)
     return {"columns": tempo_fast, "fused": arwen_plus_tempo}[part].kernel_source(directory, "mass")
+
+
+def _shortwave_quick():
+    """The legacy shortwave text of a call inside gpuwm.core.rrtmg_fast.quick_call (the hrrr_next suite)."""
+    return _core("rrtmg_fast").sw_fast_source(_rounding_check()["composed"]["composed:rrtmg_sw"], quick=True)
 
 
 COMPOSERS = {
@@ -335,6 +343,7 @@ COMPOSERS = {
     "composed": lambda key: _rounding_check()["composed"][key],
     "adjoint": _adjoint,
     "tempo": _tempo,
+    "shortwave_quick": _shortwave_quick,
     "literal": _literal,
     "literal_kernel": _literal_kernel,
     "spec": _spec,

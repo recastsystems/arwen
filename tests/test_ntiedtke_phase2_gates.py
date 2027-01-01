@@ -425,6 +425,11 @@ def test_the_prepared_cache_identity_needs_no_scheme_entry():
                  "gfs_photochem_precision"):
         expected_run.pop(name)
 
+    # The stages of hrrr_next, off: they leave the identity as they leave the checkpoint echo.
+    from test_config_freeze import NAMED_SUITE_DEFAULTS
+    for name, default in NAMED_SUITE_DEFAULTS.items():
+        assert expected_run.pop(name) == default, name
+
     neutral = {"surface_energy_diag": False, "cycling": False,
                "aercu_opt": 0, "aercu_fct": 1.0,
                "ruc_irrigation": "wrf_461", "ruc_qvg_cold_start": "wrf",

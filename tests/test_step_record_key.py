@@ -24,6 +24,8 @@ PLACES = {
     "kernels/noahmp_groundwater_options.cuh": ("other", 2), "kernels/ntu.cu": ("other", 3), "ntu_corrections.py": ("other", 6), "kernels/sf_gfs.cu": ("other", 2),
     "kernels/wind_mav.cu": ("other", 2),
     "kernels/live_frame.cu": ("other", 1),      # a guard against dividing by zero
+    "kernels/land_flux.cu": ("other", 2),      # dx is the length of a step on a line between two bounds
+    "kernels/mynn_v611.cu": ("other", 1),      # an argument list, written with < and >
 }
 NAME = r"(?:dx|dy|dx_m|dy_m|dxkm|dx_km|DX|DY|spacing|spacing_m|deltax|deltay)"
 VALUE = rf"(?:\w+\.)?{NAME}(?:\[[^\]\n]*\])?\)*"

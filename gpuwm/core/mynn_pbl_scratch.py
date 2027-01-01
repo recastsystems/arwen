@@ -583,6 +583,11 @@ def mynn_pbl_scratch_shapes(chunk: int, nz: int, *,
         shapes = {slot: shapes[slot] for slot in
                   (SLOT_STAGE_LAYER, SLOT_STAGE_DX, SLOT_ZERO_COLUMN)}
         shapes.update(scratch_shapes(chunk, nz))
+    if bl_mynn_version == "mynn_v611":
+        # The 6.1.1 column kernel owns its workspace (mynn_v611_gpu); only the
+        # wrapper's staging slots serve a call that is walked in pieces.
+        shapes = {slot: shapes[slot] for slot in
+                  (SLOT_STAGE_LAYER, SLOT_STAGE_DX, SLOT_ZERO_COLUMN)}
     if bl_mynn_version == "gsd_41":
         shapes[SLOT_GSD41_DIAGNOSTICS] = (len(GSD41_DIAGNOSTICS) * chunk,)
         from gpuwm.core import arwen_plus

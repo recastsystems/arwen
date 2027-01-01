@@ -66,6 +66,8 @@ Sizing conventions (all documented, none silent):
 
 from __future__ import annotations
 
+from gpuwm.named_suite import (
+    BASE_PROFILE as SUITE_BASE_PROFILE, SUITE_KEY, SUITES, WORDS as SUITE_WORDS, named_in_text)
 from gpuwm.physics_registry import canonical_template_id
 
 import argparse
@@ -4704,10 +4706,12 @@ def render_config(*, name: str, start_time: datetime, hours: int,
         # The file runs the picked schemes, so it says so, and it does not
         # claim to be the suite verbatim.
         mix_line = (f"# PHYSICS MIX: {physics_mix_words(physics_mix.get('choices') or {})} "
-                    "replace the suite's own schemes.\n")
+                    "replace the suite's own schemes.\n") if not physics_mix.get(SUITE_KEY) else ""
         verbatim_claim = (
             "The switches below are that mix, not the suite verbatim, and "
-            "no suite is asserted, so this file passes the prepared-")
+            "no suite is asserted, so this file passes the prepared-"
+            if not physics_mix.get(SUITE_KEY) else
+            "The suite's name in [shared] sets the switches under it, so this file passes the prepared-")
     if level_buffers_km is None:
         # This is the original point header byte-for-byte.  Polygon support
         # must not perturb existing point-authored artifacts.
@@ -4954,7 +4958,7 @@ def physics_mix_words(choices) -> str:
 
 
 def physics_mix_request(text: str | None, *, source: str,
-                        profile: str | None) -> dict | None:
+                        profile: str | None, named_suite: str | None = None) -> dict | None:
     """``--physics-choices`` as the check request the mix is written with.
 
     ``text`` is the JSON object the flag carries (family to scheme, or
@@ -4963,8 +4967,16 @@ def physics_mix_request(text: str | None, *, source: str,
     file's finest grid, which is what the check takes when it names no
     suite (:func:`gpuwm.physics_catalog.apply_to_experiment` reads that
     grid from the file).
+
+    ``named_suite`` (``--physics-suite``) is the whole set at once: the file
+    names it in ``[shared]`` and every size the fit tries carries it.
     """
 
+    if named_suite is not None:
+        if text is not None:
+            raise ValueError(f"--physics-suite {named_suite} names every scheme of the run, and --physics-choices picks "
+                             "some of them: give one of the two")
+        return {"choices": {}, "source": source, "suite": profile, SUITE_KEY: named_suite}
     if text is None:
         return None
     try:
@@ -4996,6 +5008,8 @@ def with_physics_mix(text: str, physics_mix: dict | None) -> str:
 
     if not physics_mix:
         return text
+    if physics_mix.get(SUITE_KEY):
+        return named_in_text(text, physics_mix[SUITE_KEY])
     from gpuwm.physics_catalog import CatalogError, apply_to_experiment
 
     try:
@@ -5012,6 +5026,8 @@ def with_physics_mix(text: str, physics_mix: dict | None) -> str:
 def mix_physics_summary(text: str, physics_mix: dict) -> str:
     """:func:`physics_summary` of a mixed file's root, as the file runs it."""
 
+    if physics_mix.get(SUITE_KEY):
+        return SUITE_WORDS[physics_mix[SUITE_KEY]]
     from gpuwm.physics_catalog import experiment_grid, request_default_suite
 
     document = tomllib.loads(text)
@@ -7913,7 +7929,7 @@ def given_options(args) -> list:
 _PLAIN_READS = frozenset({
     "region", "recipe", "smoke", "spacing_km", "point", "polygon", "point_extent_km", "grid", "buffer_km", "projection",
     "name", "card", "vram_gib", "hardware_json", "target_host_memory_json", "nz", "tiles", "tiles_vram_gib", "ladder",
-    "physics_profile", "cumulus", "physics_choices", "ack", "root_dx", "chain", "history_interval",
+    "physics_profile", "physics_suite", "cumulus", "physics_choices", "ack", "root_dx", "chain", "history_interval",
     "nest_history_interval", "quicklook_interval", "les_below_m", "les_closure", "les_inflow_seeding",
     "sf_surface_mosaic", "mosaic_cat", "mosaic_urban_canopy", "isftcflx", "lake_model", "sst_update", "clock", "two_way",
     "hours", "source", "cycle", "era5_product", "era5_provider", "cadence_minutes", "cadence", "member",
@@ -8627,6 +8643,13 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
         point_extent_km = POINT_FIT_MAX_EXTENT_KM
     if args.card is not None and args.vram_gib is not None:
         raise ValueError("--card and --vram-gib are mutually exclusive")
+    named_suite = getattr(args, SUITE_KEY, None)
+    if named_suite is not None:
+        base = SUITE_BASE_PROFILE[named_suite]
+        if getattr(args, "physics_profile", None) not in (None, base):
+            raise ValueError(f"--physics-suite {named_suite} names every scheme of the run and --physics-profile "
+                             f"{args.physics_profile} names others: give one of the two")
+        args.physics_profile = base
     _refuse_profile_its_source_cannot_prepare(
         getattr(args, "physics_profile", None), args.source)
     sizing, target_machine, remote_hardware = _domain_target_hardware(
@@ -8816,7 +8839,7 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # candidates included.
     physics_mix = physics_mix_request(
         getattr(args, "physics_choices", None), source=args.source,
-        profile=getattr(args, "physics_profile", None))
+        profile=getattr(args, "physics_profile", None), named_suite=getattr(args, SUITE_KEY, None))
     if physics_mix and "cumulus" in physics_mix["choices"] and getattr(args, "cumulus", None) is None:
         # A picked cumulus scheme is a request for the root's cumulus, as
         # the physics check reads it, so the grid does not retire it and
@@ -9759,7 +9782,7 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
                     if getattr(args, "lighter_default", False) else
                     f" -- {default_reason_short(args.source, finest_spacing_m(root_dx_m, ratios), len(ratios) + 1)}")
     print(f"physics: {summary}")
-    if physics_mix:
+    if physics_mix and not physics_mix.get(SUITE_KEY):
         print(f"physics: {physics_mix_words(physics_mix['choices'])} replace the suite's own "
               "schemes in the file; no suite is asserted")
     elif explain and getattr(args, "physics_profile", None) is None:
@@ -10123,6 +10146,10 @@ def register_cli(subparsers) -> None:
                              "declare it yourself with --ack.  "
                              + _profile_help_route_note()
                              + _profile_help_default_note())
+    parser.add_argument("--physics-suite", default=None, choices=tuple(SUITES),
+                        help="EXPERIMENTAL: a whole physics set by its one name, written into [shared]. hrrr_next: TEMPO "
+                             "with wet hail, MYNN-EDMF 6.1.1 with the winter boundary layer, the RUC land surface "
+                             "with land flux and RRTMG with radiation shading, for 3 km and finer (docs/hrrr-next.md)")
     parser.add_argument("--cumulus", default=None, choices=("suite", "grid"),
                         help="who decides the root's cumulus scheme.  "
                              "suite: the suite's own scheme at any spacing "

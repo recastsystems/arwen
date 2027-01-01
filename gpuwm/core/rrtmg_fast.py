@@ -37,9 +37,47 @@ contracted products, hardware exponentials), so every forecast field moves.
 """
 from __future__ import annotations
 
+import threading
+from functools import wraps
 from pathlib import Path
 
 ENV = "GPUWM_RRTMG_FAST"
+
+
+class _Quick(threading.local):
+    """Whether the radiation call of this thread is a domain's of the hrrr_next suite (:func:`quick_call`)."""
+    on = False
+
+
+_QUICK = _Quick()
+
+
+def quick() -> bool:
+    return _QUICK.on
+
+
+def quick_call(method):
+    """``method(self, *, atmosphere, fields, state, cfg)`` with the quick modules where ``cfg`` runs hrrr_next.
+
+    The quick modules add to the fast ones: a mixed column's cloudy pass sums only its cloudy g-points and starts at its
+    lowest cloud, a band helper leaves at once where the band has no such g-point, and division and square root are
+    CUDA's quick ones (0.0016 W/m2 on the mean reflected sun).  No other suite reads any of it."""
+    @wraps(method)
+    def called(self, *, atmosphere, fields, state, cfg):
+        from gpuwm.named_suite import quick_shared_kernels
+        before, _QUICK.on = _QUICK.on, quick_shared_kernels(cfg)
+        try:
+            return method(self, atmosphere=atmosphere, fields=fields, state=state, cfg=cfg)
+        finally:
+            _QUICK.on = before
+    return called
+
+
+#: What the quick modules are compiled with; the fast ones keep ("-std=c++17", "--ftz=false").
+QUICK_OPTIONS = ("-std=c++17", "--ftz=false", "--prec-div=false", "--prec-sqrt=false")
+FAST_OPTIONS = ("-std=c++17", "--ftz=false")
+#: The quick shortwave kernel's block reduction holds two sums a g-point set: this much more static shared memory.
+SW_QUICK_EXTRA_SMEM = 160
 
 
 _KDIR = Path(__file__).resolve().parent / "kernels"
@@ -212,7 +250,7 @@ _SW_DIRECT_FAST = """        // Meador and Weaver's (1980) direct beam with the 
 """
 
 
-def sw_fast_source(code: str, *, fast_math: bool = True) -> str:
+def sw_fast_source(code: str, *, fast_math: bool = True, quick: bool = False) -> str:
     """The fast shortwave module's source from the ordinary one (tables' defines + rrtmg_sw.cu)."""
     out = code
     if fast_math:
@@ -231,7 +269,19 @@ def sw_fast_source(code: str, *, fast_math: bool = True) -> str:
         if out.count(start) != 1 or out.count(end) != 1 or out.index(end) < out.index(start):
             raise RuntimeError(f"{ENV}: reftra direct beam: anchors moved in the ordinary source")
         out = out[:out.index(start)] + _SW_DIRECT_FAST + out[out.index(end):]
-    return out + "\n" + (_KDIR / "rrtmg_fast_sw.cu").read_text(encoding="utf-8")
+    kernel = (_KDIR / "rrtmg_fast_sw.cu").read_text(encoding="utf-8")
+    if quick:
+        from gpuwm.core.regional_speed import apply_fast_diff
+        kernel = apply_fast_diff("rrtmg_fast_sw.cu", kernel)
+        out = _quick_division(out)
+    return out + "\n" + kernel
+
+
+def _quick_division(source: str) -> str:
+    """The last definition of the shortwave's division word is the one the module compiles."""
+    old = "#define DV(a, b) __fdiv_rn((a), (b))\n"
+    at = source.rindex(old)
+    return source[:at] + "#define DV(a, b) __fdividef((a), (b))\n" + source[at + len(old):]
 
 
 _LW_FAST_WORDS = """#undef RLW_AD

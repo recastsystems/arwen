@@ -980,6 +980,7 @@ FAST_DIFF_UNITS = {
     "gf.cu": "gf.cu.diff",
     "mynn_pbl.cu": "mynn_pbl.cu.diff",
     "p3.cu": "p3.cu.diff",
+    "rrtmg_fast_sw.cu": "rrtmg_fast_sw.cu.diff",
     "rrtmgp_mcica.cu": "rrtmgp_mcica.cu.diff",
     "rrtmgp_rte_default.cu": "rrtmgp_rte_default.cu.diff",
     "tiedtke.cu": "tiedtke.cu.diff",

@@ -155,6 +155,18 @@ packs with `tools/build_firstrun_pack.py` without `--max-bytes`, then name and
 pin them with `python tools/build_kernel_image_bundles.py --out DIR PACK...`;
 DIR's files are uploaded with the release's other assets.
 
+A named physics suite has release files of its own, `gpuwm-kernel-images-v<version>-<suite>-<first 16 of the digest>.json.xz`,
+pinned under `suites`: the kernels no other run asks for, one file for each compiler with every card class. Its pin names
+the kernel texts the file is for, by the first 16 digits of their SHA-256, and the first request for one of them fetches it
+(`gpuwm.kernel_images.suite_sources`). Build them last, from recordings of runs of the suite:
+
+```
+python tools/build_suite_packs.py --suite hrrr_next --page DIR --out DIR2 --recordings REC --python ...
+```
+
+`tools/kernel_suite_sources.json` names the call that composes each text, and `tests/test_kernel_suite_images.py` fails when
+an edit of one leaves the files behind.
+
 PyTorch pins its own NVRTC, so the extras with PyTorch never resolve the
 compiler the general packs were built with, and a pin on gpuwm's side would
 make the pair unresolvable or break the pytorch.org route. A fresh resolve on

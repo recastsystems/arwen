@@ -65,6 +65,12 @@ images of the wheels. Only a kernel the wheels do not hold waits for the file, w
 within 20 seconds of its beginning; otherwise it compiles at once. A file that comes later serves the kernels asked for
 after it and every later run. `GPUWM_OFFLINE=1` downloads nothing.
 
+The kernels of a named physics suite (`physics_suite = "hrrr_next"`) are a release file of their own for each
+compiler, `gpuwm-kernel-images-v<version>-hrrr_next-<first 16 of the compiler binding digest>.json.xz`, with the
+images of every card class. The first run that asks for one of them fetches the file and keeps it, and no other run
+does. Without a network one line says so, and the run compiles them once and goes on. `GPUWM_BRIDGE_ASSET_URL_BASE`
+names a folder or address of your own for it, as for the other files.
+
 The wheels hold the GFDL eta radiation (`ra_physics = 99`) for sm_89 and sm_120. For sm_90 and sm_100 it is in the
 release's first-run file, which a first start fetches by itself; without a network such a run compiles it once, in
 about a minute, and says so. The same file holds the

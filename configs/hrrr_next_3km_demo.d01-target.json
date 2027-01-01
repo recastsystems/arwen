@@ -1,0 +1,20 @@
+{
+  "dx_m": 3000.0,
+  "dy_m": 3000.0,
+  "map_proj": "lambert",
+  "name": "hrrr_next_3km_demo",
+  "nx": 430,
+  "ny": 344,
+  "nz": 49,
+  "ref_lat": 41.589610690790984,
+  "ref_lon": -94.9959239499936,
+  "relax_zone": 4,
+  "schema": "gpuwm-hrrr-target-domain-v1",
+  "spec_bdy_width": 5,
+  "spec_zone": 1,
+  "stand_lon": -97.5,
+  "surface_fallback_radius_cells": 24,
+  "time_step_seconds": 15,
+  "truelat1": 38.5,
+  "truelat2": 38.5
+}

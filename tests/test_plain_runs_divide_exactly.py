@@ -37,7 +37,9 @@ def test_no_scheme_file_divides_quickly():
     core = Path(kernels.__file__).resolve().parents[1]
     holds = {path.relative_to(core).as_posix() for path in core.rglob("*") if path.suffix in (".cu", ".cuh", ".diff", ".py")
              and QUICK.search(path.read_text(encoding="utf-8"))}
-    assert holds == SEEDS, holds
+    # rrtmg_fast.py keeps the quick module of the experimental suite hrrr_next, which no other run compiles
+    # (tests/test_hrrr_next_suite.py asks for its words with the suite off).
+    assert holds == SEEDS | {"rrtmg_fast.py"}, holds
 
 
 def test_the_fast_shortwave_divides_exactly():

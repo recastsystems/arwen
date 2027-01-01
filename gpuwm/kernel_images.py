@@ -26,6 +26,11 @@ Only a kernel they do not hold waits for the file, while bytes arrive and until
 20 s after the download began (:func:`settle`); then it compiles. The processes
 of one run share one download, and one cut short is resumed by the next run.
 
+The kernels of a named physics suite (``physics_suite = "hrrr_next"``) are a file of their own for each compiler, with
+the images of every card class (``suites`` in the pins).  A pin names the kernel texts the file is for, and the first
+request for one of them fetches it (:func:`suite_sources`, ``gpuwm.kernel_aot.Pack.suite_file``): the pre-warm, the
+forecast and a downscaled child of the suite ask for them, and no other run does.
+
 Missing, offline, unpublished or not matching its pin: one line says so and
 the run uses the shipped images and compiles the rest at first use, as before.
 ``GPUWM_AOT=off`` and an explicit ``GPUWM_AOT_PACK`` fetch nothing.
@@ -96,7 +101,7 @@ COMPILE_PREFIX = "Compiling GPU code for "
 
 def announce_compile(levels):
     count = ", ".join(map(str, levels))
-    text = f"{COMPILE_PREFIX}{count} levels. This can take 1-3 minutes."
+    text = f"{COMPILE_PREFIX}{count} levels. A few programs take seconds, a whole set 1-3 minutes."
     _say(("compile", text), text)
 
 
@@ -142,37 +147,67 @@ def pins_path() -> Path:
 
 
 def load_pins(path: Path | None = None) -> dict:
-    """``{"release": tag or None, "bundles": {identity digest: pin}, "cards": {(identity digest, sm): pin}}``; empty
-    when the companion carries none."""
+    """``{"release": tag or None, "bundles": {identity digest: pin}, "cards": {(identity digest, sm): pin}, "suites":
+    {(identity digest, suite): pin}}``; empty when the companion carries none."""
     path = pins_path() if path is None else Path(path)
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except OSError:
-        return {"release": None, "bundles": {}, "cards": {}}
+        return {"release": None, "bundles": {}, "cards": {}, "suites": {}}
     if not isinstance(document, dict) or document.get("schema") != PINS_SCHEMA:
         raise ValueError(f"{path}: not a {PINS_SCHEMA} document")
-    bundles, cards = {}, {}
-    for row in (*document.get("bundles", ()), *document.get("older_cards", ())):
+    bundles, cards, suites = {}, {}, {}
+    for row in (*document.get("bundles", ()), *document.get("older_cards", ()), *document.get("suites", ())):
         if not (isinstance(row.get("filename"), str) and "/" not in row["filename"]
                 and isinstance(row.get("bytes"), int) and row["bytes"] > 0
                 and isinstance(row.get("sha256"), str) and len(row["sha256"]) == 64
                 and isinstance(row.get("identity_sha256"), str)):
             raise ValueError(f"{path}: malformed bundle pin {row!r}")
-        if "architecture" in row:
+        if "suite" in row:
+            if not (isinstance(row["suite"], str) and isinstance(row.get("sources"), list)):
+                raise ValueError(f"{path}: malformed suite pin {row.get('filename')!r}")
+            suites[row["identity_sha256"], row["suite"]] = row
+        elif "architecture" in row:
             cards[row["identity_sha256"], row["architecture"]] = row
         else:
             bundles[row["identity_sha256"]] = row
-    return {"release": document.get("release"), "bundles": bundles, "cards": cards}
+    return {"release": document.get("release"), "bundles": bundles, "cards": cards, "suites": suites}
 
 
-def bundle_pin(identity, pins=None, card=None):
+def bundle_pin(identity, pins=None, card=None, suite=None):
     """The pin of ``identity``'s whole first-run pack: by its compiler binding (gpuwm.kernel_pack.binding), the
     NVRTC build, so CuPy 14.2 and 14.3 installs of one NVRTC fetch the one pack that holds both releases' rows.
-    ``card`` (``sm_86``) asks for the file of one older card family (gpuwm.kernel_aot.OLDER_ARCHITECTURES)."""
+    ``card`` (``sm_86``) asks for the file of one older card family (gpuwm.kernel_aot.OLDER_ARCHITECTURES), ``suite``
+    for the file of a named suite."""
     from gpuwm.kernel_pack import binding_digest
     pins = load_pins() if pins is None else pins
     key = binding_digest(identity)
+    if suite is not None:
+        return pins.get("suites", {}).get((key, suite))
     return pins["bundles"].get(key) if card is None else pins["cards"].get((key, card))
+
+
+#: How much of a text's SHA-256 a suite's pin names it by.
+SOURCE_DIGITS = 16
+
+
+def suite_sources(identity) -> dict:
+    """``{start of a kernel text's SHA-256: suite}`` of the texts that a suite's own file holds for this compiler.
+
+    Empty where no such file is read: ``GPUWM_AOT=off``, or an explicit ``GPUWM_AOT_PACK``."""
+    from gpuwm.kernel_pack import binding_digest
+    if os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no") or os.environ.get("GPUWM_AOT_PACK"):
+        return {}
+    try:
+        suites, key = load_pins().get("suites", {}), binding_digest(identity)
+    except ValueError:
+        return {}                                # bundle_path says that the pins are unreadable
+    return {source: suite for (compiler, suite), pin in suites.items() if compiler == key for source in pin["sources"]}
+
+
+def suite_path(identity, suite):
+    """The verified file of a suite's kernels on this machine, fetching it once beside the caller; else None."""
+    return bundle_path(identity, suite=suite)
 
 
 def cache_directory() -> Path:
@@ -406,8 +441,9 @@ def _my_turn(path, ready):
     return None
 
 
-def _fetch_for_run(*, url, cached, pin, key, release, where, remedy, starting):
-    """Download to the verified cache on a thread. ``starting`` names the download; the one process that makes it says it."""
+def _fetch_for_run(*, url, cached, pin, key, release, where, remedy, starting, missing=None):
+    """Download to the verified cache on a thread. ``starting`` names the download; the one process that makes it says it.
+    ``missing`` makes the whole sentence about a file that does not come, where it has words of its own."""
     from contextvars import copy_context
     from gpuwm import bridge_assets, progress
     from gpuwm.kernel_cache_lock import give
@@ -464,7 +500,8 @@ def _fetch_for_run(*, url, cached, pin, key, release, where, remedy, starting):
             here = True
             _say(("fetched", key), f"fetched kernel images for {where} into {cached.parent}; later runs read them there")
         except (OSError, bridge_assets.BridgeAssetError) as error:
-            _say(("fetch", key), f"kernel images for {where} could not be fetched ({error})" + remedy)
+            _say(("fetch", key), missing(error) if missing else
+                 f"kernel images for {where} could not be fetched ({error})" + remedy)
         finally:
             with _COMING_LOCK:
                 told = coming.told if here else []
@@ -484,12 +521,24 @@ def _fetch_for_run(*, url, cached, pin, key, release, where, remedy, starting):
                      name="kernel-images", daemon=True).start()
 
 
-def bundle_path(identity, *, fetch=True, pins=None, card=None):
+def _suite_words(pin, compiler):
+    """``(where, starting, missing)`` for a suite's file: its name in the two lines of a download, and the one sentence
+    when it does not come, as a function of the reason."""
+    label = pin.get("label") or pin["suite"]
+    return (f"{label}, {compiler} ({pin['bytes'] / 1e6:.1f} MB, {pin['filename']})",
+            f"fetching the ready-made GPU kernels of {label} for {compiler}, {pin['bytes'] / 1e6:.0f} MB, once, beside this start",
+            lambda reason: f"the ready-made GPU kernels of {label} ({pin['filename']}) could not be fetched ({reason}), so this "
+                           "run compiles them once and goes on")
+
+
+def bundle_path(identity, *, fetch=True, pins=None, card=None, suite=None):
     """The verified whole first-run pack for ``identity`` on this machine, else None; missing, it is fetched once.
-    ``card`` as in :func:`bundle_pin`. The fetch runs beside the caller: :func:`when_here` hands the file over."""
+    ``card`` and ``suite`` as in :func:`bundle_pin`. The fetch runs beside the caller: :func:`when_here` hands the file over."""
     from gpuwm.kernel_pack import binding_digest
     compiler_key = binding_digest(identity)
     key = compiler_key if card is None else f"{card}-{compiler_key}"
+    if suite is not None:
+        key = f"{suite}-{compiler_key}"
     with _LOCK:
         if key in _RESOLVED:
             return _RESOLVED[key]
@@ -500,7 +549,10 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
             _RESOLVED[key] = None
             return None
         compiler = identity.get('nvrtc_package') or 'NVRTC ' + str(identity.get('nvrtc'))
-        pin = bundle_pin(identity, pins, card)
+        pin = bundle_pin(identity, pins, card, suite)
+        if pin is None and suite is not None:
+            _RESOLVED[key] = None                # nothing is made for this compiler; the suite's kernels compile as any other
+            return None
         if pin is None:
             _say(("unpinned", key), f"no whole first-run kernel pack is pinned for {compiler}; the shipped kernel "
                  "images serve and the rest compile at first use" if card is None else
@@ -509,9 +561,15 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
             _RESOLVED[key] = None
             return None
         where = f"{compiler} ({pin['bytes'] / 1e6:.1f} MB, {pin['filename']})"
+        starting = (f"fetching the ready-made GPU kernels for {compiler}, {pin['bytes'] / 1e6:.0f} MB, "
+                    "once, beside this start")
+        missing = None
+        if suite is not None:
+            where, starting, missing = _suite_words(pin, compiler)
         cached = cache_directory() / pin["filename"]
         if cached.is_file() and _verified(cached, pin):
-            _say(("using", key), f"kernel images for {where}: using the whole first-run pack in {cached.parent}")
+            _say(("using", key), f"kernel images for {where}: using the {'file' if suite else 'whole first-run pack'} in "
+                                 f"{cached.parent}")
             _RESOLVED[key] = cached
             return cached
         local, url = _source(pin, pins["release"])
@@ -519,26 +577,28 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
                   f"this release's published assets, sets GPUWM_BRIDGE_ASSET_URL_BASE to a folder holding {pin['filename']}")
         if local is not None:
             if local.is_file() and _verified(local, pin):
-                _say(("using", key), f"kernel images for {where}: using the whole first-run pack in {local.parent}")
+                _say(("using", key), f"kernel images for {where}: using the {'file' if suite else 'whole first-run pack'} in "
+                                     f"{local.parent}")
                 _RESOLVED[key] = local
                 return local
-            _say(("local", key), f"kernel images for {where} are not at {local} or do not match their pin" + remedy)
+            _say(("local", key), missing(f"{local} is not there or does not match its pin") if missing else
+                 f"kernel images for {where} are not at {local} or do not match their pin" + remedy)
             _RESOLVED[key] = None
             return None
         if not fetch or url is None:
             if fetch:
-                _say(("norelease", key), f"kernel images for {where} were not fetched: the pins name no release"
-                     + remedy)
+                _say(("norelease", key), missing("the pins name no release") if missing else
+                     f"kernel images for {where} were not fetched: the pins name no release" + remedy)
             _RESOLVED[key] = None
             return None
         if _fetch_disabled():
-            _say(("offline", key), f"kernel images for {where}: remote fetch disabled ({FETCH_ENV}/{OFFLINE_ENV})"
-                 + remedy)
+            _say(("offline", key), missing(f"downloads are off, {FETCH_ENV} or {OFFLINE_ENV}") if missing else
+                 f"kernel images for {where}: remote fetch disabled ({FETCH_ENV}/{OFFLINE_ENV})" + remedy)
             _RESOLVED[key] = None
             return None
         prior_404 = _is_negatively_cached(pins["release"], key, url)
         if prior_404 is not None:
-            _say(("unpub", key),
+            _say(("unpub", key), missing(prior_404.get("reason", "HTTP 404")) if missing else
                  f"kernel images for {where}: release asset {pins['release']} not published at {url} "
                  f"(cached HTTP 404); using shipped images and JIT fallback" + remedy
                  if "HTTP 404" in str(prior_404.get("reason", "HTTP 404")) else
@@ -547,11 +607,11 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
             return None
         _RESOLVED[key] = None                    # before the thread, which puts the file here
         _fetch_for_run(url=url, cached=cached, pin=pin, key=key, release=pins["release"], where=where, remedy=remedy,
-                       starting=f"fetching the ready-made GPU kernels for {compiler}, {pin['bytes'] / 1e6:.0f} MB, "
-                                "once, beside this start")
+                       starting=starting, missing=missing)
         return _RESOLVED[key]
 
 
 __all__ = ["CACHE_SUBDIR", "DEFAULT_UNAVAILABLE_TTL_SECONDS", "FETCH_ENV", "IMAGE_URL_BASE_ENV",
            "OFFLINE_ENV", "PINS_FILENAME", "PINS_SCHEMA", "RETRY_SECONDS_ENV",
-           "bundle_path", "bundle_pin", "cache_directory", "load_pins", "on_this_machine", "pins_path", "settle", "when_here"]
+           "bundle_path", "bundle_pin", "cache_directory", "load_pins", "on_this_machine", "pins_path", "settle",
+           "suite_path", "suite_sources", "when_here"]

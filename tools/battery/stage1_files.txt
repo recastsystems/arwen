@@ -3277,6 +3277,9 @@ tests/test_storm_nest_rows.py
 # 3.0.8: the whole first-run kernel pack of each fresh-resolve compiler is a pinned release asset fetched on first use
 # beside the bridges bundle (GPUWM_BRIDGE_ASSET_URL_BASE, or a local folder); missing, the shipped images serve.
 tests/test_kernel_images.py
+# 3.1.5: the kernels of physics_suite = "hrrr_next" are a page file of their own, which only a run of the suite fetches; its
+# pins name kernel texts by digest, so an edit of one that leaves the files as they were is caught here.
+tests/test_kernel_suite_images.py
 # 3.0.16: the first-run packs hold their images in groups (about half the bytes); a damaged, cut or missing group is
 # named and its kernels compile, and an engine before 3.0.16 refuses the file by its schema.
 tests/test_kernel_pack_groups.py
@@ -5649,6 +5652,7 @@ tests/test_moist_theta_diff_opt1.py
 # Child snapshots and tile handoff, physics launch contracts and release checks.
 tests/test_child_buffer.py
 tests/test_child_checkpoint_exit.py
+tests/test_child_clock_option.py
 tests/test_child_health_scatter.py
 tests/test_child_history_ownership.py
 tests/test_child_store_checkpoint.py
@@ -6111,3 +6115,5 @@ tests/test_library_door.py
 tests/test_card_memory_ceiling.py
 tests/test_compile_worker_main.py
 tests/test_noah_longwave.py
+tests/test_hrrr_next_suite.py
+tests/test_ruc_8c9f1a8_patchy_snow.py

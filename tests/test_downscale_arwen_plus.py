@@ -46,21 +46,58 @@ def ordinary(cfg):
     assert ap.default_record()["on"] is False
 
 
+def as_a_main_domain(cfg):
+    """The parts ``cfg`` takes where it is the main domain of a forecast."""
+    domain = SimpleNamespace(run=cfg, grid_id=1, parent_id=0)
+    with ap.environment_scope():
+        ap.settle_default(SimpleNamespace(domains=(domain,)))
+        return active(cfg)
+
+
+DRY = {"coordinate mixing": dict(), "full mixing": dict(diff_opt=2),
+       "TEMPO": dict(mp_physics=900, diff_opt=2, bl_mynn_version="mynn_v611"),
+       "GSD MYNN": dict(mp_physics=8, diff_opt=2, bl_mynn_version="gsd_41"),
+       "YSU and Noah": dict(mp_physics=10, bl_pbl_physics=1, sf_sfclay_physics=1, sf_surface_physics=2, num_soil_layers=4),
+       "variable step": dict(mp_physics=900, diff_opt=2, bl_mynn_version="mynn_v611", use_adaptive_time_step=True,
+                             zadvect_implicit=1, w_crit_cfl=2.2)}
+
+
 @pytest.mark.parametrize("initial", [None, ap.DEFAULT_WORD])
-def test_dry_child_requires_opt_in_in_review_and_runner(monkeypatch, initial):
-    cfg = child(use_theta_m=0)
+@pytest.mark.parametrize("suite", DRY)
+def test_a_dry_child_takes_the_parts_of_a_main_domain_in_review_and_runner(monkeypatch, suite, initial):
+    """THE BREAKAGE: every suite with dry theta but the aerosol-aware one of the HRRR recipes ran a downscaled child on
+    the ordinary steps, 1.6 times as long each as the same suite's steps on a main domain."""
+    cfg = child(use_theta_m=0, **DRY[suite])
+    expected = as_a_main_domain(cfg)
+    assert {"ARWEN_PLUS_ADVECTION", "ARWEN_PLUS_RK3_SLOW", "ARWEN_PLUS_ACOUSTIC", "ARWEN_PLUS_SCALARS"} <= expected
+    assert ("ARWEN_PLUS_MIXING" in expected) == (cfg.diff_opt == 2)
     if initial:
         monkeypatch.setenv(ap.ENV, initial)
     with ap.offline_child_scope():
         ap.settle_child(cfg)
-        ordinary(cfg)
+        assert active(cfg) == expected and ap.opened_nest(cfg) and ap.child_settings(cfg) == {}
         with ap.priced_for(SimpleNamespace(domains=(cfg,))):
-            ordinary(cfg)
+            assert active(cfg) == expected
         with ap.offline_child_scope():
             ap.settle_child(cfg)
-            ordinary(cfg)
+            assert active(cfg) == expected
     assert os.environ.get(ap.ENV) == initial
     assert not ap._SETTLED
+    monkeypatch.setenv(ap.ENV, "0")
+    with ap.offline_child_scope():
+        ap.settle_child(cfg)
+        ordinary(cfg)
+
+
+@pytest.mark.parametrize("change", [dict(obs_nudge_opt=1), dict(dfi_opt=1), dict(specified=False), dict(nested=True)])
+def test_a_dry_child_no_main_domain_is_like_keeps_the_ordinary_steps(change):
+    from copy import copy
+    cfg = copy(child(use_theta_m=0))
+    for key, value in change.items():
+        object.__setattr__(cfg, key, value)
+    with ap.offline_child_scope():
+        ap.settle_child(cfg)
+        ordinary(cfg)
 
 
 @pytest.mark.parametrize("by_option", [False, True])

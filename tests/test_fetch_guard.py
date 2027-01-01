@@ -114,6 +114,13 @@ def test_writer_inspection_observes_another_process_without_waiting(tmp_path):
     assert result.stdout.strip() == "active"
 
 
+def test_a_windows_folder_has_one_lock_however_it_is_spelled():
+    """``resolve`` leaves ``\\\\?\\`` on a folder that is being created: two threads held two locks for one archive."""
+    one = fetch_guard._one_windows_spelling
+    assert one("\\\\?\\C:\\Users\\Me\\locks\\host") == one("C:\\users\\me\\locks\\host") == "c:\\users\\me\\locks\\host"
+    assert one("\\\\?\\UNC\\Server\\share\\locks") == one("\\\\server\\share\\locks") == "\\\\server\\share\\locks"
+
+
 def test_lock_path_is_per_target_and_per_kind(tmp_path):
     one = tmp_path / "run-a"
     two = tmp_path / "run-b"

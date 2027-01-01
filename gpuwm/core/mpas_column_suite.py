@@ -174,6 +174,18 @@ SUITE_RESTART_SCHEMA = "mpas-column-suite-v1"
 #: table existed.
 GENERATION_SELECTORS = MappingProxyType({
     # Shared TC exchange runs in PhysicsDriver for both horizontal engines.
+    "rad_shade": {
+        "values": (False, True),
+        "requires": ("radiation_scheme", ("rrtmg_legacy",))},
+    "rad_shade_mode": {
+        "values": ("hybrid",),
+        "requires": ("radiation_scheme", ("rrtmg_legacy",))},
+    "rad_shade_anvil_hops": {
+        "values": tuple(range(0, 17)),
+        "requires": ("radiation_scheme", ("rrtmg_legacy",))},
+    "rad_shade_terrain": {
+        "values": (False, True),
+        "requires": ("radiation_scheme", ("rrtmg_legacy",))},
     "tc_flux_curve": {
         "values": ("off", "gz-option0", "gz-option1", "gz-option2", "gz-psu",
                    "gz-k2d0", "powell2003", "donelan2004", "bell2012",
@@ -185,6 +197,15 @@ GENERATION_SELECTORS = MappingProxyType({
     "aer_opt": {
         "values": (0, 3),
         "requires": ("radiation_scheme", ("rrtmg_legacy",))},
+    "ruc_version": {
+        "values": ("wrf_461", "ruc_8c9f1a8"),
+        "requires": ("land_surface_scheme", ("ruc",))},
+    "land_flux": {
+        "values": (False, True),
+        "requires": ("land_surface_scheme", ("ruc",))},
+    "land_flux_use_urban_frac": {
+        "values": (False, True),
+        "requires": ("land_surface_scheme", ("ruc",))},
     "tempo_ml_for_bl_nc": {
         "values": (False, True),
         "requires": ("microphysics_scheme", ("tempo",))},
@@ -208,6 +229,18 @@ GENERATION_SELECTORS = MappingProxyType({
     "tempo_precision": {
         "values": ("auto", "mixed"),
         "requires": ("microphysics_scheme", ("tempo",))},
+    "wet_hail": {
+        "values": (False, True),
+        "requires": ("microphysics_scheme", ("tempo",))},
+    "wet_hail_refl_mode": {
+        "values": ("nexrad_realistic", "legacy"),
+        "requires": ("microphysics_scheme", ("tempo",))},
+    "wet_hail_physics": {
+        "values": (True, False),
+        "requires": ("microphysics_scheme", ("tempo",))},
+    "wet_hail_radar": {
+        "values": (True, False),
+        "requires": ("microphysics_scheme", ("tempo",))},
     "thompson_version": {
         "values": ("wrf_461", "wrf_39_noaa"),
         "requires": ("microphysics_scheme", ("thompson_aero",))},
@@ -215,7 +248,10 @@ GENERATION_SELECTORS = MappingProxyType({
         "values": ("blend", "wrf_39_noaa"),
         "requires": ("microphysics_scheme", ("thompson_aero",))},
     "bl_mynn_version": {
-        "values": ("wrf_461", "gsd_41"),
+        "values": ("wrf_461", "gsd_41", "wrf_480", "mynn_v611"),
+        "requires": ("pbl_scheme", ("mynn",))},
+    "winter_pbl": {
+        "values": (False, True),
         "requires": ("pbl_scheme", ("mynn",))},
     "bl_mynn_mixlength": {
         "values": (1, 2),
@@ -231,7 +267,13 @@ GENERATION_SELECTORS = MappingProxyType({
         "values": (0, 1),
         "requires": ("pbl_scheme", ("mynn",))},
     "mynn_sfclay_variant": {
-        "values": ("wrf_461", "gsl_wrf39"),
+        "values": ("wrf_461", "gsl_wrf39", "mynnsfc_b66187f", "mynnsfc_v610"),
+        "requires": ("surface_layer_scheme", ("mynn",))},
+    "sf_mynn_sfcflux_land": {
+        "values": (0, 1, 3),
+        "requires": ("surface_layer_scheme", ("mynn",))},
+    "sf_mynn_sfcflux_water": {
+        "values": (0, 1, 2, 3, 4, 5),
         "requires": ("surface_layer_scheme", ("mynn",))},
     "rrtmg_cloud_optics_form": {
         "values": ("wrf_461", "noaa_wrf39"),
@@ -274,6 +316,18 @@ def resolve_generation(generation, *, microphysics_scheme, selection):
     if generation is None:
         return {}
     chosen = dict(generation)
+    from gpuwm.core.rad_shade import (
+        parse_bool_switch as _rad_pb,
+        validate_rad_shade_anvil_hops as _rad_vh,
+        validate_rad_shade_mode as _rad_vm,
+    )
+    for _rk in ("rad_shade", "rad_shade_terrain"):
+        if _rk in chosen:
+            chosen[_rk] = _rad_pb(chosen[_rk], _rk)
+    if "rad_shade_anvil_hops" in chosen:
+        chosen["rad_shade_anvil_hops"] = _rad_vh(chosen["rad_shade_anvil_hops"])
+    if "rad_shade_mode" in chosen:
+        chosen["rad_shade_mode"] = _rad_vm(chosen["rad_shade_mode"])
     slots = dict(selection, microphysics_scheme=microphysics_scheme)
     out = {}
     for key, value in chosen.items():
@@ -282,7 +336,10 @@ def resolve_generation(generation, *, microphysics_scheme, selection):
             raise ValueError(
                 f"generation selector {key!r} has no row: the seam passes "
                 f"only {sorted(GENERATION_SELECTORS)}")
-        if value not in row["values"]:
+        if key in ("land_flux", "land_flux_use_urban_frac"):
+            from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+            value = _lsm_pb(value, key)
+        elif value not in row["values"]:
             raise ValueError(
                 f"{key} must be one of {list(row['values'])}, got {value!r}")
         slot, schemes = row["requires"]
@@ -2156,7 +2213,10 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
     # ------------------------------------------------------------------
     def run_phase2(self, *, theta, pressure, z_interface, w, rho_dry,
                    species, u=None, v=None,
-                   refl_10cm_due: bool = False) -> dict:
+                   refl_10cm_due: bool = False,
+                   eff_due: bool = True,
+                   radar_only_on_refl_due: bool = False,
+                   reuse_phase1_geom: bool = False) -> dict:
         """Run the selected microphysics in place on the caller's arrays.
 
         ``u``/``v`` are the post-RK A-grid winds for a scheme that reads
@@ -2203,14 +2263,15 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
         # Copy in (thb == 0, so thp IS full theta; phb == 0, so php is
         # z*g; alt = 1/rho_dry): every array the scheme reads is the
         # state's own, the same object it was when the driver was built.
-        state.w[...] = v3(w)
         state.thp[...] = v3(theta)
-        state.p[...] = v3(pressure)
         for name, value in scalars.items():
             getattr(state, name)[...] = v3(value)
-        cp.divide(cp.float32(1.0), v3(rho_dry), out=state.alt)
-        cp.multiply(v3(z_interface), cp.float32(_constants.G),
-                    out=state.php)
+        if not reuse_phase1_geom:
+            state.w[...] = v3(w)
+            state.p[...] = v3(pressure)
+            cp.divide(cp.float32(1.0), v3(rho_dry), out=state.alt)
+            cp.multiply(v3(z_interface), cp.float32(_constants.G),
+                        out=state.php)
         receipt = {}
         first_contact = _FIRST_CONTACT.get(int(cfg.mp_physics))
         if first_contact is not None and self._aerosol_init is None:
@@ -2234,8 +2295,15 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
                     inner_seconds=self._thompson_inner_seconds,
                     refl_10cm_due=refl_10cm_due)
             else:
-                diagnostics = type(self)._PHASE2_MICROPHYSICS(
-                    state, cfg, self._dt, refl_10cm_due=refl_10cm_due)
+                state._tempo_eff_due = bool(eff_due)
+                state._radar_stage_on_refl_due = bool(radar_only_on_refl_due)
+                try:
+                    diagnostics = type(self)._PHASE2_MICROPHYSICS(
+                        state, cfg, self._dt, refl_10cm_due=refl_10cm_due)
+                finally:
+                    for _attr in ("_tempo_eff_due", "_radar_stage_on_refl_due"):
+                        if hasattr(state, _attr):
+                            delattr(state, _attr)
             driver.accept_microphysics(diagnostics)
             if self._gfs_host is not None:
                 # GFS_MP_generic_post (buckets, precip type, Noah-MP *prv rates) + maximum_hourly_diagnostics
@@ -2251,6 +2319,11 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
                 value = getattr(diagnostics, name, None)
                 if value is not None:
                     receipt[name] = value.reshape(ncol).copy()
+            import sys as _sys
+            if "gpuwm.core.wet_hail" in _sys.modules:
+                _wh_hail = _sys.modules["gpuwm.core.wet_hail"].pop_last_hail_mm(state)
+                if _wh_hail is not None:
+                    receipt["max_hail_diameter_column"] = _wh_hail.reshape(ncol).copy()
             if refl_10cm_due:
                 from gpuwm.core.refl import consume_refl_10cm
                 receipt["refl_10cm"] = (

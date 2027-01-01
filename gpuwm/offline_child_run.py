@@ -3959,6 +3959,7 @@ def _run(args: argparse.Namespace,
         lateral_boundary_resident_bytes,
     )
     from gpuwm.acoustic_adaptation import acoustic_receipt
+    from gpuwm.terrain_clock import clock_receipt
     from gpuwm.io.restart import auto_epssm_header, prepare_restart
     from gpuwm.io.wrfout import wrfout_filename
 
@@ -4174,6 +4175,9 @@ def _run(args: argparse.Namespace,
     cfg, acoustic = adapt_child_acoustics(
         cfg, child_config_path=args.child_config,
         frame_path=contract.frames[0].path, placement=placement)
+    from gpuwm.offline_child_clock import clock_on_the_ground
+    clock_asked = cfg
+    cfg, ground_clock = clock_on_the_ground(cfg, acoustic, contract, placement)
     from gpuwm.core import arwen_plus, regional_speed
     arwen_plus.settle_child(cfg)
     _log("child_acoustics", **acoustic.receipt())
@@ -4404,6 +4408,9 @@ def _run(args: argparse.Namespace,
         _log("child_geography", **_jsonable(dict(geography.receipt)))
         static_policy = geography.policy    # with the tree it was read from
         land_geography = geography
+    if geography is not None:
+        cfg, own_clock = clock_on_the_ground(cfg, acoustic, contract, placement, geography=geography, asked=clock_asked)
+        ground_clock = own_clock or ground_clock
     if (supplied is None and geography is None
             and child_surface_requirement(cfg) is not None):
         # RESOLVED HERE, before interpolate_parent_initial_state and
@@ -5752,6 +5759,7 @@ def _run(args: argparse.Namespace,
         # epssm and substep count it ran, and why, as the prepared doors
         # record theirs.
         "acoustic_substeps": acoustic_receipt([acoustic]),
+        **({"terrain_clock": clock_receipt(ground_clock)} if ground_clock else {}),
         "placement": {
             "parent_grid_ratio": placement.parent_grid_ratio,
             "i_parent_start": placement.i_parent_start,

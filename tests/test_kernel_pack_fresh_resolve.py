@@ -227,8 +227,14 @@ def test_the_door_manifest_is_the_kernel_source_of_this_tree(monkeypatch):
     # What a door sets (regional_speed.arwen_door_scope).  Without it a fix that only doors compile
     # (Thompson's closed limiter, 3.0.16) left this test green over packs that no longer served a run.
     monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
-    from gpuwm import numerics
+    from gpuwm import fp32, numerics
+    from gpuwm.core import regional_speed
     monkeypatch.setattr(numerics, "_mode", None)
+    # A door is a process of its own.  A test that attached an adjoint before this one leaves this process in binary64
+    # for good (fp32.hold_binary64), and then every unit with a binary32 form read as stale (3.1.5's whole suite).
+    monkeypatch.setattr(fp32, "_HELD", [])
+    monkeypatch.setattr(fp32, "_BEGUN", ())
+    monkeypatch.setattr(regional_speed, "_adjoint_attached", lambda: False)
     manifest = json.loads((Path(__file__).resolve().parents[1] / "tools" / "firstrun_doors.json").read_text())
     units, stale = {}, []
     for compiler, doors in sorted(manifest["compilers"].items()):

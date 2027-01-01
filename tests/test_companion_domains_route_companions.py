@@ -542,7 +542,7 @@ PER_DOMAIN_ROUTE_KEYS = tuple(_PROBE_VALUE)
 #: (RUC) and 9540c1857 (the Thompson fork), and ysu_version at the WRF 4.8
 #: YSU generation (7bbbb29d2, golden/wrf-fixes), shinhong_version at the
 #: WRF 4.8.0 Shin-Hong generation (b91254f8cf), and ruc_hail_melt with the
-#: hail that RUC counts as dense ice.  Every one but terrain_clock is
+#: hail that RUC counts as dense ice, and the RUC 8c9f1a8 generation with land flux.  Every one but terrain_clock is
 #: a [shared] key of the schema, so the door refuses a one-domain edit of
 #: it with the schema's own tree-wide sentence before the route is asked;
 #: terrain_clock is no physics key of the schema at all, and the route
@@ -552,7 +552,8 @@ TREE_WIDE_ROUTE_KEYS = ("mynn_sfclay_variant", "ysu_version", "shinhong_version"
                         "diff_6th_form", "upper_wind_limiter_form",
                         "mp_zero_out", "mp_zero_out_thresh",
                         "mp_zero_out_all", "ruc_irrigation", "ruc_snow",
-                        "ruc_hail_melt", "ruc_qvg_cold_start", "ruc_2m_diagnostic",
+                        "ruc_hail_melt", "ruc_version", "land_flux", "land_flux_use_urban_frac",
+                        "ruc_qvg_cold_start", "ruc_2m_diagnostic",
                         "thompson_version", "thompson_fork_snow_fall")
 
 #: The per-domain route keys with no tree-wide way out on this emission.

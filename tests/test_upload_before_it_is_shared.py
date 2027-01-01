@@ -28,6 +28,8 @@ HARMLESS = {
     ("gpuwm/core/urban_bep.py", "_CLASS_CACHE"): "kept with its own event, and every reader waits for it",
     ("gpuwm/core/urban_ucm.py", "_STATUS"): "the slab's own urban state",
     ("gpuwm/core/urban_ucm.py", "_MASKS"): "the slab's own mask",
+    ("gpuwm/core/winter_pbl.py", "_DIAG_CACHE"): "the slab's own state",
+    ("gpuwm/core/winter_pbl.py", "_DX_CACHE"): "the slab's own state",
 }
 #: What ends the upload, or says that the value belongs to one stream or one thread.
 WAITS = {"synchronize", "get", "cached_ready", "_Upload", "asnumpy"}

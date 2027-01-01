@@ -574,7 +574,9 @@ def test_option_tuples_are_per_site_and_not_one_global_flags_string():
     assert 'options = ("-std=c++17", "-fmad=false")' in _site_text("gpuwm/core/nest_interp.py")
     # The ordinary module and, since 3.0.12, GPUWM_RRTMG_FAST's module assembled from it
     # (CudaSW._fast) compile with the same tuple, each recording it.
-    assert shortwave == ["('-std=c++17', '--ftz=false')"] * 2
+    # The second one names its tuple: the plain run's, or the experimental suite's (rrtmg_fast.QUICK_OPTIONS).
+    from gpuwm.core.rrtmg_fast import FAST_OPTIONS
+    assert shortwave == ["('-std=c++17', '--ftz=false')", "options"] and FAST_OPTIONS == ("-std=c++17", "--ftz=false")
     assert nest != shortwave
     flattened = [option for options in recorded.values() for option in options]
     assert len(set(flattened)) > 1, (

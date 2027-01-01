@@ -16,7 +16,7 @@ from gpuwm import cold_saturation as cold, fp32
 PLAIN = {"GPUWM_FAST_DEFAULTS": "1", "ARWEN_PLUS": "1"}
 #: One unit of every scheme that has a fit, by a word of its name.
 SCHEMES = ("thompson", "thompson_classic", "thompson_fork", "mynn_pbl", "cldfra3", "ruc", "sbu_ylin", "rcon", "morrison", "morrison_aero",
-           "milbrandt2", "p3", "ishmael", "ntu", "madwrf", "dfi_reset", "rrtmg_aer3")
+           "milbrandt2", "p3", "ishmael", "ntu", "madwrf", "dfi_reset", "rrtmg_aer3", "mynn_v611")
 
 
 def _mode(monkeypatch, strict=False):

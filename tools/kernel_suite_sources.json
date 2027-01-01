@@ -1,0 +1,143 @@
+{
+ "schema": "gpuwm-kernel-suite-sources-v1",
+ "suites": {
+  "hrrr_next": {
+   "0bcd4929d748b466f94b3006c1ad435fa5a31feb802bdfdc1d77fb8e6d4f0e4e": {
+    "cupy": "cupy_add__float32_float32_float32"
+   },
+   "0edcb36e7157c0ba076e4565d0d0ae16cc5fdc3d9914901ac7318285ccbe44d0": {
+    "call": [
+     "file",
+     "wet_hail"
+    ],
+    "mode": "door"
+   },
+   "118f7b0494bc91010336619c48aa5791ef028d43ab5e8ba27f7f75961c902a04": {
+    "call": [
+     "file",
+     "mynn_v611"
+    ],
+    "mode": "door"
+   },
+   "1829e60fce470c4986c3c67a1656c666ddd4ba3277906e6aada89c6eae81156d": {
+    "cupy": "cupy_log10__float64_float64"
+   },
+   "39929b13296d89638af7d7e933eaa5204ebae33d305336e5529d3d71296cb7f8": {
+    "cupy": "cupy_true_divide__float32_float_float32"
+   },
+   "40dfe45dbf3f6d7a75375c3e482f8051e413c1429df2cd113c7412cd134487e8": {
+    "call": [
+     "tempo",
+     "quick"
+    ],
+    "mode": "door"
+   },
+   "40f6f0b398e1608887c1c395f5b1bb67b28db196167690c10b865848772c51ff": {
+    "call": [
+     "call",
+     "core.mynnsfc_b66187f",
+     "_build_module",
+     true,
+     "mynnsfc_v610"
+    ],
+    "mode": "door"
+   },
+   "435ed69f74905d49991141a09080aae41e6ad206b2951674d23efc2384f5f1d5": {
+    "cupy": "cupy_copy_where__float32_bool_float32"
+   },
+   "670061db7a3f6b39086511ea4f75a9506e8e65bf707bc82502e670ab79568e5c": {
+    "cupy": "cupy_true_divide__float_float32_float32"
+   },
+   "6d5a42ec9f23ea1922966fe4fd0c9b092de377bbe9c889811099a1a528fb888d": {
+    "cupy": "cupy_copy_where__float64_bool_float64"
+   },
+   "727c873cc9da98408654e75b05f283d4230806271cf62d53627f0a00d05ace68": {
+    "cupy": "cupy_isfinite__float32_bool"
+   },
+   "74e52fe84af92b50b9ee3b05962a76e5979431b9c54e45852ffea0f9e86a320f": {
+    "cupy": "cupy_copy__int_int32"
+   },
+   "7a6c95d071dde503cbbce2f6db95209839c76f130b455e0d662fef1ae563f4b8": {
+    "call": [
+     "file",
+     "land_flux"
+    ],
+    "mode": "door"
+   },
+   "7eabb3c32fcbfceb915caac07a4089c0fa4aaba151ab511dec5ee6b426088b36": {
+    "call": [
+     "shortwave_quick"
+    ],
+    "mode": "door"
+   },
+   "8869427d5cea39b970a405c32f9792053a486b20613d8d878c4c8fc65a272e3b": {
+    "call": [
+     "literal_kernel",
+     "gpuwm/core/microphysics.py",
+     "gpuwm_transported_ice_number"
+    ],
+    "kernel": "e08eac3ba7f1bdb36bf9e97e1f432b2d691b0996b432d1107c4dcf49c1756a5f",
+    "mode": "door"
+   },
+   "8de44f8f3582e4fdeb6a5322455de1d1975dfc5b45617bcd064b703c5109a7e5": {
+    "cupy": "cupy_true_divide__float64_float64_float64"
+   },
+   "a2a47792a225fe540200a2fdde811529989bf6bbed317322456f593c58de10fa": {
+    "call": [
+     "file",
+     "winter_pbl"
+    ],
+    "mode": "door"
+   },
+   "a349f73c720a026b328fe014341aa873de10953cdfcdcc36d7a096ed16f9e0a9": {
+    "cupy": "cupy_multiply__float64_float64_float64"
+   },
+   "a3c006e8da61837fa4574c53b6bd4b66e1ae36aa407d4aba406a033cb3a485ec": {
+    "call": [
+     "file",
+     "rad_shade"
+    ],
+    "mode": "door"
+   },
+   "b3e9ad7159115b77a593f9ae2ab5dd6dbcd9a39c0bd6d19c34f3a757eec174d5": {
+    "cupy": "cupy_power__float_float64_float64"
+   },
+   "c46cb14ef3264569462e9bc13b15cc0f8225be3fde4d9fd54aab96c99ae1d5bc": {
+    "call": [
+     "call",
+     "core.mynnsfc_b66187f",
+     "_build_module",
+     true,
+     "mynnsfc_b66187f"
+    ],
+    "mode": "door"
+   },
+   "d07f546735e3674e79fb57d43c27cc56a03bbedb9e037e07479e23e4e76074f4": {
+    "call": [
+     "call",
+     "core.rrtmg_lw",
+     "_gpu_module_fast",
+     128,
+     true,
+     true
+    ],
+    "mode": "door"
+   },
+   "d38a3ca87140043b7cede01bbd34b5b5b9c6cf34aa51dd5a1fcb276a733c390e": {
+    "call": [
+     "file",
+     "ruc_8c9f1a8"
+    ],
+    "mode": "door"
+   },
+   "efb9aefbca7c002b679b580600b343ca4eab3bd6767e22b6f23ac99665cd3d78": {
+    "call": [
+     "constant",
+     "core.wet_hail",
+     "_CUDA"
+    ],
+    "mode": "door"
+   }
+  }
+ }
+}

@@ -876,8 +876,12 @@ def _walk_all_roots_and_scalars(state, *, skip_static: bool = True):
             return all(isinstance(k, _PLAIN_IMMUTABLE) and _is_plain_value(x, depth + 1) for k, x in v.items())
         return False
 
+    # Compiled card programs: an object that holds one is walked and stays the same object.  A deep copy would carry the
+    # program's handle along, and the copy's end would unload the program under the original.
+    _PROGRAMS = (cp.cuda.function.Module, cp.cuda.function.Function, cp.RawModule, cp.RawKernel)
+
     def _has_gpu(v, depth=0):
-        if isinstance(v, cp.ndarray):
+        if isinstance(v, (cp.ndarray, *_PROGRAMS)):
             return True
         if depth > 5 or v is None or isinstance(v, _PLAIN_IMMUTABLE) or isinstance(v, np.ndarray):
             return False

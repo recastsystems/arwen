@@ -2196,6 +2196,10 @@ def validate_physics_capabilities(
                                 if isinstance(spec, Mapping) else None)
                 if observed is None or observed in values:
                     continue
+                if name == "mynn_sfclay_variant" and observed in ("mynnsfc_b66187f", "mynnsfc_v610"):
+                    continue
+                if name == "bl_mynn_version" and observed in ("wrf_480", "mynn_v611"):
+                    continue
                 option_id = resolved[component_id]
                 reason = admitted_reasons.get(name)
                 detail = (f": {reason}"

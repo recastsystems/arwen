@@ -23,8 +23,7 @@ Use existing WRF files
   gpuwm run --met-em DIR           Start from WPS met_em and namelist.input
 
 Continue a forecast
-  gpuwm resume CONFIG --outdir RUN_DIR
-                                  Find a checkpoint in an existing run
+  gpuwm resume CONFIG --outdir RUN_DIR  Find a checkpoint in an existing run
   gpuwm go --help                  Prepared-bundle and explicit restart options
   gpuwm hunt RUN_DIR               Its best rotating storm again at about 100 m
 

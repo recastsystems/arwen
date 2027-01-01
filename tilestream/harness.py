@@ -253,6 +253,9 @@ def halo_radius(cfg) -> int:
     if follows_points(cfg):
         from gpuwm.core.trajectory import PointWindows
         radius += PointWindows.REACH
+    if getattr(cfg, "rad_shade", False):
+        from gpuwm.core.rad_shade import rad_shade_halo_reach
+        radius = max(radius, rad_shade_halo_reach(cfg))
     from tilestream.sfire import dependency_halo
     return max(radius, dependency_halo(cfg))
 

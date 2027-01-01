@@ -88,6 +88,98 @@ def tiles_for_the_step(options, cfg, frame_path, placement):
     return replace(options, acoustic_map_factor=box_map_factor(frame_path, placement))
 
 
+class ParentWinds:
+    """The winds and heights of the parent's files under the child: its start and its edges, and the best word there is
+    on the weather it will make.  One file is held at a time."""
+
+    kind = "parent history"
+
+    def __init__(self, frames, placement, start_time):
+        self.source, self._jet = "the parent's files", None
+        self._frames, self._start = tuple(frames), start_time
+        i, j = int(placement.i_parent_start) - 1, int(placement.j_parent_start) - 1
+        ratio = int(placement.parent_grid_ratio)
+        nx, ny = -(-int(placement.child_nx) // ratio), -(-int(placement.child_ny) // ratio)
+        self._rows, self._cols = (j, j + ny), (i, i + nx)
+
+    def _read(self, dataset, name, *, rows=0, cols=0):
+        window = np.s_[0, ..., self._rows[0]:self._rows[1] + rows, self._cols[0]:self._cols[1] + cols]
+        return np.asarray(dataset.variables[name][window], dtype=np.float32)
+
+    def terrain(self):
+        from gpuwm import netcdf_bridge
+        with netcdf_bridge.open_dataset(self._frames[0].path) as dataset:
+            return self._read(dataset, "HGT")
+
+    def strongest(self, crest_height):
+        from gpuwm import netcdf_bridge
+        from gpuwm.terrain_clock import StartWinds
+
+        best = None
+        for frame in self._frames:
+            with netcdf_bridge.open_dataset(frame.path) as dataset:
+                winds = StartWinds.from_fields(
+                    self.source, self._read(dataset, "U", cols=1), self._read(dataset, "V", rows=1),
+                    self._read(dataset, "PH"), self._read(dataset, "PHB"))
+            jet, found = winds.jet(), winds.strongest(crest_height)
+            self._jet = max(jet, self._jet or 0.0)
+            if found is not None and (best is None or found[0] > best[0]):
+                minutes = (frame.valid_time - self._start).total_seconds() / 60.0
+                best = (found[0], found[1], "start" if minutes <= 0 else f"+{minutes:g} min")
+        return best
+
+    def jet(self):
+        """The largest ``|u| + |v|`` of the files :meth:`strongest` has read."""
+        return self._jet
+
+
+def clock_on_the_ground(cfg, acoustic, contract, placement, *, geography=None, asked=None):
+    """``(cfg, adaptations)``: the variable step of a child held to what its ground and wind allow.
+
+    The rule every prepared door applies to its domains (:mod:`gpuwm.terrain_clock`).  THE BREAKAGE: a child's variable
+    step had WRF's bounds or the longer ones of its file and nothing over steep ground.  The wind is the parent's in each
+    file the child reads; the ground is the parent's under the child (:func:`gpuwm.offline_child.child_terrain_reading`),
+    and in the run then the child's own where that is steeper (``geography``, with the settings ``asked`` for before the
+    first reading): the dates are counted by then, so ``dt`` stays.  A child on a fixed step is left as it is.
+    """
+    if mark_seconds(cfg) is None:
+        return cfg, ()
+    from datetime import timedelta
+
+    from gpuwm.acoustic_adaptation import readings_from_static
+    from gpuwm.core.model import ADAPTIVE_POLICY_RUN_FIELDS
+    from gpuwm.experiment import experiment_from_run_config
+    from gpuwm.offline_child import _warn_resolution_once
+    from gpuwm.explain import tell
+    from gpuwm.terrain_clock import _WHY, adapt_experiment_clock, crest_heights, tree_crest_winds
+
+    grid_id, steps = int(cfg.grid_id), {"dt": cfg.dt, "time_step_sound": cfg.time_step_sound}
+    if geography is not None:
+        run = replace(cfg, **{name: getattr(asked, name) for name in ADAPTIVE_POLICY_RUN_FIELDS})
+        own = readings_from_static(experiment_from_run_config(run, contract.start_time), {grid_id: geography.fields})
+        slope = float(own[grid_id].slope) if grid_id in own else 0.0
+        if slope <= float(acoustic.reading.slope):
+            return cfg, ()
+        cfg = run
+    exp = experiment_from_run_config(cfg, contract.start_time)
+    end = contract.start_time + timedelta(seconds=float(cfg.run_seconds))
+    frames = [frame for before, frame in zip((None, *contract.frames), contract.frames)
+              if before is None or before.valid_time < end]
+    winds = ParentWinds(frames, placement, contract.start_time)
+    if geography is None:
+        slope, ground = float(acoustic.reading.slope), winds.terrain()
+    else:
+        ground = geography.terrain
+    found = tree_crest_winds(exp, crest_heights({grid_id: ground}), {grid_id: [winds]})
+    say = lambda sentence: _warn_resolution_once(sentence, why=_WHY)
+    held, adaptations = adapt_experiment_clock(
+        exp, {grid_id: slope}, found, announce=say, caution=say, record=tell,
+        local=({grid_id: "a downscaled child's wind is read from its parent's files"}
+               if str(getattr(cfg, "terrain_clock", "")) == "local_face" else None))
+    run = held.domains[0].run
+    return (run if geography is None else replace(run, **steps)), adaptations
+
+
 def clock_block(clock) -> dict:
     """What a checkpoint keeps of a variable clock beside the time, under the ordinary checkpoint's names."""
     return {"adaptive_clock": {
@@ -106,7 +198,7 @@ def set_clock(clock, ticks: int, header) -> None:
         raise OfflineChildContractError(
             "the checkpoint does not say how the child's variable clock stood, so the step after it cannot be the one "
             "an unbroken run takes; it was written by a child on a fixed step.  Continue it with "
-            "use_adaptive_time_step = false, as it ran")
+            "--clock fixed (use_adaptive_time_step = false in a child file), as it ran")
     if clock.ticks or clock.step_count:
         raise ValueError("set_clock needs a clock at the child's start")
     clock.ticks = int(ticks)
@@ -183,5 +275,5 @@ class LiveSteps:
         reset_wrf_cfl_recording()
 
 
-__all__ = ["LiveSteps", "box_map_factor", "calendars", "clock_block", "mark_at", "mark_seconds", "set_clock",
-           "tiles_for_the_step"]
+__all__ = ["LiveSteps", "ParentWinds", "box_map_factor", "calendars", "clock_block", "clock_on_the_ground", "mark_at",
+           "mark_seconds", "set_clock", "tiles_for_the_step"]

@@ -76,7 +76,10 @@ gpuwm.library.enter(experiment)            # with the ExperimentConfig: ArWen+ t
 gpuwm.library.warm(experiment, wait=True)  # optional: compile missing kernels now, on all cores
 ```
 
-`enter` returns what is on. `enter(fast=False)` and `GPUWM_FAST_DEFAULTS=0` keep the ordinary kernels.
+Call `enter` before the first forecast of the process, and before anything else of the engine runs: a kernel that is
+loaded keeps the form it was loaded in, so a forecast made after a late `enter` can differ from the same forecast in a
+process of its own. `enter` returns what is on. `enter(fast=False)` and `GPUWM_FAST_DEFAULTS=0` keep the ordinary
+kernels.
 
 - Turn one off by name: `GPUWM_DYCORE_FAST_ADVECTION=0 gpuwm go case.toml`.
 - Restore the whole 3.0.12 default arithmetic, ArWen+ and binary32 kernels off: `GPUWM_FAST_DEFAULTS=0 gpuwm go

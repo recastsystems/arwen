@@ -31,6 +31,8 @@ HARMLESS = {
     ("gpuwm/core/urban_ucm.py", "_PTR_CACHE"),                 # the key is the addresses
     ("gpuwm/core/urban_ucm.py", "_STATUS"),                    # a slab's own state
     ("gpuwm/core/urban_ucm.py", "_MASKS"),                     # a slab's own mask
+    ("gpuwm/core/winter_pbl.py", "_DIAG_CACHE"),               # a slab's own state
+    ("gpuwm/core/winter_pbl.py", "_DX_CACHE"),                 # a slab's own state
 }
 
 

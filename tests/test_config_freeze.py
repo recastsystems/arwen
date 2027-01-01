@@ -342,6 +342,15 @@ _BATCH007_DEFAULTS = {'tracer_opt': 0,
  'waves_options': ''}
 
 
+#: The stages of the experimental suite hrrr_next and its land surface: all off, keyword-only, appended last.
+NAMED_SUITE_DEFAULTS = {
+    "wet_hail": False, "wet_hail_refl_mode": "nexrad_realistic", "wet_hail_refl_blend": 1.0, "wet_hail_phys_frac": 0.25,
+    "wet_hail_physics": True, "wet_hail_radar": True, "wet_hail_cloud_riming": False,
+    "winter_pbl": False,
+    "ruc_version": "wrf_461", "land_flux": False, "land_flux_use_urban_frac": False,
+    "rad_shade": False, "rad_shade_mode": "hybrid", "rad_shade_anvil_hops": 1, "rad_shade_terrain": True}
+
+
 def test_new_fields_are_reviewed_defaults_appended_last():
     """Phase-5 Task 1: preserve positional construction and reviewed defaults.
 
@@ -358,6 +367,10 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert groundwater.kw_only and groundwater.default == 30.0
     assert names.index("wtddt")==names.index("opt_tdrn")+1
     names.remove("wtddt")
+    for name, default in reversed(NAMED_SUITE_DEFAULTS.items()):
+        assert names.pop() == name
+        field = RunConfig.__dataclass_fields__[name]
+        assert field.default == default and type(field.default) is type(default) and field.kw_only, name
     # The outflow edge: the model's own air passes out; keyword-only.
     assert names.pop() == "lbc_outflow"
     assert RunConfig.__dataclass_fields__["lbc_outflow"].default == "model"
@@ -1042,6 +1055,8 @@ def _pop_topo_radiation_defaults(actual: dict) -> bool:
 
 
 def _check_frozen_defaults(actual):
+    for name, default in NAMED_SUITE_DEFAULTS.items():
+        assert actual.pop(name) == default, name
     assert actual.pop("cam_abs_freq_s") == 21600.0
     assert actual.pop("bmj_rad_feedback") is False
     for name, default in (("force_read_thompson", False),

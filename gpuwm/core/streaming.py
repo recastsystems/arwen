@@ -8289,6 +8289,11 @@ def cannot_run_in_tiles(cfg, *, exp=None, grid_id=None, tile_nx=None) -> str | N
         return (f"{grid} {reason}, and a tile "
                 "sees only its own window, so it cannot run streamed.  Run this "
                 "domain resident ([tiles] mode = 'off').")
+    from gpuwm.named_suite import whole_only
+    suite = whole_only(cfg)
+    if suite is not None:
+        # Named breakage: a run of the suite in tiles stopped in its gather after a quarter of an hour of forecast.
+        return f"{grid} {suite}.  Run this domain resident ([tiles] mode = 'off')."
     from gpuwm.core import storm_scale_fast
     held = storm_scale_fast.keeps_domain_whole()
     if held is not None:
@@ -9833,6 +9838,8 @@ def prepared_tile_state_factory(state, cfg, *, tables0=None, seed: int = 4242,
         # shape it was first requested with.  gpuwm/io/restart.py
         # STATE_INFRA_ATTRS classifies the marker.
         tile._tile_buffer = True
+        if getattr(cfg, "rad_shade", False):               # its shadows ask whether the walk fits the window
+            tile._tile_halo = int(_harness.halo_radius(cfg))
         # A digital filter's start keeps the inputs of the physics and nine fields beside them for its next phase.
         # A buffer is never started again: with dfi_opt set, every buffer of the forecast held them to its end.
         vars(tile).pop("_dfi_physics_initialization", None)

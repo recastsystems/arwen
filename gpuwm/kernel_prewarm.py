@@ -321,6 +321,10 @@ def static_jobs(experiment, *, columns: bool = False, hydro: bool = False) -> li
                               for setting, option in transport_options(dc.run).items()
                               if setting in ("moist_adv_opt", "scalar_adv_opt", "tracer_adv_opt")} & {3, 4})
             jobs.append((name, _warm_device_loader, (name,) + (((1, *options),) if options else ())))
+        elif name == "named_suite_stages":
+            from gpuwm.named_suite import MODULE_SWITCHES
+            jobs += [(stage, _warm_device_loader, (name, stage)) for stage in MODULE_SWITCHES
+                     if any(getattr(dc.run, stage, False) for dc in experiment.domains)]
         elif name in _DEVICE_LOADERS:
             jobs.append((name, _warm_device_loader, (name,)))
         elif name in _KF_TRIGGERS:
@@ -618,6 +622,10 @@ _DEVICE_LOADERS = {
     # ArWen+'s packed scalar unit (gpuwm/core/scalar_pack.py), priced by preflight as a chained unit since
     # 181f4fa8c9d: with no row here the route inventory could not resolve it.
     "scalar_pack_unit": ("scalar_pack", "warm_units"),
+    # The units of physics_suite = "hrrr_next"; the stages' own module compiles the ones that are on.
+    "named_suite_mynn": ("mynn_v611_gpu", "_get_kernel"),
+    "named_suite_land": ("ruc_8c9f1a8_gpu", "_get_module"),
+    "named_suite_stages": ("named_stages", "warm"),
     # The two PBL ports whose production loaders compile their own
     # direct-NVRTC unit per device (gpuwm/core/gbmpbl.py and
     # gpuwm/core/acm2pbl.py ``_module(device)``).  preflight prices both as

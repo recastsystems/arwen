@@ -2881,6 +2881,82 @@
    "after_total": 23809,
    "command": "tools.battery.record_list_census._collect(list(counts), markexpr, environment)",
    "reason": "Counted on the source revision with the patches of gpuwm hunt up to this commit: the command gpuwm hunt and its three test files."
+  },
+  {
+   "recorded_on": "2027-01-01",
+   "leg": "stage1",
+   "source_revision": "9e2040d47855dd00aa09b1083a7c7e4c61c0c488",
+   "platform": "linux",
+   "markexpr": "not gpu and not slow and not network",
+   "environment": {
+    "GPUWM_NO_LOCAL_GPU": "1"
+   },
+   "counts": {
+    "tests/test_nest_spawn_init.py": 28
+   },
+   "before_total": 99147,
+   "after_total": 99151,
+   "command": "tools.battery.record_list_census._collect(list(counts), markexpr, environment)",
+   "reason": "Count the tests of a nest born during a run."
+  },
+  {
+   "recorded_on": "2027-01-01",
+   "leg": "stage1",
+   "source_revision": "05cf8ba3e6ed485b46c56fa978dfb9f4898280fc",
+   "platform": "linux",
+   "markexpr": "not gpu and not slow and not network",
+   "environment": {
+    "GPUWM_NO_LOCAL_GPU": "1"
+   },
+   "counts": {
+    "tests/test_hunt_run.py": 109
+   },
+   "before_total": 99151,
+   "after_total": 99155,
+   "command": "tools.battery.record_list_census._collect(list(counts), markexpr, environment)",
+   "reason": "Count the tests of a hunt whose forecast fails."
+  },
+  {
+   "recorded_on": "2027-01-01",
+   "leg": "stage1",
+   "source_revision": "f773e3263806ad2d2b5494bafef0b66153ae310a",
+   "platform": "linux",
+   "markexpr": "not gpu and not slow and not network",
+   "environment": {
+    "GPUWM_NO_LOCAL_GPU": "1"
+   },
+   "counts": {
+    "tests/test_child_window_inventory.py": 28,
+    "tests/test_companion_domains_route_companions.py": 66,
+    "tests/test_downscale_arwen_plus.py": 111,
+    "tests/test_downscale_child_line.py": 15,
+    "tests/test_hrrr_next_suite.py": 51,
+    "tests/test_kernel_manifest.py": 167,
+    "tests/test_kernel_source_freeze_per_module.py": 521,
+    "tests/test_ruc_8c9f1a8_patchy_snow.py": 3,
+    "tests/test_two_nests_settle_apart.py": 59
+   },
+   "before_total": 99155,
+   "after_total": 99256,
+   "command": "tools.battery.record_list_census._collect(list(counts), markexpr, environment)",
+   "reason": "Count the tests of the hrrr_next suite and its nests."
+  },
+  {
+   "recorded_on": "2027-01-01",
+   "leg": "always",
+   "source_revision": "f773e3263806ad2d2b5494bafef0b66153ae310a",
+   "platform": "linux",
+   "markexpr": "not gpu and not slow and not network",
+   "environment": {
+    "GPUWM_NO_LOCAL_GPU": "1"
+   },
+   "counts": {
+    "tests/test_kernel_source_freeze_per_module.py": 521
+   },
+   "before_total": 23809,
+   "after_total": 23815,
+   "command": "tools.battery.record_list_census._collect(list(counts), markexpr, environment)",
+   "reason": "Count the tests of the hrrr_next suite and its nests."
   }
  ],
  "_staging_repair_followup": {
@@ -3027,7 +3103,7 @@
    "environment": {
     "GPUWM_NO_LOCAL_GPU": "1"
    },
-   "collected_total": 99147,
+   "collected_total": 99293,
    "files": {
     "tests/test_held_state.py": 168,
     "tests/test_beside.py": 13,
@@ -3204,7 +3280,7 @@
     "tests/test_spectral_io_rust_only.py": 4,
     "tests/test_spectral_pins_backlog.py": 35,
     "tests/test_case_token_leakage.py": 45,
-    "tests/test_child_window_inventory.py": 20,
+    "tests/test_child_window_inventory.py": 28,
     "tests/test_child_window_ranking.py": 25,
     "tests/test_child_workspace.py": 16,
     "tests/test_ci_test_replay.py": 2,
@@ -3239,7 +3315,7 @@
     "tests/test_config_freeze.py": 13,
     "tests/test_p3_cuda.py": 15,
     "tests/test_p3_restart_manifest.py": 5,
-    "tests/test_kernel_source_freeze_per_module.py": 515,
+    "tests/test_kernel_source_freeze_per_module.py": 521,
     "tests/test_cuda_libm_table_copies.py": 39,
     "tests/test_excluded_subsystem_scan_is_armed.py": 22,
     "tests/test_battery_list_census.py": 14374,
@@ -3333,7 +3409,7 @@
     "tests/test_vertical_remap.py": 30,
     "tests/test_offline_child_vertical.py": 31,
     "tests/test_downscale_child_levels.py": 17,
-    "tests/test_downscale_child_line.py": 14,
+    "tests/test_downscale_child_line.py": 15,
     "tests/test_child_eta_levels.py": 29,
     "tests/test_runtime_headers.py": 23,
     "tests/test_packed_tile_forcing.py": 7,
@@ -3849,7 +3925,7 @@
     "tests/test_combo_sweep_round2_fixes.py": 8,
     "tests/test_delayed_nest_activation.py": 24,
     "tests/test_ensemble_restart_roster.py": 39,
-    "tests/test_kernel_manifest.py": 161,
+    "tests/test_kernel_manifest.py": 167,
     "tests/test_lateral_bc.py": 29,
     "tests/test_mp28_forecast_smoke.py": 2,
     "tests/test_mp28_review_regressions.py": 3,
@@ -4119,6 +4195,7 @@
     "tests/test_kernel_pack_sources.py": 11,
     "tests/test_storm_nest_rows.py": 12,
     "tests/test_kernel_images.py": 15,
+    "tests/test_kernel_suite_images.py": 12,
     "tests/test_kernel_pack_groups.py": 11,
     "tests/test_weather_library_name.py": 25,
     "tests/test_check_chained_forcing_slots.py": 3,
@@ -4139,7 +4216,7 @@
     "tests/test_check_host_memory.py": 16,
     "tests/test_checkpoint_route_contract.py": 19,
     "tests/test_combo_sweep_round2_refusals.py": 21,
-    "tests/test_companion_domains_route_companions.py": 63,
+    "tests/test_companion_domains_route_companions.py": 66,
     "tests/test_companion_physics.py": 18,
     "tests/test_compose_scratch_budget.py": 15,
     "tests/test_coupled_surface_history.py": 8,
@@ -5684,7 +5761,7 @@
     "tests/test_step_log_warm_start.py": 15,
     "tests/test_storm_nests.py": 69,
     "tests/test_hunt_maps.py": 13,
-    "tests/test_hunt_run.py": 105,
+    "tests/test_hunt_run.py": 109,
     "tests/test_hunt_storms.py": 14,
     "tests/test_storm_track_output_levels.py": 5,
     "tests/test_storm_track_writer.py": 97,
@@ -6171,7 +6248,7 @@
     "tests/test_child_startup_refusal.py": 9,
     "tests/test_child_terrain_rows.py": 4,
     "tests/test_cli_downscale_startup.py": 3,
-    "tests/test_downscale_arwen_plus.py": 97,
+    "tests/test_downscale_arwen_plus.py": 111,
     "tests/test_final_receipts.py": 4,
     "tests/test_fp32_source_cache.py": 6,
     "tests/test_highres_nearest.py": 6,
@@ -6408,7 +6485,7 @@
     "tests/test_sase_in_parts.py": 15,
     "tests/test_mynn_no_unset_local.py": 8,
     "tests/test_points_checkpoint_windows.py": 3,
-    "tests/test_two_nests_settle_apart.py": 50,
+    "tests/test_two_nests_settle_apart.py": 59,
     "tests/test_mynn_image_has_a_way_out.py": 16,
     "tests/test_frontend_commands.py": 3,
     "tests/test_fast_sbm_kept_program.py": 7,
@@ -6550,7 +6627,10 @@
     "tests/test_library_door.py": 6,
     "tests/test_card_memory_ceiling.py": 6,
     "tests/test_compile_worker_main.py": 2,
-    "tests/test_noah_longwave.py": 11
+    "tests/test_noah_longwave.py": 11,
+    "tests/test_hrrr_next_suite.py": 51,
+    "tests/test_ruc_8c9f1a8_patchy_snow.py": 3,
+    "tests/test_child_clock_option.py": 25
    }
   },
   "always": {
@@ -6559,7 +6639,7 @@
    "environment": {
     "GPUWM_NO_LOCAL_GPU": "1"
    },
-   "collected_total": 23809,
+   "collected_total": 23815,
    "files": {
     "tests/test_stage1_manifest.py": 7075,
     "tests/test_cargo_gate_manifest.py": 377,
@@ -6589,7 +6669,7 @@
     "tests/test_mynn_dmp_sibling.py": 6,
     "tests/test_excluded_subsystem_absent.py": 11,
     "tests/test_excluded_subsystem_label_pin.py": 1,
-    "tests/test_kernel_source_freeze_per_module.py": 515,
+    "tests/test_kernel_source_freeze_per_module.py": 521,
     "tests/test_cuda_libm_table_copies.py": 39,
     "tests/test_excluded_subsystem_scan_is_armed.py": 22,
     "tests/test_fastfix_batched_durations.py": 6,

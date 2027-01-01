@@ -125,12 +125,12 @@ class Lock:
 
         self.stream = (folder / "hunt.lock").open("a+b")
         if not _lock(self.stream, exclusive=True):
-            self.stream.seek(0)
+            self.stream.seek(1)             # under Windows nobody else reads the first byte of a file that is held
             holder = self.stream.read().decode("ascii", "replace").strip()
             self.stream.close()
             raise HuntStop(f"A hunt runs in {folder} already (pid {holder}).")
         self.stream.truncate(0)
-        self.stream.write(str(os.getpid()).encode())
+        self.stream.write(f" {os.getpid()}".encode())
         self.stream.flush()
 
     def leave(self):

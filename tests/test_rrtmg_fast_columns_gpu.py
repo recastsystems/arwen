@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.gpu, requires_gpu,
                                  reason="runs in the battery's fast leg (tools/battery/fast_files.txt)")]
 
 
-def fluxes(nz, p_top, hour):
+def fluxes(nz, p_top, hour, **settings):
     """Every array one legacy radiation call returns, by name, in float64."""
     from gpuwm.config import RunConfig
     from gpuwm.core.rrtmg_legacy import RRTMGLegacyRadiation
@@ -47,7 +47,7 @@ def fluxes(nz, p_top, hour):
                f.default_factory() if f.default_factory is not dataclasses.MISSING else None
                for f in dataclasses.fields(RunConfig)}
     cfg = SimpleNamespace(**{**default, "mp_physics": 1, "dt": 15.0, "radt": 3.0, "radt_minutes": 3.0, "nz": nz,
-                             "ny": NY, "nx": NX, "p_top": p_top, "ra_physics": 4, "ra_rrtmg_variant": "legacy"})
+                             "ny": NY, "nx": NX, "p_top": p_top, "ra_physics": 4, "ra_rrtmg_variant": "legacy", **settings})
     longitude = cp.asarray(np.broadcast_to(np.linspace(-170.0, -10.0, NX), (NY, NX)), cp.float32)
     radiation = RRTMGLegacyRadiation(datetime(2014, 6, 15, hour), flat(40.0), longitude, p_top=p_top)
     result, found = radiation(atmosphere=a, fields=surface, state=state, cfg=cfg), {}
@@ -106,6 +106,39 @@ def test_the_fast_kernels_give_the_ordinary_fluxes(monkeypatch, hour, plus):
             # One column in thousands differs by 2.2 W/m2 at 18 UTC: there the ordinary form is the wrong one.  Near a
             # layer's resonance it jumps by up to 1.65 W/m2 as the sun moves by a minute; the fast form by 0.02.
             fine = np.abs(d).max() < 2.5 and abs(middle.mean()) < 8.0e-4
+        if not fine:
+            wrong.append(f"{name}: mean {d.mean():+.2g}, largest {np.abs(d).max():.2g}")
+    assert not wrong, "; ".join(wrong)
+
+
+@pytest.mark.parametrize("hour", [18, 13])
+def test_the_quick_kernels_give_the_ordinary_fluxes(monkeypatch, hour):
+    """The kernels hrrr_next alone takes (rrtmg_fast.quick_call), against a plain run's on the same columns: its cloudy pass
+    leaves out the clear g-points, and its division is CUDA's quick one."""
+    from gpuwm import numerics
+    from gpuwm.core import arwen_plus
+    monkeypatch.setattr(numerics, "_mode", None)
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    for name in ("GPUWM_WRF_EXACT", "GPUWM_FWD_SPEED", "GPUWM_FWD_SPEED_ALL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GPUWM_RRTMG_FAST", "1")
+    monkeypatch.setattr(arwen_plus, "on", lambda part, cfg=None: part == "ARWEN_PLUS_RADIATION")
+    plain = fluxes(50, 5000.0, hour)
+    quick = fluxes(50, 5000.0, hour, bl_mynn_version="mynn_v611", ruc_version="ruc_8c9f1a8")
+    lit = plain["swdown"] > 20.0
+    assert (quick["swdown"] != plain["swdown"]).any(), "both runs were one form"
+    wrong = []
+    for name, value in plain.items():
+        if value.ndim != 2 or value.std() == 0.0:
+            continue
+        d = quick[name] - value
+        if name.startswith(("lw", "glw", "olr")):
+            fine = np.abs(d).max() < 1.0e-2 and abs(d.mean()) < 1.0e-4
+        else:
+            d = np.sort(d[lit])
+            middle = d[len(d) // 20:-(len(d) // 20)]
+            fine = np.abs(d).max() < 2.5 and abs(middle.mean()) < 2.0e-3
+        print(f"{name}: mean {d.mean():+.2g}, largest {np.abs(d).max():.2g}")
         if not fine:
             wrong.append(f"{name}: mean {d.mean():+.2g}, largest {np.abs(d).max():.2g}")
     assert not wrong, "; ".join(wrong)

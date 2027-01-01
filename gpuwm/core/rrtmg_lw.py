@@ -3461,7 +3461,8 @@ def _at_depth(source, tier):
     return source.replace(shipped, "#define RLW_MAXLAY %d\n" % tier)
 
 
-def _gpu_source():
+def _gpu_source(quick=False):
+    """The longwave unit.  ``quick`` (rrtmg_fast.quick): a band helper returns at once for a g-point its band has not."""
     import re
     import glob as _glob
     import os as _os
@@ -3491,7 +3492,8 @@ def _gpu_source():
                 'extern "C" __global__ void rlw_taugb%d' % band,
                 '__device__ __forceinline__ void rlw_band%d' % band, 1)
             ghelper = helper.replace("rlw_band%d(" % band, "rlw_gband%d(" % band, 1)
-            ghelper = ghelper.replace("TAUGB_PROLOGUE", "TAUGB_GPOINT_PROLOGUE")
+            ghelper = ghelper.replace("TAUGB_PROLOGUE", "TAUGB_GPOINT_PROLOGUE" + (
+                "\n    if (gpoint > %d) return;" % int(NGC[band - 1]) if quick else ""))
             ghelper = ghelper.replace(
                 "for (int ig = 1; ig <= ng%d; ++ig)" % band,
                 "for (int ig = gpoint; ig <= ng%d; ig += 16)" % band)
@@ -3916,18 +3918,18 @@ def _float_math(source, binary32):
     return scrub_rrtmg_lw_f64(source)
 
 
-def _gpu_module_fast(tier=LEGACY_LONGWAVE_LAYER_TIERS[0], binary32=False):
+def _gpu_module_fast(tier=LEGACY_LONGWAVE_LAYER_TIERS[0], binary32=False, quick=False):
     """GPUWM_RRTMG_FAST's longwave module (experimental, opt-in;
     gpuwm/core/rrtmg_fast.py), assembled from :func:`_gpu_source` and
     compiled the way :func:`_gpu_module` compiles the ordinary one."""
     import cupy as cp
-    device = int(cp.cuda.Device().id), tier, binary32
+    device = int(cp.cuda.Device().id), tier, binary32, quick
     if device not in _GPU_MODULE_FAST:
         from gpuwm import nvrtc_ptx_cache as _cc
         from gpuwm.core import rrtmg_fast
-        source = _at_depth(_float_math(rrtmg_fast.lw_fast_source(_gpu_source()), binary32), tier)
+        source = _at_depth(_float_math(rrtmg_fast.lw_fast_source(_gpu_source(quick)), binary32), tier)
         ptx, _mapping = _cc.compile_using_nvrtc(
-            source, ("-std=c++17", "--ftz=false"), None, "rrtmg_lw_fast.cu")
+            source, rrtmg_fast.QUICK_OPTIONS if quick else rrtmg_fast.FAST_OPTIONS, None, "rrtmg_lw_fast.cu")
         mod = cp.cuda.function.Module()
         mod.load(ptx.encode() if isinstance(ptx, str) else ptx)
         # Like the ordinary module above, recorded in no kernel manifest
@@ -3937,15 +3939,17 @@ def _gpu_module_fast(tier=LEGACY_LONGWAVE_LAYER_TIERS[0], binary32=False):
 
 
 def _gpu_kernel_fast(name):
-    return _gpu_kernel_fast_at(name, _LAYER_TIER.layers, _binary32())
+    from gpuwm.core.rrtmg_fast import quick
+    return _gpu_kernel_fast_at(name, _LAYER_TIER.layers, _binary32(), quick())
 
 
 @cuda_cache(maxsize=None)
-def _gpu_kernel_fast_at(name, tier, binary32):
+def _gpu_kernel_fast_at(name, tier, binary32, quick=False):
     import cupy as cp
-    key = (int(cp.cuda.Device().id), name, tier, binary32)
+    key = (int(cp.cuda.Device().id), name, tier, binary32, quick)
     if key not in _GPU_KERNELS_FAST:
-        _GPU_KERNELS_FAST[key] = _gpu_module_fast(tier, binary32).get_function(name)
+        module = _gpu_module_fast(tier, binary32, quick=True) if quick else _gpu_module_fast(tier, binary32)
+        _GPU_KERNELS_FAST[key] = module.get_function(name)
     return _GPU_KERNELS_FAST[key]
 
 

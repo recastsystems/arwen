@@ -522,6 +522,10 @@ class Pack:
     other_build = False
     #: A file of ready-made images is on its way (gpuwm.kernel_images): a kernel not held here waits for it.
     awaits = False
+    #: ``{start of a text's SHA-256: suite}``: texts whose images are in a file of a named physics suite's own, and the
+    #: suites whose file this pack has asked for (:meth:`suite_file`).
+    suites = {}
+    suites_asked = frozenset()
 
     def __init__(self, path=None, identity=None):
         self.rows = []
@@ -714,11 +718,32 @@ class Pack:
     def select(self, module_key, source, options, sm, *, metadata=None):
         """``(row, None)``, or ``(None, why there is none)`` once no file that may hold it is on its way."""
         row, reason = self._select(module_key, source, options, sm, metadata=metadata)
+        if row is None and self.suites and self.suite_file(source):
+            row, reason = self._select(module_key, source, options, sm, metadata=metadata)
         if row is None and self.awaits:
             from gpuwm.kernel_images import settle
             self.awaits = settle()
             row, reason = self._select(module_key, source, options, sm, metadata=metadata)
         return row, reason
+
+    def suite_file(self, source) -> bool:
+        """Whether ``source`` is a kernel text of a named suite's own file; the first one asks for that file.
+
+        Here already, the file is read at once. Else its download begins, and :meth:`select` waits for it as for any
+        file on its way. Other threads that miss a text of the suite wait here until that is settled."""
+        from gpuwm import kernel_images
+        suite = self.suites.get(source_hash(source)[:kernel_images.SOURCE_DIGITS])
+        if suite is None:
+            return False
+        with _SUITE_LOCK:
+            if suite not in self.suites_asked:
+                path = kernel_images.suite_path(self._measured, suite)
+                if path is not None:
+                    self.take(path)
+                elif kernel_images.when_here(self.take):
+                    self.awaits = True
+                self.suites_asked = self.suites_asked | {suite}
+        return True
 
     def _select(self, module_key, source, options, sm, *, metadata=None):
         if self.reason:
@@ -923,6 +948,7 @@ def _wanted(identity) -> str:
 
 
 _TAKE_LOCK = threading.Lock()
+_SUITE_LOCK = threading.Lock()
 _AHEAD_LOCK = threading.Lock()
 _ahead: tuple | None = None
 
@@ -999,9 +1025,10 @@ def install(cp, pack=None):
         try:
             selected = pack if pack is not None else _read_already() or Pack()
             if pack is None:
-                from gpuwm.kernel_images import when_here
+                from gpuwm.kernel_images import suite_sources, when_here
                 if when_here(lambda path: selected.take(path)):
                     selected.awaits = True
+                selected.suites = suite_sources(getattr(selected, "_measured", None) or {})
             _bridge(cp, selected)
             _raw_bridge(cp, selected)
             return selected

@@ -196,12 +196,12 @@ bytes are outside the numerical oracle.
   `-ftz=true` to whatever the caller passed, at
   `cupy.cuda.compiler` line 667 (`options += ('-ftz=true',)`), after the
   caller's options, and NVRTC honours the last occurrence.
-  The inventory records 16 distinct caller-supplied option tuples, and 185
-  sites whose options are computed at run time, across the 337 compile sites
+  The inventory records 16 distinct caller-supplied option tuples, and 194
+  sites whose options are computed at run time, across the 344 compile sites
   in the shipped package, each listed here with a site that supplies it:
   - options computed at run time, not a literal tuple --
     `gpuwm/ad/gfs_v17/analytical/rrtmgp_ad_fast.py::RrtmgpAnalyticalF32Twin.__init__#0`
-    (cp.RawModule), and 184 other site(s)
+    (cp.RawModule), and 193 other site(s)
   - no caller options --
     `gpuwm/core/attribute_tracking.py::_float64_layer#0`
     (xp.ElementwiseKernel), and 77 other site(s)
@@ -212,7 +212,7 @@ bytes are outside the numerical oracle.
     (xp.RawModule), and 15 other site(s)
   - `-std=c++17` `--ftz=false` --
     `gpuwm/core/chem_plumerise_cache.py::_plume_module#0`
-    (compiler.compile_using_nvrtc), and 8 other site(s)
+    (compiler.compile_using_nvrtc), and 6 other site(s)
   - `--std=c++11` --
     `gpuwm/hydro/module_history.py::ModuleHistory.__init__#0`
     (cp.RawModule), and 4 other site(s)

@@ -1665,7 +1665,7 @@ def render_namelist_input(exp, *, stock: bool = False,
         lines.extend(["&diags",f" solar_diagnostics = {root.run.solar_diagnostics},","/",""])
     text = "\n".join(lines)
     from gpuwm.physics_source_defaults import (
-        CARRIED_RUN_FIELDS, PHYSICS_SELECTOR_VALUES,
+        CARRIED_RUN_FIELDS, PHYSICS_SELECTOR_VALUES, SUITE_RUN_FIELDS,
         with_physics_selector_comment)
     # Use the exact rendered WRF sections so generation selection follows
     # every admitted fork signature, including a factor2 request.
@@ -1757,6 +1757,10 @@ def render_namelist_input(exp, *, stock: bool = False,
         if (any(importer_fills_otherwise(key, value) for value in values)
                 or (key == "gwdo_version" and any(run.gwd_opt == 1 for run in runs))):
             selectors[key] = _run_wide(runs, key)
+    from gpuwm.named_suite import whole_only
+    if any(whole_only(run) for run in runs):
+        selectors.update((key, _run_wide(runs, key)) for key in SUITE_RUN_FIELDS
+                         if key not in stated and any(importer_fills_otherwise(key, getattr(run, key)) for run in runs))
     text = with_physics_selector_comment(text, selectors)
     verify_axis_authored_keys(exp, text, stock=stock)
     return text
@@ -1815,6 +1819,7 @@ ROUTE_SHARED_DOMAIN_KEYS = ("bldt", "diff_6th_opt", "isfflx",
                             "diff_6th_form", "upper_wind_limiter_form",
                             "mp_zero_out", "mp_zero_out_thresh",
                             "mp_zero_out_all", "ruc_irrigation", "ruc_snow", "ruc_hail_melt",
+                            "ruc_version", "land_flux", "land_flux_use_urban_frac",
                             "ruc_qvg_cold_start", "ruc_2m_diagnostic",
                             "thompson_version", "thompson_fork_snow_fall")
 
@@ -1940,6 +1945,10 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     "cellcount_method": "gpuwm/core/lightning.py, the lightning driver",
     "cldtop_adjustment": "gpuwm/core/lightning.py, the lightning driver",
     "do_radar_ref": "gpuwm/core/refl.py, the reflectivity diagnostic",
+    "rad_shade": "gpuwm/core/rad_shade.py, radiation shading hybrid surface coupling",
+    "rad_shade_mode": "gpuwm/core/rad_shade.py, radiation shading hybrid surface coupling",
+    "rad_shade_anvil_hops": "gpuwm/core/rad_shade.py, radiation shading hybrid surface coupling",
+    "rad_shade_terrain": "gpuwm/core/rad_shade.py, radiation shading hybrid surface coupling",
     "rain_mix6_off": "gpuwm/core/dycore.py diff6_exempt_slots, experimental rain filter bypass",
     # The boundary hydrometeor envelope (ARWEN item 10): read when the
     # forecast serves the root's ring, from the bound TOML; WRF has no key
@@ -2211,6 +2220,13 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     "tempo_profile": "gpuwm/core/tempo_profile.py, one named TEMPO configuration (gfs_v17)",
     "tempo_hailhyperaware": "gpuwm/core/tempo.py, TEMPO's hail-aware switch",
     "tempo_rain_snow_limiter": "gpuwm/core/tempo.py, TEMPO's rain/snow limiter",
+    "wet_hail": "gpuwm/core/tempo.py, opt-in wet hail (3M hail + S-band radar)",
+    "wet_hail_refl_mode": "gpuwm/core/wet_hail.py, reflectivity operator mode",
+    "wet_hail_refl_blend": "gpuwm/core/wet_hail.py, legacy/corrected dBZ blend weight",
+    "wet_hail_phys_frac": "gpuwm/core/wet_hail.py, T04 hail physics dt fraction",
+    "wet_hail_physics": "gpuwm/core/wet_hail.py, T04 hail physics enable",
+    "wet_hail_radar": "gpuwm/core/wet_hail.py, S-band radar & hail diagnostic enable",
+    "wet_hail_cloud_riming": "gpuwm/core/wet_hail.py, T04 cloud-water riming opt-in",
     # Noah-MP SNICAR light-absorbing particles (gpuwm's deposition inputs):
     "snicar_lap_opt": "gpuwm/core/noahmp_runtime.py, the SNICAR snow albedo",
     "snicar_lap_series": "gpuwm/core/snow_papers.py, the deposition series",
@@ -2225,6 +2241,7 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     "tc_horizontal_length_m": "gpuwm/core/dycore.py, the TC horizontal mixing length",
     # The experimental physics options (no WRF key; docs/physics-options.md):
     "pbl3d_opt": "gpuwm/core/pbl3d.py, the 3-D turbulence terms before each MYNN call",
+    "winter_pbl": "gpuwm/core/winter_pbl.py, opt-in post-MYNN stable-winter cure & diagnostics",
     "cloud_shadow_3d": "gpuwm/core/cloud_shadow3d.py, the shadow stage after each radiation call",
     "p3_wet_ice_refl": "gpuwm/core/p3_wet_ice.py, P3's reflectivity output",
 })

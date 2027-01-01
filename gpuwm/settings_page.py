@@ -32,6 +32,21 @@ _PWP = "3-D PWP ocean (`sf_ocean_physics = 2`): "
 _NOT_EXACT = " `false` is WRF's arithmetic, which `mode = \"exact\"` uses."
 
 SENTENCES = {
+    "wet_hail": "TEMPO (`mp_physics = 900`): `true` adds wet growth and shedding of hail behind TEMPO, with the S-band radar of the same spectra. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental.",
+    "wet_hail_refl_mode": "Reflectivity of the wet hail stage: `nexrad_realistic` (S-band) or `legacy` (TEMPO's own).",
+    "wet_hail_refl_blend": "Weight in `[0, 1]` of the corrected S-band reflectivity against the plain one.",
+    "wet_hail_phys_frac": "Share in `[0, 1]` of the model step the hail step runs over.",
+    "wet_hail_physics": "`true` runs the hail step; `false` keeps the radar alone.",
+    "wet_hail_radar": "`true` forms reflectivity and the largest hail diameter; `false` keeps the hail step alone.",
+    "wet_hail_cloud_riming": "`true` lets cloud water rime on wet hail.",
+    "winter_pbl": "MYNN (`bl_pbl_physics = 5`): `true` adds the winter boundary-layer stage behind MYNN. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental.",
+    "ruc_version": 'RUC land surface: `"wrf_461"` (WRF 4.6.1) or `"ruc_8c9f1a8"` (NOAA-GSL/RUCLSM `8c9f1a8`).',
+    "land_flux": "RUC (`sf_surface_physics = 3`, 9 soil levels): `true` refines the surface fluxes after the land surface. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental.",
+    "land_flux_use_urban_frac": "`true` takes the urban fraction from the static fields (`frc_urb2d`); `false` takes 0.85 on urban cells.",
+    "rad_shade": "RRTMG (`ra_sw_physics = 4`): `true` adds the shadows of anvils and terrain to the surface radiation; the heating of the air is unchanged. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental.",
+    "rad_shade_mode": "`hybrid`: the shadows act on RRTMG's surface fluxes.",
+    "rad_shade_anvil_hops": "Cells toward the sun whose anvils shade a column, `0` to `16`; `0` leaves anvils out.",
+    "rad_shade_terrain": "`true` adds slope, sky view and horizon shadows over 32 cells (with `slope_rad = 0` and `topo_shading = 0`).",
     "enable_severe_diagnostics": "`true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, their maxima and the lowest and highest sea-level pressure since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)).",
     "severe_diagnostics_start_minutes": "Minutes after a cold start before the maxima of `enable_severe_diagnostics` begin to count, so that the start-up shock is not in them.",
     "open_x": "`true` opens the west and east edges of an idealised run; `false` joins them.",

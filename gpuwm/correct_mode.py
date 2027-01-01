@@ -670,8 +670,8 @@ KEY_SCOPE: Mapping[str, tuple[str, tuple[int, ...]]] = {
 #: the correction.  A finding whose carrier runs there is listed as
 #: uncorrected, never as applied.
 KEY_UNREAD: Mapping[str, tuple[str, tuple[str, ...]]] = {
-    "mynn_boulac_down_sign": ("bl_mynn_version", ("wrf_471", "wrf_480")),
-    "mynn_fill_heat_once": ("bl_mynn_version", ("wrf_471", "wrf_480")),
+    "mynn_boulac_down_sign": ("bl_mynn_version", ("wrf_471", "wrf_480", "mynn_v611")),
+    "mynn_fill_heat_once": ("bl_mynn_version", ("wrf_471", "wrf_480", "mynn_v611")),
 }
 
 

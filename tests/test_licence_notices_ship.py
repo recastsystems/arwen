@@ -454,6 +454,7 @@ _NOT_FDLIBM = {
     # TEMF delegates atan to CORE-MATH glibc_atanf; log10/atan2 call CUDA's
     # binary64 libm and round once. No reduction is copied in temf.cu.
     "temf.cu": ("temf_atan", "temf_atan2", "temf_log10"),
+    "mynn_v611.cu": ("mynn_atan", "mynn_log10", "mynn_tanh"),    # CUDA's atanf, __log10f and tanhf by another name
     # Terrain drag (development branch): CUDA's double atan2 rounded once
     # to float, standing for glibc 2.43's correctly rounded atan2f
     # (CORE-MATH); no FDLIBM reduction is transcribed.

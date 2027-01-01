@@ -137,7 +137,7 @@ include docs/nextgen-products.md docs/ocean/README.md
 include docs/PRODUCTION-STABILITY-RECOVERY.md
 include docs/SNOW-PAPERS.md docs/analysis-bundle-wrf.md docs/background-contract.md
 include docs/cumulus-bmj.md docs/cumulus-cu6.md docs/cumulus-cu99.md docs/cumulus-osas.md
-include docs/dev/GUI-API.md docs/dynamics-options.md docs/hunt.md docs/intermediate-format.md
+include docs/dev/GUI-API.md docs/dynamics-options.md docs/hrrr-next.md docs/hunt.md docs/intermediate-format.md
 include docs/les/ATTEMPT1-EXPECTATIONS.md docs/les/ATTEMPT1-INGEST-FINDING.md docs/microphysics-retiming.md
 include docs/native-mapped-source-authoring.md docs/obs-goes-cwp-operator-spec.md docs/physics/pxsfclay.md
 include docs/rrtmg-controls-proof.md docs/shallow-wrf471.md docs/solar-products.md docs/storm-nests.md

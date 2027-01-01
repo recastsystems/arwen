@@ -1641,8 +1641,8 @@ extern "C" __global__ void tempo_arwen_exner_f32(
 _ARWEN_ALIAS_RE = re.compile(r"\bW\.(" + "|".join(_PHASE_CD_ALIASES) + r")\b")
 
 
-def kernel_source(directory: Path, snow_moments: str = "upstream") -> str:
-    """The expanded source of this module's kernels from TEMPO's headers in ``directory``."""
+def kernel_source(directory: Path, snow_moments: str = "upstream", quick: bool = False) -> str:
+    """The expanded source of this module's kernels from TEMPO's headers in ``directory``; ``quick``: :func:`_quick_source`."""
     directory = Path(directory)
     directory = directory.resolve()
     seen: set[Path] = set()
@@ -1740,23 +1740,78 @@ def kernel_source(directory: Path, snow_moments: str = "upstream") -> str:
         return _tr._QUOTED_INCLUDE.sub(one, source)
 
     from gpuwm.core.pass_bound import bounded
-    return bounded(expand(_ARWEN_KERNEL_MAIN, directory))
+    text = expand(_ARWEN_KERNEL_MAIN, directory)
+    return bounded(_quick_source(text) if quick else text)
+
+
+#: The two column kernels of a step without radar and with explicit sedimentation; quick modules carry them beside the
+#: general ones.
+_QUICK_KERNELS = ("tempo_arwen_columns_quick_dev", "tempo_arwen_columns_cloud_quick_dev")
+
+
+def _quick_source(text: str) -> str:
+    """This module's text for a domain of the hrrr_next suite.
+
+    The main column routine becomes a template whose ``true`` form holds neither the semi-Lagrangian sedimentation nor the
+    reflectivity (code such a step never enters), both column kernels are repeated in that form, and the test that sends a
+    dry column past the microphysics divides exactly, whatever the module's options."""
+    def once(old, new, where=None):
+        nonlocal text
+        lo, hi = where or (0, len(text))
+        if text.count(old, lo, hi) != 1:
+            raise RuntimeError(f"ArWen+ TEMPO: quick form: {old[:60]!r} stands {text.count(old, lo, hi)} times, expected 1")
+        at = text.index(old, lo, hi)
+        text = text[:at] + new + text[at + len(old):]
+
+    once("        float sati = qv_k / qvsi_k;\n        float ssati = sati - 1.0f;\n",
+         "        float sati = __fdiv_rn(qv_k, qvsi_k);\n        float ssati = __fsub_rn(sati, 1.0f);\n")
+    signature = "TEMPO_HDN inline void tempo_main_column("
+    once(signature, "template <bool EXPLICIT_NO_RADAR = false>\n" + signature)
+    start = text.index(signature)
+    end = start + _function_length(text[start:])
+    body = text[start:end]
+    for flag in ("C.semi_sedi_flag", "C.semi_sedi_flag >= 2", "C.refl10cm_flag"):
+        if f"if ({flag}) {{" not in body:
+            raise RuntimeError(f"ArWen+ TEMPO: quick form: the main column no longer asks {flag}")
+        body = body.replace(f"if ({flag}) {{", f"if (!EXPLICIT_NO_RADAR && {flag}) {{")
+    text = text[:start] + body + text[end:]
+    general = (("tempo_arwen_columns_perm_dev", "tempo_main_column(P,", "tempo_main_column<true>(P,"),
+               ("tempo_arwen_columns_cloud_dev", "tempo_main_column_cloud<false>(P,", "tempo_main_column_cloud<true>(P,"))
+    for (name, call, quick_call), quick_name in zip(general, _QUICK_KERNELS):
+        at = text.index(f"void {name}(")
+        lo = text.rindex('extern "C"', 0, at)
+        kernel = text[lo:lo + _function_length(text[lo:])]
+        if kernel.count(call) != 1:
+            raise RuntimeError(f"ArWen+ TEMPO: quick form: {name} no longer calls {call!r} once")
+        text += "\n" + kernel.replace(name, quick_name).replace(call, quick_call)
+    return text
+
+
+def _function_length(text: str) -> int:
+    """How long the function is that ``text`` starts with, its closing brace and line end included."""
+    at = text.index("{", text.index(")"))
+    depth = 0
+    for at in range(at, len(text)):
+        depth += (text[at] == "{") - (text[at] == "}")
+        if not depth:
+            return at + 2
+    raise RuntimeError("ArWen+ TEMPO: a function without an end")
 
 
 _ARWEN_MOD_CACHE: dict[tuple, cp.RawModule] = {}
 
 
-def _compile(directory: Path, nz_max: int, snow_moments: str = "upstream") -> cp.RawModule:
-    key = (int(cp.cuda.Device().id), str(directory.resolve()), int(nz_max), snow_moments)
+def _compile(directory: Path, nz_max: int, snow_moments: str = "upstream", quick: bool = False) -> cp.RawModule:
+    key = (int(cp.cuda.Device().id), str(directory.resolve()), int(nz_max), snow_moments, quick)
     mod = _ARWEN_MOD_CACHE.get(key)
     if mod is None:
-        source = kernel_source(directory, snow_moments)
+        source = kernel_source(directory, snow_moments, quick)
         options = ("-std=c++17", f"-I{directory.resolve()}", f"-DTEMPO_NZ_MAX={int(nz_max)}", "-DTEMPO_GEN=325",
-                   "-DTEMPO_FAST_FLOAT=1", "-DTEMPO_DEFER_ZERO=1")
+                   "-DTEMPO_FAST_FLOAT=1", "-DTEMPO_DEFER_ZERO=1", *(("--use_fast_math",) if quick else ()))
         mod = cp.RawModule(code=source, options=options)
         mod.compile()
         from gpuwm.certify.kernel_manifest import record_module
-        record_module("gpuwm.core.arwen_plus_tempo:main", source=source, options=options, module=mod)
+        record_module("gpuwm.core.arwen_plus_tempo:" + ("quick" if quick else "main"), source=source, options=options, module=mod)
         _ARWEN_MOD_CACHE[key] = mod
     return mod
 
@@ -1784,16 +1839,28 @@ def _tiles_that_fit(room, col_bytes, work_bytes) -> int:
     return max(0, fit)
 
 
+def _suite_work_bytes() -> int:
+    """The same for ``hrrr_next``, by the memory this process can have, which is what the check prices it by."""
+    from gpuwm.core.arwen_plus import tempo_work_cap
+    pool = cp.get_default_memory_pool()
+    room = cp.cuda.runtime.memGetInfo()[0] + pool.total_bytes()
+    limit = pool.get_limit()
+    return tempo_work_cap(min(room, limit) if limit else room)
+
+
 class ArwenPlusTempoRuntime(_tr.TempoRuntime):
     """:class:`gpuwm.core.tempo_runtime.TempoRuntime` with this module's step for a warm aerosol-aware call."""
 
-    def __init__(self, *args, **kwargs):
-        kwargs["max_work_bytes"] = _default_work_bytes()
+    def __init__(self, *args, quick=False, **kwargs):
+        asked = quick and not os.environ.get("GPUWM_TEMPO_WORK_BYTES", "").strip()
+        kwargs["max_work_bytes"] = _suite_work_bytes() if asked else _default_work_bytes()
         super().__init__(*args, **kwargs)
+        self.quick = bool(quick)
         if self.version != "v3.2.5" or not self.fast_float or self.mixed:
             self._arwen_ready = False
             return
-        self._arwen_mod = _compile(self._directory, self.nz_max, self.snow_moments)
+        self._arwen_mod = _compile(self._directory, self.nz_max, self.snow_moments, quick)
+        self._ak_quick = tuple(map(self._arwen_mod.get_function, _QUICK_KERNELS)) if quick else None
         self._ak_sizes = self._arwen_mod.get_function("tempo_arwen_sizes")
         self._ak_classify = self._arwen_mod.get_function("tempo_arwen_classify_dry2")
         self._ak_prefix = self._arwen_mod.get_function("tempo_arwen_prefix2")
@@ -1815,7 +1882,7 @@ class ArwenPlusTempoRuntime(_tr.TempoRuntime):
         per_col = self.arwen_work_bytes + self.arwen_col_bytes
         raw_batch = max(32, int(self._max_work_bytes // per_col))
         self.arwen_batch = (raw_batch // 32) * 32
-        self.arwen_tpb = 128
+        self.arwen_tpb = 64 if quick else 128
 
         # The column order and the surface rows, kept from step to step.
         self._ag_ncol = 0
@@ -1942,9 +2009,9 @@ class ArwenPlusTempoRuntime(_tr.TempoRuntime):
              transient_block=None):
         if not self._can_use_arwen_fast(fields, cfg, exner, eff_out, skip_coldiag):
             # The run's first call seeds the scheme's number concentrations and is the ordinary runtime's, in
-            # batches of at most 1 GiB of the block the warm steps borrow.
+            # batches of at most 1 GiB: of the block the warm steps borrow, or of an arena that is given back.
             scope = nullcontext()
-            if self.first_call and transient_block is not None and self._arwen_ready:
+            if self.first_call and self._arwen_ready and (transient_block is not None or self.quick):
                 columns = min(self.arwen_batch, int(np.prod(fields["p"].shape[1:])) + 32)
                 scope = self._cold_columns(transient_block, columns * (self.arwen_col_bytes + self.arwen_work_bytes))
             with scope:
@@ -1959,6 +2026,8 @@ class ArwenPlusTempoRuntime(_tr.TempoRuntime):
         self._ensure_grid_bufs(ny, nx)
         effc, effi, effs = eff_out
         null_ptr = np.uint64(0)
+        effc, effi, effs = (out if asked else null_ptr for out, asked in (
+            (effc, cfg.re_cloud), (effi, cfg.re_ice), (effs, cfg.re_snow)))
         refl_arg = refl_out if refl_out is not None else null_ptr
         emis_arg = surface_emission if surface_emission is not None else null_ptr
         # The surface emission is added once: in pack, before the column physics (surface_emission_before, the HRRR
@@ -2051,6 +2120,8 @@ class ArwenPlusTempoRuntime(_tr.TempoRuntime):
                      self._ag_meta, self._ag_perm, cols_buf, work_buf)
                     if use_cloud_fast else col_args
                 )
+                if self._ak_quick and int(cfg.semi_sedi) == 0 and not cfg.refl10cm:
+                    (precip_k, cloud_k), cloud_args = self._ak_quick, col_args
                 # The two kinds sit in separate tiles, so the cloudy kernel runs beside the other on its own stream.
                 self._ev_pack_done.record(cur_stream)
                 self._cloud_stream.wait_event(self._ev_pack_done)

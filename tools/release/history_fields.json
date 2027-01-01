@@ -1,5 +1,5 @@
 {
- "version": "3.1.4",
+ "version": "3.1.5",
  "case": "gpuwm domain --point 35.4,-97.6 --source gfs --root-dx 3 --hours 1 --history-interval 1800",
  "fields": {
   "plain": {

@@ -2164,6 +2164,8 @@ def mynn_bl_driver_cuda(
     mynn_boulac_down_sign: bool = False,
     mynn_column_mass: bool = False,
     mynn_fill_heat_once: bool = False,
+    bl_mynn_mixaerosols: int = 0,
+    bl_mynn_mixnumcon: int = 0,
     _staged_checks=None,
     _publish: _MynnOutputs | None = None,
 ) -> dict[str, cp.ndarray]:
@@ -2217,6 +2219,25 @@ def mynn_bl_driver_cuda(
         # would run without them while its run claims them.
         raise ValueError("mynn_fixes_v61 requires bl_mynn_version='wrf_461', "
                          f"got {bl_mynn_version!r}")
+    if bl_mynn_version == "mynn_v611":
+        if mix_chem is not False:
+            raise ValueError("MYNN-EDMF v6.1.1 chemistry mixing is not admitted")
+        from gpuwm.core.mynn_v611_gpu import driver as driver_v611
+        return driver_v611(
+            values, initflag=initflag, delt=delt, scratch=scratch,
+            closure=closure, restart=restart, cycling=cycling,
+            bl_mynn_cloudpdf=bl_mynn_cloudpdf, bl_mynn_mixlength=bl_mynn_mixlength,
+            bl_mynn_edmf=bl_mynn_edmf, bl_mynn_edmf_mom=bl_mynn_edmf_mom,
+            bl_mynn_edmf_tke=bl_mynn_edmf_tke, bl_mynn_mixscalars=bl_mynn_mixscalars,
+            bl_mynn_mixaerosols=bl_mynn_mixaerosols,
+            bl_mynn_mixnumcon=bl_mynn_mixnumcon,
+            bl_mynn_cloudmix=bl_mynn_cloudmix, bl_mynn_mixqt=bl_mynn_mixqt,
+            bl_mynn_output=bl_mynn_output, bl_mynn_tkeadvect=bl_mynn_tkeadvect,
+            tke_budget=tke_budget, spp_pbl=spp_pbl, flag_qc=flag_qc, flag_qi=flag_qi,
+            flag_qs=flag_qs, flag_qnc=flag_qnc, flag_qni=flag_qni,
+            flag_qnwfa=flag_qnwfa, flag_qnifa=flag_qnifa, flag_qnbca=flag_qnbca,
+            flag_ozone=flag_ozone,
+        )
     if bl_mynn_version == "wrf_480":
         if mix_chem is not False:
             raise ValueError("WRF 4.8.0 MYNN chemistry mixing is not admitted")

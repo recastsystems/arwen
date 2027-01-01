@@ -143,6 +143,16 @@ def refuse_gfs_v17_words(cfg, where="the regional adjoint", *, allow_covered_gfs
             raise RefusedOption(f"{word}={value!r} is not supported by {where}: {what} has no adjoint")
 
 
+def refuse_hrrr_next_stages(cfg, where="the regional adjoint") -> None:
+    """THE BREAKAGE THIS PREVENTS: a stage of the hrrr_next suite runs behind schemes the adjoint holds, in a kernel it does
+    not, so the door would run a whole forward first and stop on that kernel."""
+    from gpuwm.named_suite import MODULE_SWITCHES
+    on = [name for name in MODULE_SWITCHES if getattr(cfg, name, False) is True]
+    if on:
+        raise RefusedOption(f"{', '.join(on)} (physics_suite = \"hrrr_next\") is not supported by {where}: these stages have "
+                            "no adjoint (supported: False)")
+
+
 def refuse_horizontal_orders(cfg, where="the regional adjoint") -> None:
     """Refuse a horizontal advection order other than 5 for momentum or for scalars, theta and w.
 
@@ -179,6 +189,7 @@ def check_config(cfg) -> None:
                 f"(supported: {', '.join(repr(a) for a in allowed)}: {what})" + (f": {why}" if why else ""))
     refuse_horizontal_orders(cfg)
     refuse_gfs_v17_words(cfg)
+    refuse_hrrr_next_stages(cfg)
     if getattr(cfg, "cloud_shadow_3d", 0):
         raise RefusedOption(
             "cloud_shadow_3d=1 is not supported by the regional adjoint: its step would differentiate the "

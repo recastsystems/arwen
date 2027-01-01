@@ -13,6 +13,8 @@ from test_card_in_every_key import ROOT, _name, _of_one_card, _sources
 GOES_ANOTHER_WAY = {
     ("gpuwm/core/microphysics.py", "_RING_TABLES"): "weak: it goes with the slab's state",
     ("gpuwm/core/scalar_pack.py", "_OCC"): "weak: it goes with the slab's state",
+    ("gpuwm/core/winter_pbl.py", "_DIAG_CACHE"): "weak: it goes with the slab's state",
+    ("gpuwm/core/winter_pbl.py", "_DX_CACHE"): "weak: it goes with the slab's state",
     ("gpuwm/core/thompson_f32.py", "_F32_TABLES"): "made with the card's shared allocator",
     ("gpuwm/core/g3.py", "_SLOT_COUNT"): "a module and an integer",
     ("gpuwm/core/noahmp_slab_libm.py", "_SPLIT_SLOT_KERNELS"): "a function",

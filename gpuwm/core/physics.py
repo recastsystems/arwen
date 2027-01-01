@@ -2678,6 +2678,8 @@ class PhysicsDriver:
     #: :class:`gpuwm.core.cloud_shadow3d.CloudShadow3D` under
     #: ``cloud_shadow_3d = 1``; ``None`` leaves every radiation call as is.
     cloud_shadow3d: object | None = None
+    #: :class:`gpuwm.core.rad_shade.RadShadeCoupler` under ``rad_shade = True``.
+    rad_shade: object | None = None
     #: :class:`gpuwm.core.terrain_drag.TerrainDrag` when this domain runs
     #: WRF's topo_wind or gwd_opt (initialize_physics attaches it); ``None``
     #: keeps every other domain's PBL call untouched.
@@ -2763,6 +2765,7 @@ class PhysicsDriver:
         # The slanted-sun shadow stage (cloud_shadow_3d = 1); holds geography
         # only, attached by initialize_physics (restart: rebuilt).
         self.cloud_shadow3d = None
+        self.rad_shade = None
         # WRF's topo_wind / gwd_opt; initialize_physics attaches it where
         # either is on (restart: rebuilt from the prepared statics).
         self.terrain_drag = None
@@ -3677,6 +3680,12 @@ class PhysicsDriver:
             # Before anything below stores a surface flux, so the swint fit,
             # the slope stage and the land read the moved shadow.
             result = self.cloud_shadow3d.after_radiation(
+                result, atmosphere=atmosphere, fields=radiation_fields,
+                state=state, cfg=cfg,
+                itimestep=domain_itimestep(state, cfg.dt))
+        if self.rad_shade is not None:
+            # Anvil and terrain shadows on the surface fluxes; the heating of the air stays RRTMG's.
+            result = self.rad_shade.after_radiation(
                 result, atmosphere=atmosphere, fields=radiation_fields,
                 state=state, cfg=cfg,
                 itimestep=domain_itimestep(state, cfg.dt))
@@ -4688,7 +4697,7 @@ class PhysicsDriver:
             # enters MYNN_SEAICE_WRAPPER unconditionally under that switch,
             # even when this particular slab has no active ice cells.
             fractional_ruc = self.mynn_sfclay_sea_result is not None
-            if cfg.mynn_sfclay_variant == "mynnsfc_b66187f":
+            if cfg.mynn_sfclay_variant in ("mynnsfc_b66187f", "mynnsfc_v610"):
                 self._run_mynnsfc_b66187f(
                     atmosphere, cfg, itimestep=itimestep,
                     ice_params=ice_params, ice_component=ice_component,
@@ -5934,26 +5943,55 @@ class PhysicsDriver:
         f["rainbl"] += self._pending_rainbl
         if cfg.sf_surf_irr_scheme == 2:
             self.apply_irrigation(cfg, self._surface_accumulation_seconds(cfg))
-        from gpuwm.core.ruc_gpu import surface_workspace
-        with surface_workspace(self.state, cfg, f["tsk"].size, len(self.ruc_params.zs)):
-            self.last_ruc_census = ruc_lsm_step(
+        if getattr(cfg, "ruc_version", "wrf_461") == "ruc_8c9f1a8":
+            from gpuwm.core.ruc_8c9f1a8_gpu import ruc_8c9f1a8_step
+            from gpuwm.core.land_flux import apply_to_arwen_state, parse_bool_switch
+            after_land = None
+            if parse_bool_switch(getattr(cfg, "land_flux", False), "land_flux"):
+                def after_land(live):
+                    apply_to_arwen_state(
+                        self.state, cfg, atmosphere, f, dt=float(self.bldt_seconds),
+                        precipitation=SurfacePrecipitationForcing.from_fields(f), ruc_params=self.ruc_params, live=live)
+            self.last_ruc_census = ruc_8c9f1a8_step(
                 f, atmosphere, params=self.ruc_params,
                 precipitation=SurfacePrecipitationForcing.from_fields(f),
                 dt=self.bldt_seconds, itimestep=itimestep,
                 mosaic_lu=cfg.mosaic_lu, mosaic_soil=cfg.mosaic_soil,
-                lakemodel=cfg.sf_lake_physics,
-                ruc_irrigation=cfg.ruc_irrigation,
-                ruc_soilprop=cfg.ruc_soilprop,
-                ruc_qvg_cold_start=cfg.ruc_qvg_cold_start,
-                ruc_2m_diagnostic=cfg.ruc_2m_diagnostic,
-                ruc_snow=cfg.ruc_snow,
-                ruc_snow_closure=cfg.ruc_snow_closure,
-                ruc_hail_melt=cfg.ruc_hail_melt, mp_physics=self.mp_physics,
-                flag_sm_adj=cfg.flag_sm_adj, spp_lsm=cfg.spp_lsm,
+                lakemodel=cfg.sf_lake_physics, spp_lsm=cfg.spp_lsm,
                 alb_sol=int(getattr(cfg, "alb_sol", 0)),
-                pattern_spp_lsm=(self.spp_patterns.get("lsm")
-                                 if cfg.spp_lsm else None),
-                field_sf=f.get("field_sf"))
+                pattern_spp_lsm=(self.spp_patterns.get("lsm") if cfg.spp_lsm else None),
+                field_sf=f.get("field_sf"), after_land=after_land, state=self.state)
+        else:
+            from gpuwm.core.ruc_gpu import surface_workspace
+            with surface_workspace(self.state, cfg, f["tsk"].size, len(self.ruc_params.zs)):
+                self.last_ruc_census = ruc_lsm_step(
+                    f, atmosphere, params=self.ruc_params,
+                    precipitation=SurfacePrecipitationForcing.from_fields(f),
+                    dt=self.bldt_seconds, itimestep=itimestep,
+                    mosaic_lu=cfg.mosaic_lu, mosaic_soil=cfg.mosaic_soil,
+                    lakemodel=cfg.sf_lake_physics,
+                    ruc_irrigation=cfg.ruc_irrigation,
+                    ruc_soilprop=cfg.ruc_soilprop,
+                    ruc_qvg_cold_start=cfg.ruc_qvg_cold_start,
+                    ruc_2m_diagnostic=cfg.ruc_2m_diagnostic,
+                    ruc_snow=cfg.ruc_snow,
+                    ruc_snow_closure=cfg.ruc_snow_closure,
+                    ruc_hail_melt=cfg.ruc_hail_melt, mp_physics=self.mp_physics,
+                    flag_sm_adj=cfg.flag_sm_adj, spp_lsm=cfg.spp_lsm,
+                    alb_sol=int(getattr(cfg, "alb_sol", 0)),
+                    pattern_spp_lsm=(self.spp_patterns.get("lsm")
+                                     if cfg.spp_lsm else None),
+                    field_sf=f.get("field_sf"))
+        from gpuwm.core.land_flux import parse_bool_switch as _lsm_bool
+        if (getattr(cfg, "ruc_version", "wrf_461") != "ruc_8c9f1a8"      # there it runs inside the step, right after the land
+                and _lsm_bool(getattr(cfg, "land_flux", False), "land_flux")):
+            from gpuwm.core import land_flux as _lsm_ng
+            _lsm_ng.apply_to_arwen_state(
+                self.state, cfg, atmosphere, f,
+                dt=float(self.bldt_seconds),
+                precipitation=SurfacePrecipitationForcing.from_fields(f),
+                ruc_params=self.ruc_params,
+            )
         f["rainbl"][...] = 0.0
         self._pending_rainbl[...] = 0.0
         SurfacePrecipitationForcing.from_fields(f).clear()
@@ -6489,7 +6527,10 @@ class PhysicsDriver:
             bl_mynn_edmf=cfg.bl_mynn_edmf,
             bl_mynn_edmf_mom=cfg.bl_mynn_edmf_mom,
             bl_mynn_edmf_tke=cfg.bl_mynn_edmf_tke,
-            bl_mynn_mixscalars=mynn_mixscalars_driver_value(cfg),
+            # MYNN-EDMF 6.1.1 has a switch of its own for each family of numbers: it gets the three as the run set them. The
+            # one-switch value would also mix the droplet and ice numbers of a run that asks for the aerosols alone.
+            bl_mynn_mixscalars=(int(cfg.bl_mynn_mixscalars) if cfg.bl_mynn_version == "mynn_v611"
+                                else mynn_mixscalars_driver_value(cfg)),
             bl_mynn_cloudmix=cfg.bl_mynn_cloudmix,
             bl_mynn_mixqt=cfg.bl_mynn_mixqt,
             bl_mynn_output=cfg.bl_mynn_output,
@@ -6530,8 +6571,18 @@ class PhysicsDriver:
             **({"bl_mynn_version": cfg.bl_mynn_version,
                 "bl_mynn_gsd41_unsquared_qtke":
                     cfg.bl_mynn_gsd41_unsquared_qtke,
-                "bl_mynn_cloud_tendency_form": cfg.bl_mynn_cloud_tendency_form}
+                "bl_mynn_cloud_tendency_form": cfg.bl_mynn_cloud_tendency_form,
+                **({"bl_mynn_mixaerosols": cfg.bl_mynn_mixaerosols,
+                    "bl_mynn_mixnumcon": cfg.bl_mynn_mixnumcon,
+                    "rthraten_field": getattr(self, "rthraten", None)}
+                   if cfg.bl_mynn_version == "mynn_v611" else {})}
                if cfg.bl_mynn_version != "wrf_461" else {}))
+        if bool(getattr(cfg, "winter_pbl", False)):
+            from gpuwm.core import winter_pbl as _pbl_ng
+            _pbl_ng.apply_to_arwen_state(
+                self.state, cfg, atmosphere, f, out,
+                dt=float(self.bldt_seconds), dx_m=self.cell_spacing(cfg),
+            )
         if self.wind_farm is not None:
             self.wind_farm.apply_mynn(atmosphere, f, out, step_seconds=self.bldt_seconds)
         self.pbl_tendencies = self._couple_pbl_slot(
@@ -9968,6 +10019,10 @@ def initialize_physics(
             from gpuwm.core.mynn480_gpu import diagnostic_shapes as diagnostic_shapes_480
             for name, dims in diagnostic_shapes_480(cfg).items():
                 f[name] = cp.zeros(dims, dtype=DTYPE)
+        if cfg.bl_mynn_version == "mynn_v611":
+            from gpuwm.core.mynn_v611_gpu import diagnostic_shapes as diagnostic_shapes_v611
+            for name, dims in diagnostic_shapes_v611(cfg).items():
+                f[name] = cp.zeros(dims, dtype=DTYPE)
         if cfg.bl_mynn_tkeadvect:
             # The physics slot and dycore share one cross-step carrier.
             f["qke_adv"] = state.qke_adv
@@ -10631,6 +10686,27 @@ def initialize_physics(
                                 is not None else radiation_latitude),
                       longitude=(noahmp_longitude if noahmp_longitude
                                  is not None else radiation_longitude))
+    elif (
+        int(getattr(cfg, "sf_surface_physics", 0)) == 3
+        and getattr(cfg, "land_flux", False)
+        and getattr(cfg, "land_flux_use_urban_frac", False)
+    ):
+        from gpuwm.core.land_flux import parse_bool_switch as _lsm_u_pb
+        if _lsm_u_pb(getattr(cfg, "land_flux", False), "land_flux") and _lsm_u_pb(
+            getattr(cfg, "land_flux_use_urban_frac", False), "land_flux_use_urban_frac"
+        ):
+            if frc_urb2d is None and terrain_drag_static is not None:
+                frc_urb2d = terrain_drag_static.get("FRC_URB2D")
+            if frc_urb2d is None:
+                raise ValueError(
+                    "land_flux_use_urban_frac=True requires frc_urb2d (explicit or "
+                    "terrain_drag_static['FRC_URB2D']); refusing silent fallback to 0.85"
+                )
+            f["frc_urb2d"] = cp.ascontiguousarray(cp.broadcast_to(cp.asarray(frc_urb2d, dtype=DTYPE), shape))
+        elif frc_urb2d is not None:
+            raise ValueError(
+                "frc_urb2d was supplied but sf_urban_physics=0: no urban model "
+                "reads it, so the caller's urban fraction would be dropped")
     elif frc_urb2d is not None:
         raise ValueError(
             "frc_urb2d was supplied but sf_urban_physics=0: no urban model "
@@ -10660,6 +10736,13 @@ def initialize_physics(
     if getattr(cfg, "cloud_shadow_3d", 0):
         from gpuwm.core.cloud_shadow3d import attach as attach_cloud_shadow3d
         attach_cloud_shadow3d(
+            driver, cfg, shape=shape, latitude=radiation_latitude,
+            longitude=radiation_longitude, start_time=radiation_start_time)
+    from gpuwm.named_suite import refuse_exact_numerics
+    refuse_exact_numerics(cfg)
+    if getattr(cfg, "rad_shade", False):
+        from gpuwm.core.rad_shade import attach as attach_rad_shade
+        attach_rad_shade(
             driver, cfg, shape=shape, latitude=radiation_latitude,
             longitude=radiation_longitude, start_time=radiation_start_time)
     if int(getattr(cfg, "grav_settling", 0) or 0):

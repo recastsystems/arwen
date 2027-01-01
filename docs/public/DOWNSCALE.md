@@ -929,11 +929,20 @@ A child takes these settings over from its parent, on its fixed grid:
 A child that is stopped and continued goes on with all of them. The sea also
 changes in a child in tiles or over several cards. A child over several cards
 writes none of these files and says so in one line. The child of a
-parent on the adaptive clock runs a fixed step of its own, 5 s for each km.
-A child file with `use_adaptive_time_step = true` runs the adaptive clock of
-`gpuwm run`, following or not: its step lands on its own history files and
+parent on the adaptive clock runs a fixed step of its own, 5 s for each km,
+unless the notes of its physics suite name the adaptive clock as the default;
+the run's first lines say which it takes, and `--clock fixed` asks for one step.
+`--clock adaptive` gives a `--point` or `--follow` child the adaptive clock of
+`gpuwm run` instead, whichever clock the parent ran, with the settings
+`gpuwm domain` writes at the child's spacing: it starts at 5 s for each km and
+may grow to 12 s for each km at 4 km and finer, with implicit vertical
+advection, and to 8 s on a coarser child. In a child file
+`use_adaptive_time_step = true` does the same with the bounds the file names.
+Following or not, the step lands on the child's own history files and
 checkpoints and on every frame of the parent, and a move or a stop carries the
-clock on.
+clock on. Over steep ground in a strong wind the terrain clock holds the step
+shorter, as it does for a main domain: it reads the child's ground and the
+parent's winds in every history file the child uses.
 
 ### Continuing a stopped child
 
@@ -1212,6 +1221,7 @@ Every option of `gpuwm downscale` is used by a chain or refused by name before a
 | `--parent-strip FILE`, `--until-strip-end` | refused: a strip holds the edges of one still box |
 | `--child-strip`, `--strip-point` and the other `--strip-` options | refused: a moving parent writes no still strip |
 | `--warm-from`, `--warm-shift`, `--warm-strip`, `--restart` | refused: the chain joins its own segments, and `--carry-on` goes on after a stop |
+| `--clock` | for the child that is derived; with `--child-config` the file says it, and the option is refused |
 | all others | for every segment, as for a still child |
 
 ## Experimental storm motion between parent frames

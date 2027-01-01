@@ -938,7 +938,8 @@ def price_child(cfg, options: streaming.StreamingOptions | None, **asked) -> Chi
     """:func:`_price_child`, and the ordinary steps for a nest that only the work array of the fast ones keeps off the card.
 
     THE BREAKAGE THIS PREVENTS: a nest that ran whole yesterday was refused, or went to tiles, for the 30 MiB a joined
-    step holds beside it.  Both steps give the same words, so the run takes the one the card has room for.
+    step holds beside it.  Both steps give the same words, with dry theta to rounding, so the run takes the one the card
+    has room for.
     """
     from gpuwm.core import arwen_plus
     from tilestream import autoplan

@@ -2007,6 +2007,18 @@ CHAINED_UNITS_WITHOUT_A_PER_PLATFORM_ROW = MappingProxyType({
         "CHAINED_TRANSLATION_UNIT_FRAMES retains the widest measured "
         "reading (32 B on sm_89, zero on sm_120); a standalone file "
         "enumeration cannot supply a per-platform composed-unit row.",
+    "named_suite_mynn":
+        "gpuwm/core/mynn_v611_gpu.py puts the engine's math headers before mynn_v611.cu and compiles them with its own "
+        "KERNEL_OPTIONS, so no enumeration of *.cu files reads this unit. Read from the driver for every kernel of the "
+        "unit with NVRTC 13.4.92, 2026-12-30: 2336 B on an RTX 4090 (sm_89) and 2104 B on an RTX 5090 (sm_120), the widest.",
+    "named_suite_land":
+        "gpuwm/core/ruc_8c9f1a8_gpu.py puts the engine's math headers before ruc_8c9f1a8.cu and compiles them with its own "
+        "KERNEL_OPTIONS, so no enumeration of *.cu files reads this unit. Read from the driver for every kernel of the "
+        "unit with NVRTC 13.4.92, 2026-12-30: 912 B on an RTX 4090 (sm_89) and 560 B on an RTX 5090 (sm_120), the widest.",
+    "named_suite_stages":
+        "gpuwm/core/wet_hail.py, land_flux.py, rad_shade.py and winter_pbl.py each compile their own .cu file with the "
+        "KERNEL_OPTIONS of the module. Read from the driver for every kernel of the four with NVRTC 13.4.92, "
+        "2026-12-30: 8 B in one kernel of rad_shade on an RTX 4090 (sm_89), 0 B in all the others and on an RTX 5090 (sm_120).",
     "gbmpbl_composed": ("gpuwm/core/gbmpbl.py loads gbmpbl.cu with WOOF's own float32 "
                          "math header through the shared no-FTZ route. "
                          "tests/test_gbmpbl_driver_seam.py rechecks its frame "

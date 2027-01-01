@@ -362,6 +362,11 @@ def inventory(root: Path) -> dict:
                                                       for x in constructors)}}
 
 
+#: Unit of the experimental suite hrrr_next -> the module that compiles it (KERNEL_OPTIONS).
+NAMED_SUITE_UNITS = {"wet_hail": "wet_hail", "land_flux": "land_flux", "rad_shade": "rad_shade", "winter_pbl": "winter_pbl",
+                     "mynn_v611": "mynn_v611_gpu", "ruc_8c9f1a8": "ruc_8c9f1a8_gpu"}
+
+
 def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit], dict]:
     """Existing exact-source factories, resolved literals and runtime captures.
 
@@ -411,7 +416,10 @@ def source_units(root: Path, *, captures: Path | None = None) -> tuple[list[Unit
                  # gpuwm.gfs_v17_start._module compile these without the shared preamble, with their own
                  # REAL defines (and, strict, the glibc_flt64.cuh header); composed_units takes both from
                  # the factories themselves, one unit per precision.
-                 "gfs_radiation_inputs", "gfs_v17_start"}
+                 "gfs_radiation_inputs", "gfs_v17_start",
+                 # The stages of the experimental suite hrrr_next, its MYNN and its RUC: whole programs that their own
+                 # modules compile without the shared preamble, whose macros they would redefine.
+                 *NAMED_SUITE_UNITS}
     direct = {"rrtmg_legacy_prep", "rrtmg_legacy_adapter", "rrtmg_mcica_wrf", "ruc_spp"}
     stock = [unit for unit in stock
              if unit.key not in {"kernels:" + name for name in fragments | direct}]
@@ -489,6 +497,8 @@ def composed_units(root: Path) -> list[Unit]:
                          fsbm_source, flags=re.MULTILINE)
     units = [
         Unit("composed:noah_sfcdiags", sfc._source(), ()),
+        *(Unit(f"composed:{name}", (kdir / f"{name}.cu").read_text(encoding="utf-8"), tuple(module(owner).KERNEL_OPTIONS))
+          for name, owner in NAMED_SUITE_UNITS.items()),
         Unit("composed:fast_sbm", fsbm_source, tuple(fsbm.CUDA_OPTIONS)),
         Unit("composed:p3_reflectivity", p3.p3_reflectivity_source(kernel_dir=kdir),
              tuple(p3.DEFAULT_OPTIONS)),

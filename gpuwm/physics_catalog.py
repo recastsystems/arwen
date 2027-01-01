@@ -36,6 +36,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Mapping
+from gpuwm.named_suite import catalog_rows
 from gpuwm.config_authority import read_config_text
 
 TABLE_PATH = Path(__file__).with_name("physics_catalog_v1.json")
@@ -692,6 +693,7 @@ def catalog(*, source: str | None = None) -> dict[str, Any]:
         "scheme_count": sum(len(f["schemes"]) for f in families),
         "suites": suites,
         "presets": presets(),
+        "named_suites": catalog_rows(),
     }
     # THE BREAKAGE: ``is_default`` marks the suite the costs are measured
     # against, and a reader of the JSON took it for what `gpuwm domain` writes.
@@ -2088,6 +2090,9 @@ def _print_human(document: Mapping[str, Any]) -> None:
     print("\nPresets:")
     for row in document["presets"]:
         print(f"  {row['id']:<28} {row['intention']}: {row['why']}")
+    print("\nWhole sets by one name, off unless named (gpuwm domain --physics-suite NAME):")
+    for row in document["named_suites"]:
+        print(f"  {row['id']:<28} {row['words']}")
 
 
 def register_cli(subparsers) -> None:

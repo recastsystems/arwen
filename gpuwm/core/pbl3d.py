@@ -59,9 +59,9 @@ def validate(cfg) -> None:
             "pbl3d_opt=1 adds terms to MYNN's turbulence budget and surface "
             "layer, so it needs bl_pbl_physics=5 and sf_sfclay_physics=5; got "
             f"{cfg.bl_pbl_physics} and {cfg.sf_sfclay_physics}")
-    if cfg.mynn_sfclay_variant == "mynnsfc_b66187f":
+    if cfg.mynn_sfclay_variant in ("mynnsfc_b66187f", "mynnsfc_v610"):
         raise ConfigurationRefused(
-            "pbl3d_opt=1 with mynn_sfclay_variant='mynnsfc_b66187f': that "
+            f"pbl3d_opt=1 with mynn_sfclay_variant={cfg.mynn_sfclay_variant!r}: that "
             "surface layer is a separate kernel without the anisotropic "
             "stability functions, so half of the option would not run; use "
             "'wrf_461' or 'gsl_wrf39'")

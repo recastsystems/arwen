@@ -37,6 +37,7 @@ OF_A_STREAM = (
     ("gpuwm.core.wsm6", "_WSM6_DT_CACHE", 0, 1),
     ("gpuwm.core.rrtmg_legacy_prep", "_XP_TABLES", 1, 2),
     ("gpuwm.core.urban_ucm", "_PTR_CACHE", 0, 1),
+    ("gpuwm.core.ruc_8c9f1a8_gpu", "_STATIC_CACHE", 0, 1),
 )
 
 #: ``(module, table)``.  Every reader looks here at each call and makes what is missing; a recorded graph names what it
@@ -48,6 +49,7 @@ MADE_AGAIN = (
     ("gpuwm.core.mynn471_gpu", "_COPY_TABLES"),
     ("gpuwm.core.urban_ucm", "_STATUS"),
     ("gpuwm.core.urban_ucm", "_MASKS"),
+    ("gpuwm.core.rad_shade", "_GLOBAL_CACHE"),
 )
 
 

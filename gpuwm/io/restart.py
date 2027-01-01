@@ -766,6 +766,7 @@ STATE_INFRA_ATTRS = frozenset({
     # changes a bit.  Without it classify_state_attr refused every streamed
     # buffer's inventory (measured on test host D's RTX 5070 Ti, 2026-09-30).
     "_tile_buffer",
+    "_tile_halo",
     # The resident rank's admitted MYNN workspace width. It affects only
     # column batching and allocation, never forecast or checkpoint bits.
     "_mynn_rank_column_chunk",
@@ -1631,6 +1632,7 @@ DRIVER_REBUILT_ATTRS = frozenset({
     # Where a window's columns lie in the domain (tilestream.sfire.configure_tile): said anew whenever a buffer takes a
     # window, and None for a whole domain.  No step writes it.
     "window_spec",
+    "rad_shade",
     # Rebuilt geometry/kernel; all held undimmed arrays alias fields/*,
     # including the initialized marker used to preserve radiation cadence.
     "eclipse",
@@ -3611,6 +3613,13 @@ def _drop_default_off_run_keys(values: dict) -> None:
     # The TEMPO limiter echoes only when a run named one (absent = "auto").
     if values.get("tempo_rain_snow_limiter", "auto") == "auto":
         values.pop("tempo_rain_snow_limiter", None)
+    if not bool(values.get("wet_hail", False)):
+        for _key in (
+            "wet_hail", "wet_hail_refl_mode",
+            "wet_hail_refl_blend", "wet_hail_phys_frac",
+            "wet_hail_physics", "wet_hail_radar", "wet_hail_cloud_riming",
+        ):
+            values.pop(_key, None)
     # The SA-TKE-EDMF and GFS SAS column arithmetic echo only when named.
     for key in ("satmedmf_precision", "gfs_sas_precision", "gfs_photochem_precision"):
         if values.get(key, "double") == "double":
@@ -3669,6 +3678,10 @@ def _drop_default_off_run_keys(values: dict) -> None:
     if (values.get("cu_physics", 0) != 3
             or values.get("cu_gf_version", "wrf_461") == "wrf_461"):
         values.pop("cu_gf_version", None)
+    from gpuwm.core.rad_shade import parse_bool_switch as _rad_pb
+    if not _rad_pb(values.get("rad_shade", False), "rad_shade"):
+        for _rk in _RAD_SHADE_ABSENT_DEFAULTS:
+            values.pop(_rk, None)
     # gwd_opt = 1's generation and its two WRF 4.8.0 keys (WRF-480 L08):
     # read only under gwd_opt = 1 and inert under "wrf_471", the scheme every
     # header written before they existed ran (the same rule as
@@ -3687,6 +3700,8 @@ def _drop_default_off_run_keys(values: dict) -> None:
     # The upstream MYNN v6.1 fixes: omitted at their default (off).
     if values.get("mynn_fixes_v61", False) is False:
         values.pop("mynn_fixes_v61", None)
+    if not bool(values.get("winter_pbl", False)):
+        values.pop("winter_pbl", None)
     # The MYNN surface-layer generation: wrf_461 is omitted at its default.
     if values.get("mynn_sfclay_variant", "wrf_461") == "wrf_461":
         values.pop("mynn_sfclay_variant", None)
@@ -3710,6 +3725,19 @@ def _drop_default_off_run_keys(values: dict) -> None:
     # The generic RUC irrigation rule: wrf_461 is omitted at its default.
     if values.get("ruc_irrigation", "wrf_461") == "wrf_461":
         values.pop("ruc_irrigation", None)
+    from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+    if values.get("ruc_version", "wrf_461") == "wrf_461":
+        values.pop("ruc_version", None)
+    _rst_lsm_on = _lsm_pb(values.get("land_flux", False), "land_flux")
+    if not _rst_lsm_on:
+        values.pop("land_flux", None)
+        values.pop("land_flux_use_urban_frac", None)
+    else:
+        values["land_flux"] = True
+        if not _lsm_pb(values.get("land_flux_use_urban_frac", False), "land_flux_use_urban_frac"):
+            values.pop("land_flux_use_urban_frac", None)
+        else:
+            values["land_flux_use_urban_frac"] = True
     # The RUC QVG cold start: wrf is omitted at its default.
     if values.get("ruc_qvg_cold_start", "wrf") == "wrf":
         values.pop("ruc_qvg_cold_start", None)
@@ -6396,6 +6424,22 @@ def _require_config_match(stored_config: dict, cfg, path, *, header=None) -> Non
         if key == "tempo_rain_snow_limiter":
             stored = "auto" if stored is absent else stored
             live = "auto" if live is absent else live
+        if key == "wet_hail":
+            stored = False if stored is absent else bool(stored)
+            live = False if live is absent else bool(live)
+        elif key in (
+            "wet_hail_refl_mode", "wet_hail_refl_blend",
+            "wet_hail_phys_frac", "wet_hail_physics", "wet_hail_radar",
+            "wet_hail_cloud_riming",
+        ):
+            _wh_d = {
+                "wet_hail_refl_mode": "nexrad_realistic",
+                "wet_hail_refl_blend": 1.0, "wet_hail_phys_frac": 0.25,
+                "wet_hail_physics": True, "wet_hail_radar": True,
+                "wet_hail_cloud_riming": False,
+            }[key]
+            stored = _wh_d if stored is absent else stored
+            live = _wh_d if live is absent else live
         if key in ("satmedmf_precision", "gfs_sas_precision", "gfs_photochem_precision"):
             stored = "double" if stored is absent else stored
             live = "double" if live is absent else live
@@ -6411,6 +6455,9 @@ def _require_config_match(stored_config: dict, cfg, path, *, header=None) -> Non
         if key == "physics_order":
             stored = "wrf" if stored is absent else stored
             live = "wrf" if live is absent else live
+        if key == "winter_pbl":
+            stored = False if stored is absent else bool(stored)
+            live = False if live is absent else bool(live)
         if key == "tempo_inner_seconds":
             stored = 0.0 if stored is absent else stored
             live = 0.0 if live is absent else live
@@ -6470,6 +6517,23 @@ def _require_config_match(stored_config: dict, cfg, path, *, header=None) -> Non
             default = TOPO_RADIATION_RUN_DEFAULTS[key]
             stored = default if stored is absent else stored
             live = default if live is absent else live
+        if key in _RAD_SHADE_ABSENT_DEFAULTS:
+            from gpuwm.core.rad_shade import (
+                parse_bool_switch as _rad_pb,
+                validate_rad_shade_anvil_hops as _rad_vh,
+                validate_rad_shade_mode as _rad_vm,
+            )
+            stored = _RAD_SHADE_ABSENT_DEFAULTS[key] if stored is absent else stored
+            live = _RAD_SHADE_ABSENT_DEFAULTS[key] if live is absent else live
+            if key in ("rad_shade", "rad_shade_terrain"):
+                stored = _rad_pb(stored, key)
+                live = _rad_pb(live, key)
+            elif key == "rad_shade_anvil_hops":
+                stored = _rad_vh(stored, key)
+                live = _rad_vh(live, key)
+            elif key == "rad_shade_mode":
+                stored = _rad_vm(stored, key)
+                live = _rad_vm(live, key)
         if key == "ra_rrtmg_variant" and stored is absent:
             # Migration rule (2026-07-27 assembly dossier): a v5 header
             # written before the radiation-variant field existed could
@@ -6508,6 +6572,21 @@ def _require_config_match(stored_config: dict, cfg, path, *, header=None) -> Non
             # the controller ON against such a header still refuses below
             # (the flag itself is compared), as does any non-default value.
             continue
+        if key in ("ruc_version", "land_flux", "land_flux_use_urban_frac"):
+            from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+            _s_on = _lsm_pb(stored_config.get("land_flux", False), "land_flux")
+            _l_on = _lsm_pb(live_config.get("land_flux", False), "land_flux")
+            if key == "ruc_version":
+                stored = "wrf_461" if stored is absent else stored
+                live = "wrf_461" if live is absent else live
+            elif key == "land_flux":
+                stored = _s_on
+                live = _l_on
+            elif key == "land_flux_use_urban_frac":
+                if not _s_on and not _l_on:
+                    continue
+                stored = False if stored is absent else _lsm_pb(stored, "land_flux_use_urban_frac")
+                live = False if live is absent else _lsm_pb(live, "land_flux_use_urban_frac")
         if key in ("sst_update", "tmn_update"):
             stored = 0 if stored is absent else stored
             live = 0 if live is absent else live
@@ -6651,6 +6730,10 @@ _ALGORITHM_SELECTORS = {
     "dycore_mixing": ("km_opt", "diff_6th_opt"),
     "upper_damping": ("damp_opt",),
 }
+_RAD_SHADE_ABSENT_DEFAULTS = {
+    "rad_shade": False, "rad_shade_mode": "hybrid",
+    "rad_shade_anvil_hops": 1, "rad_shade_terrain": True,
+}
 
 #: Run-configuration keys whose ABSENCE from a checkpoint header means a
 #: value other than this build's RunConfig default.  configuration_echo
@@ -6679,6 +6762,9 @@ _ALGORITHM_SELECTORS = {
 ECHO_ABSENT_RUN_VALUES = {"nest_accumulation_archive": False,
                           "nest_storm_start": False,
                           "ruc_hail_melt": False,
+                          "ruc_version": "wrf_461",
+                          "land_flux": False,
+                          "land_flux_use_urban_frac": False,
                           "terrain_clock": "measured",
                           "solar_generation": "wrf_461",
                           "ysu_version": "wrf_461",
@@ -6691,6 +6777,13 @@ ECHO_ABSENT_RUN_VALUES = {"nest_accumulation_archive": False,
                           "tempo_version": "v3.0.3",
                           "tempo_hailhyperaware": True,
                           "tempo_rain_snow_limiter": "auto",
+                          "wet_hail": False,
+                          "wet_hail_refl_mode": "nexrad_realistic",
+                          "wet_hail_refl_blend": 1.0,
+                          "wet_hail_phys_frac": 0.25,
+                          "wet_hail_physics": True,
+                          "wet_hail_radar": True,
+                          "wet_hail_cloud_riming": False,
                           "satmedmf_precision": "double",
                           "satmedmf_options": "hr4",
                           "gfs_sas_precision": "double",
@@ -6714,6 +6807,7 @@ ECHO_ABSENT_RUN_VALUES = {"nest_accumulation_archive": False,
                           "diff_opt1_version": "wrf_480",
                           "mu_relax_version": "wrf_480",
                           "nssl_snow_number": "wrf_461",
+                          "winter_pbl": False,
                           # The correct-mode keys (2.9.0): the default is
                           # on, the echo drops off, so a header without
                           # the key ran the exact arithmetic.

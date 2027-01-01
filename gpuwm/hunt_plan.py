@@ -158,10 +158,17 @@ def environment() -> dict:
     return {"GPUWM_COLUMNS": "off", **os.environ, **child_environment(), "PYTHONUNBUFFERED": "1"}
 
 
+BESIDE = re.compile(r"Details: |\.\. ")    # gpuwm go, below its reason: where its log is, how long it waited for a helper
+
+
 def last_sentence(text: str) -> str:
-    """What a program said last, without the lines of its event stream."""
+    """What a program said last, without the lines of its event stream and what it puts below its reason."""
     lines = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("{")]
-    return re.sub(r"^gpuwm \w+: ", "", lines[-1]) if lines else "it said nothing"
+    while len(lines) > 1 and BESIDE.match(lines[-1]):
+        lines.pop()
+    if len(lines) > 1 and lines[-1].startswith("what to do: "):     # the way out alone does not say what is wrong
+        lines[-1] = f"{lines[-2]} {lines[-1]}"
+    return re.sub(r"^(gpuwm \w+|go): ", "", lines[-1]) if lines else "it said nothing"
 
 
 # --- the forecast ------------------------------------------------------------------------------------------------------

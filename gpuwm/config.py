@@ -74,9 +74,26 @@ def validate_surface_radiation_policy(policy: str) -> str:
     return policy
 
 
+#: The switches of the stages the hrrr_next suite adds; one rule reads them all.
+ADDED_STAGE_SWITCHES = ("wet_hail", "wet_hail_physics", "wet_hail_radar", "wet_hail_cloud_riming", "winter_pbl")
+
+
+def read_switch(name: str, value) -> bool:
+    """true, false, .true., .false. (any case), 1 and 0; every other word is refused by name. ``bool("false")`` is True:
+    a module switched off in the file would have run."""
+    if type(value) is bool:
+        return value
+    word = str(value).strip().lower() if type(value) in (int, str) else ""
+    if word in ("true", ".true.", "1", "false", ".false.", "0"):
+        return word in ("true", ".true.", "1")
+    raise ConfigurationRefused(f"{name}={value!r} is neither true nor false (true, false, .true., .false., 1 or 0)")
+
+
 @dataclass(frozen=True)
 class RunConfig:
     def __post_init__(self, whole_nest=None, settled_suite=None, ran_before=0.0):
+        for name in ADDED_STAGE_SWITCHES:
+            object.__setattr__(self, name, read_switch(name, getattr(self, name)))
         own = (self.nx, self.ny)
         # A size changed without a word about the nest belongs to no known nest: () until somebody says it.
         object.__setattr__(self, "whole_nest", (*own, *own) if whole_nest is None else
@@ -110,6 +127,18 @@ class RunConfig:
             object.__setattr__(self, "opt_run", run)
             object.__setattr__(self, "opt_runsrf", 0)
             object.__setattr__(self, "opt_runsub", runsub)
+        from gpuwm.core.rad_shade import (
+            parse_bool_switch as _rad_pb_init,
+            validate_rad_shade_anvil_hops as _rad_vh_init,
+            validate_rad_shade_mode as _rad_vm_init,
+        )
+        try:
+            object.__setattr__(self, "rad_shade", _rad_pb_init(self.rad_shade, "rad_shade"))
+            object.__setattr__(self, "rad_shade_terrain", _rad_pb_init(self.rad_shade_terrain, "rad_shade_terrain"))
+            object.__setattr__(self, "rad_shade_anvil_hops", _rad_vh_init(self.rad_shade_anvil_hops, "rad_shade_anvil_hops"))
+            object.__setattr__(self, "rad_shade_mode", _rad_vm_init(self.rad_shade_mode, "rad_shade_mode"))
+        except ValueError as _exc:
+            raise ConfigurationRefused(str(_exc)) from _exc
         if self.wind_farms:
             if self.wind_farms == "off":
                 object.__setattr__(self, "wind_farm_scheme", "off")
@@ -2720,6 +2749,29 @@ class RunConfig:
     #: blows, WRF's zone, which strict numerics and a strict WRF process run
     #: whatever this says.  A nest is untouched.
     lbc_outflow: str = _config_field(default="model", kw_only=True)
+    #: The stages of the experimental suite hrrr_next (gpuwm/named_suite.py, docs/hrrr-next.md) and the RUC land surface it
+    #: runs on, each off here: a run that names none of them has the settings, the header and the bytes it had before.
+    #: Keyword-only, appended last.  Wet hail: melting and wet growth of hail behind TEMPO, and a radar operator that sees it.
+    wet_hail: bool = _config_field(default=False, kw_only=True)
+    wet_hail_refl_mode: str = _config_field(default="nexrad_realistic", kw_only=True)
+    wet_hail_refl_blend: float = _config_field(default=1.0, kw_only=True)
+    wet_hail_phys_frac: float = _config_field(default=0.25, kw_only=True)
+    wet_hail_physics: bool = _config_field(default=True, kw_only=True)
+    wet_hail_radar: bool = _config_field(default=True, kw_only=True)
+    wet_hail_cloud_riming: bool = _config_field(default=False, kw_only=True)
+    #: Winter boundary layer: a correction of stable, snow-covered columns behind MYNN.
+    winter_pbl: bool = _config_field(default=False, kw_only=True)
+    #: RUC LSM generation: "wrf_461" (default) or "ruc_8c9f1a8" (NOAA-GSL/RUCLSM 8c9f1a8).
+    ruc_version: str = _config_field(default="wrf_461", kw_only=True)
+    #: Land flux: a stage behind the RUC land surface that refines its surface fluxes.
+    land_flux: bool = _config_field(default=False, kw_only=True)
+    #: The urban fraction of the static fields in land flux (false: 0.85 on urban cells).
+    land_flux_use_urban_frac: bool = _config_field(default=False, kw_only=True)
+    #: Radiation shading: anvil and terrain shadows on the surface fluxes behind RRTMG.
+    rad_shade: bool = _config_field(default=False, kw_only=True)
+    rad_shade_mode: str = _config_field(default="hybrid", kw_only=True)
+    rad_shade_anvil_hops: int = _config_field(default=1, kw_only=True)
+    rad_shade_terrain: bool = _config_field(default=True, kw_only=True)
     #: The size of the nest this configuration belongs to, beside the size it was said for: (nest nx, nest ny, nx, ny).
     #: A new configuration is a nest of its own; a window or slab is made with :func:`piece_of`, a nest of another size
     #: with ``replace(cfg, nx=..., ny=..., whole_nest=None)``.  Read with :func:`nest_size_of`.  It is no setting: no file
@@ -6309,13 +6361,43 @@ def settled_setting_types(entries: dict, *, where: str,
     the keys named in ``own_words``, whose refusal the caller words itself.
     """
     from gpuwm.config_keys import _quoted_number
+    from gpuwm.core.rad_shade import (
+        parse_bool_switch as _rad_parse_bool,
+        validate_rad_shade_anvil_hops as _rad_val_hops,
+        validate_rad_shade_mode as _rad_val_mode,
+    )
 
     types = {f.name: str(f.type).split(" | ")[0] for f in fields(RunConfig)}
+    if any(k in entries for k in ("rad_shade", "rad_shade_terrain", "rad_shade_anvil_hops", "rad_shade_mode")):
+        entries = dict(entries)
+        for _rk in ("rad_shade", "rad_shade_terrain"):
+            if _rk in entries:
+                try:
+                    entries[_rk] = _rad_parse_bool(entries[_rk], _rk)
+                except ValueError as _exc:
+                    raise ConfigurationRefused(f"{where}: {_exc}") from _exc
+        if "rad_shade_anvil_hops" in entries:
+            try:
+                entries["rad_shade_anvil_hops"] = _rad_val_hops(entries["rad_shade_anvil_hops"])
+            except ValueError as _exc:
+                raise ConfigurationRefused(f"{where}: {_exc}") from _exc
+        if "rad_shade_mode" in entries:
+            try:
+                entries["rad_shade_mode"] = _rad_val_mode(entries["rad_shade_mode"])
+            except ValueError as _exc:
+                raise ConfigurationRefused(f"{where}: {_exc}") from _exc
     settled = dict(entries)
     for key, value in entries.items():
         kind = types.get(key)
         wanted = None
         if value is None:               # an unset field of a table built in Python
+            continue
+        if key in ("land_flux", "land_flux_use_urban_frac"):
+            from gpuwm.core.land_flux import parse_bool_switch as _lsm_pb
+            try:
+                settled[key] = _lsm_pb(value, key)
+            except ValueError as _exc:
+                raise ValueError(f"{where}: {_exc}") from _exc
             continue
         if kind == "bool":
             if isinstance(value, str) and value.lower() == "true":  # ran as written before
@@ -8719,7 +8801,7 @@ def surface_water_flux_options(sf_sfclay_physics, mynn_sfclay_variant="wrf_461")
 
     if int(sf_sfclay_physics) in (1, 91):
         return (0, 1, 2)
-    if int(sf_sfclay_physics) == 5 and mynn_sfclay_variant != "mynnsfc_b66187f":
+    if int(sf_sfclay_physics) == 5 and mynn_sfclay_variant not in ("mynnsfc_b66187f", "mynnsfc_v610"):
         return (0, 1, 2, 3)
     return (0,)
 
@@ -9808,7 +9890,7 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             note_unmeasured(("mynn480-aerosol", int(cfg.mp_physics)),
                 f"bl_mynn_version='wrf_480' with mp_physics={cfg.mp_physics}: the MYNN column "
                 "does not mix qnwfa/qnifa (bl_mynn_mixaerosols=0; WRF 4.8.0's own default is 1)")
-    if cfg.bl_mynn_version not in ("wrf_461", "wrf_471", "wrf_480", "gsd_41"):
+    if cfg.bl_mynn_version not in ("wrf_461", "wrf_471", "wrf_480", "gsd_41", "mynn_v611"):
         raise ConfigurationRefused(
             f"bl_mynn_version={cfg.bl_mynn_version!r} must be 'wrf_461' "
             "(WRF v4.6.1 MYNN), 'wrf_471', 'wrf_480' or 'gsd_41' (the GSD MYNN v4.1 of the "
@@ -9901,7 +9983,11 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             "carries the v4.6.1 shallow-cumulus cloud only, so a gsd_41 run "
             "would hand radiation grid-mean plume water as in-cloud water.")
     validate_mynn_generation_spp(cfg)
-    if cfg.mynn_sfclay_variant not in ("wrf_461", "gsl_wrf39", "mynnsfc_b66187f"):
+    if cfg.winter_pbl:
+        if int(cfg.bl_pbl_physics) != 5:
+            raise ValueError(
+                f"winter_pbl=True requires MYNN PBL (bl_pbl_physics=5), got {cfg.bl_pbl_physics}; refusing to start")
+    if cfg.mynn_sfclay_variant not in ("wrf_461", "gsl_wrf39", "mynnsfc_b66187f", "mynnsfc_v610"):
         raise ConfigurationRefused(
             f"mynn_sfclay_variant={cfg.mynn_sfclay_variant!r} must be "
             "'wrf_461' (WRF v4.6.1's MYNN surface layer), 'gsl_wrf39' "
@@ -9913,7 +9999,7 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             f"shalwater_z0={cfg.shalwater_z0!r}: WRF's shallow-water "
             "roughness blend reads the water_depth bathymetry static, which "
             "our init does not produce; no surface layer here reads it.")
-    if cfg.mynn_sfclay_variant == "mynnsfc_b66187f":
+    if cfg.mynn_sfclay_variant in ("mynnsfc_b66187f", "mynnsfc_v610"):
         from gpuwm.core.mynnsfc_b66187f import validate_mynnsfc_b66187f
         validate_mynnsfc_b66187f(cfg)
     elif (cfg.sf_mynn_sfcflux_land, cfg.sf_mynn_sfcflux_water,
@@ -9936,6 +10022,43 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     if type(cfg.ruc_snow_closure) is not bool:
         raise ConfigurationRefused(
             f"ruc_snow_closure={cfg.ruc_snow_closure!r} must be true or false")
+    if cfg.ruc_version not in ("wrf_461", "ruc_8c9f1a8"):
+        raise ConfigurationRefused(
+            f"ruc_version={cfg.ruc_version!r} must be 'wrf_461' or 'ruc_8c9f1a8'")
+    from gpuwm.core.land_flux import parse_bool_switch as _lsm_parse_bool
+    try:
+        _lsm_ng_on = _lsm_parse_bool(cfg.land_flux, "land_flux")
+        _lsm_urb_on = _lsm_parse_bool(cfg.land_flux_use_urban_frac, "land_flux_use_urban_frac")
+    except ValueError as _exc:
+        raise ConfigurationRefused(str(_exc)) from _exc
+    object.__setattr__(cfg, "land_flux", _lsm_ng_on)
+    object.__setattr__(cfg, "land_flux_use_urban_frac", _lsm_urb_on)
+    if _lsm_ng_on:
+        if int(cfg.sf_surface_physics) != 3:
+            raise ConfigurationRefused(
+                f"land_flux=True requires RUC LSM (sf_surface_physics=3), got {cfg.sf_surface_physics}; refusing to start")
+        if int(getattr(cfg, "num_soil_layers", 0)) != 9:
+            raise ConfigurationRefused(
+                f"land_flux=True requires 9-level RUC soil (num_soil_layers=9), got {getattr(cfg, 'num_soil_layers', None)!r}; refusing to start")
+    if cfg.ruc_version == "ruc_8c9f1a8":
+        if int(cfg.sf_surface_physics) != 3:
+            raise ConfigurationRefused(
+                f"ruc_version='ruc_8c9f1a8' requires RUC LSM (sf_surface_physics=3), got {cfg.sf_surface_physics}; refusing to start")
+        if type(cfg.spp_lsm) is bool or not isinstance(cfg.spp_lsm, int) or cfg.spp_lsm != 0:
+            raise ConfigurationRefused(
+                f"ruc_version='ruc_8c9f1a8' does not support spp_lsm={cfg.spp_lsm!r}; refusing silent no-op")
+        for _rk, _rdef in (
+            ("ruc_hail_melt", False),
+            ("ruc_snow_closure", False),
+            ("ruc_irrigation", "wrf_461"),
+            ("ruc_soilprop", "wrf_45"),
+            ("ruc_snow", "wrf_461"),
+            ("ruc_2m_diagnostic", "flux"),
+            ("ruc_qvg_cold_start", "wrf"),
+        ):
+            if getattr(cfg, _rk, _rdef) != _rdef:
+                raise ConfigurationRefused(
+                    f"ruc_version='ruc_8c9f1a8' runs NOAA-GSL 8c9f1a8 fixed forms and does not accept legacy {_rk}={getattr(cfg, _rk)!r}; refusing silent ignore")
     if cfg.ruc_snow_closure and int(cfg.sf_surface_physics) != 3:
         raise ConfigurationRefused(
             "ruc_snow_closure = true selects the RUC snow energy closure, but "
@@ -10000,6 +10123,15 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     if type(cfg.ra_sw_eclipse) is not int or cfg.ra_sw_eclipse not in (0, 1):
         raise ConfigurationRefused("ra_sw_eclipse must be 0 (undimmed) or 1 (Besselian eclipse)")
     ra_lw_physics, ra_sw_physics = radiation_scheme_ids(cfg)
+    from gpuwm.core.rad_shade import validate_rad_shade_compatibility as _rad_val_compat
+    try:
+        _rad_on, _rad_ter, _rad_hops, _rad_mode = _rad_val_compat(cfg)
+    except ValueError as _exc:
+        raise ConfigurationRefused(str(_exc)) from _exc
+    object.__setattr__(cfg, "rad_shade", _rad_on)
+    object.__setattr__(cfg, "rad_shade_terrain", _rad_ter)
+    object.__setattr__(cfg, "rad_shade_anvil_hops", _rad_hops)
+    object.__setattr__(cfg, "rad_shade_mode", _rad_mode)
     if ra_lw_physics not in RA_LW_PHYSICS_ACCEPTED:
         why = radiation_unported_reason("ra_lw_physics", ra_lw_physics)
         raise ConfigurationRefused(
@@ -10328,6 +10460,32 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ValueError(
             f"tempo_rain_snow_limiter = {cfg.tempo_rain_snow_limiter!r} selects "
             f"TEMPO behaviour but mp_physics={cfg.mp_physics} does not execute it")
+    _wh_mode = str(cfg.wet_hail_refl_mode).strip().lower()
+    if _wh_mode not in ("nexrad_realistic", "legacy"):
+        raise ValueError(
+            "wet_hail_refl_mode must be one of ['nexrad_realistic', 'legacy'], "
+            f"got {cfg.wet_hail_refl_mode!r}")
+    _wh_blend = cfg.wet_hail_refl_blend
+    if (isinstance(_wh_blend, bool) or not isinstance(_wh_blend, (int, float))
+            or not math.isfinite(float(_wh_blend)) or not (0.0 <= float(_wh_blend) <= 1.0)):
+        raise ValueError(
+            f"wet_hail_refl_blend must be a finite number in [0, 1], got {_wh_blend!r}")
+    _wh_pfrac = cfg.wet_hail_phys_frac
+    if (isinstance(_wh_pfrac, bool) or not isinstance(_wh_pfrac, (int, float))
+            or not math.isfinite(float(_wh_pfrac)) or not (0.0 <= float(_wh_pfrac) <= 1.0)):
+        raise ValueError(
+            f"wet_hail_phys_frac must be a finite number in [0, 1], got {_wh_pfrac!r}")
+    from gpuwm.named_suite import refuse_exact_numerics
+    refuse_exact_numerics(cfg, starting=False)
+    if bool(cfg.wet_hail):
+        if cfg.mp_physics != 900:
+            raise ValueError(
+                f"wet_hail=True selects wet hail but mp_physics={cfg.mp_physics} "
+                "does not execute TEMPO; refusing to start")
+        if str(cfg.tempo_profile or "").strip() == "gfs_v17":
+            raise ValueError(
+                "wet_hail=True requires 3M hail tracers (ng, volg) and is "
+                "incompatible with tempo_profile='gfs_v17'")
     if cfg.tempo_precision not in ("auto", "mixed"):
         raise ValueError(
             f"tempo_precision must be one of ['auto', 'mixed'], got {cfg.tempo_precision!r}: "

@@ -115,6 +115,9 @@ FORMS = {
     "legacy RRTMG": Form(("core/rrtmg_fast.py", "core/kernels/rrtmg_fast_sw.cu", "core/kernels/rrtmg_fast_lw.cu",
                           "GPUWM_RRTMG_FAST", "ARWEN_PLUS_RADIATION"),
                          "rrtmg_sw.cu's and rrtmg_lw.cu's solvers, tables and binary64 math", "plain", (LONGWAVE_SHORTWAVE,)),
+    "legacy RRTMG of hrrr_next": Form(("core/kernels/fast/rrtmg_fast_sw.cu.diff",),
+        "rrtmg_fast_sw.cu's cloudy pass over every g-point and its exact division; a run takes it with physics_suite = hrrr_next",
+        "asked", (("columns", "test_rrtmg_fast_columns_gpu.py::test_the_quick_kernels_give_the_ordinary_fluxes"),)),
     "CAM radiation": Form(("core/cam3_fast.py",), "the CAM radiation in REAL(R8)", "scheme", (SCHEME,)),
     "GSFC shortwave": Form(("core/kernels/gsfcsw_fast.cuh",), "gsfcsw.cu with a level-by-level workspace", "scheme",
                            (SCHEME, *native("test_gsfcsw_gpu.py::test_all_wrf_column_words"))),
@@ -254,6 +257,8 @@ FORMS = {
 
 #: Names the search finds that are no second form of anything.
 NOT_FORMS = {
+    **dict.fromkeys(("land_flux_step_fused_ptr", "winter_pbl_step_fused_solar_ptr"),
+                    "the only kernel of its stage of hrrr_next, all its parts in one launch"),
     **dict.fromkeys(("core/fast_sbm_bulk_start.py", "core/fast_sbm_contract.py", "core/fast_sbm_cuda.py",
                      "core/fast_sbm_runtime.py", "core/kernels/fast_sbm.cu", "core/kernels/fast_sbm_aux.cuh",
                      "core/kernels/fast_sbm_coll.cuh", "core/kernels/fast_sbm_column.cuh", "core/kernels/fast_sbm_common.cuh",

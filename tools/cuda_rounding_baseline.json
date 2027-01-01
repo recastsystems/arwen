@@ -318,6 +318,14 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "29b8c3475a6b46c614652ea971066fa57b7e1b7b891b27ed82df165d5e23a4a8",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_bridge_kernels",
+    "factory_sha256": "ec2e5cbc79a3d5ced3e0a87eb8aef61087c2d723ab0064827a0f3ccd136e22ca",
+    "file": "gpuwm/core/wet_hail.py",
+    "status": "resolved_literal"
+   },
+   {
     "call_sha256": "2b8af78755e9c879a52b36f457f6be9c0e396e79abbaf448142a8665c03e961f",
     "constructor": "ReductionKernel",
     "factory": "check_step",
@@ -566,19 +574,19 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "3ec52daf1fe1ff530d1f8b2ccd092ca799d43a7b7135396f919a5ab2e0759354",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_build_module",
+    "factory_sha256": "ac32b721bae7cfc5b04ed0e49dd1a4059b45de8916b4778629abb1fa4861c624",
+    "file": "gpuwm/core/mynnsfc_b66187f.py",
+    "status": "unresolved"
+   },
+   {
     "call_sha256": "3ee317ae64188d4a03abaf7fc8f5bc5267f947d33986ec7abe1d78d458396206",
     "constructor": "ElementwiseKernel",
     "factory": "_phy_prep_heights_kernel",
     "factory_sha256": "4f9a99ee25bf9edeabe75e5f082af8c55a812f26627e7278fa35a03f4d0a3137",
     "file": "gpuwm/core/physics.py",
-    "status": "unresolved"
-   },
-   {
-    "call_sha256": "40406b41e53782eb631b56401751c6b05dbbad31286b48143b79529502cb506a",
-    "constructor": "compile_using_nvrtc",
-    "factory": "_fast",
-    "factory_sha256": "7e99323ea389ef9365e95290090265b495ad73757cac0793026d9cd25d67ccd5",
-    "file": "gpuwm/core/rrtmg_sw.py",
     "status": "unresolved"
    },
    {
@@ -918,6 +926,14 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "689e6e0575812cbb6b90963d0a3de0d6f119a219eb80be8b21cb8bb826eb288b",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_jit",
+    "factory_sha256": "3586b1a0d3ab1b4ffbb1b827ea8d73ac6d27bae22045440dfe0639fa205747c9",
+    "file": "gpuwm/core/land_flux.py",
+    "status": "unresolved"
+   },
+   {
     "call_sha256": "68ff67bc5be85bab4368d841796b4d407acb73eeb274c8005e6b1b7934eee050",
     "constructor": "RawKernel",
     "factory": "_kernel",
@@ -990,14 +1006,6 @@
     "status": "unresolved"
    },
    {
-    "call_sha256": "6bce900a840148df903371271517b9eaa03584d8ac82f30a91c8b246979c59e8",
-    "constructor": "compile_using_nvrtc",
-    "factory": "_gpu_module_fast",
-    "factory_sha256": "56445b0fb48f8f7573a657f6aa112886a997d2b43412da1e33411c0b8f5e5504",
-    "file": "gpuwm/core/rrtmg_lw.py",
-    "status": "unresolved"
-   },
-   {
     "call_sha256": "6bddb1fa9c9696d163f3a297ffab7c8069ad998d5e03671a34944f1cff7c8608",
     "constructor": "RawModule",
     "factory": "thompson_negative_vapour_fill",
@@ -1059,6 +1067,14 @@
     "factory": "load_module",
     "factory_sha256": "8946dbb4ecfc9bbb0f0a70138ceeb134966c71f88f6d41a6933112abf37d1890",
     "file": "gpuwm/core/kernels/__init__.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "6fac538595ca86b1bd74716eca7ddc97992c1779fc611fad2b67bae83ffbbb9f",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_jit_kernels",
+    "factory_sha256": "5b5af52dcf21a1e87cf1b3d495d49579fb22a727167d887fdcedf30e0675bcfe",
+    "file": "gpuwm/core/wet_hail.py",
     "status": "unresolved"
    },
    {
@@ -1265,7 +1281,7 @@
     "call_sha256": "7b7f32832ef7a1301b719482b727902be09b5066e983383c7e2bc4b4213915cd",
     "constructor": "RawModule",
     "factory": "_compile",
-    "factory_sha256": "3980cec258cde42c920ae62134bd661f0bd008c2a44aad031a5671323a6333a5",
+    "factory_sha256": "45796154e91d28d0f5e0e07f32a03ba2102f8b4544e9cd68ed391eb131237a62",
     "file": "gpuwm/core/arwen_plus_tempo.py",
     "status": "unresolved"
    },
@@ -1598,6 +1614,22 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "89757f98ff3fb06aa59c929e4b36c5d31f535ecdea151aa79666b902acf5c3cb",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_fast",
+    "factory_sha256": "b0eef5ba75b81dbe2edd83ea025c617683216dd0150b70041d007f44448ab3b7",
+    "file": "gpuwm/core/rrtmg_sw.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "89dd77d94fa2514db320d936117d9afbff524296519799b5cbbb6e366d16bdf5",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_rad_kernel",
+    "factory_sha256": "6822c29416d174198565a4f4f18d60f0c9b1478e3c02c7035619b639a984ae77",
+    "file": "gpuwm/core/rad_shade.py",
+    "status": "unresolved"
+   },
+   {
     "call_sha256": "8af7a5defac958ce17825254f27344cad1bfdac95797831c4681e6c4e8db4c10",
     "constructor": "ElementwiseKernel",
     "factory": "__call__",
@@ -1795,14 +1827,6 @@
     "factory": "__init__",
     "factory_sha256": "6d3a941a2e43eff69bede2bc75f9342593ee7a85868a8293de71e81d6a4a7c93",
     "file": "gpuwm/ad/gfs_v17/radiation/twin.py",
-    "status": "unresolved"
-   },
-   {
-    "call_sha256": "9add815fb27bd32e54dd231a949a65166426f3905306c259ab1bca4c6f5537bf",
-    "constructor": "compile_using_nvrtc",
-    "factory": "_build_module",
-    "factory_sha256": "203ef35e542ad713a420a955cdde367b5b7851f4681a8824bb692685b6b453bb",
-    "file": "gpuwm/core/mynnsfc_b66187f.py",
     "status": "unresolved"
    },
    {
@@ -2134,6 +2158,22 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "c026ceee096381de11a24eda6a5f6fcb1528339b7f719d2a2eff089fa0fbd06d",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_kernel",
+    "factory_sha256": "5363b86b28a9092bcfb1bfb1dd59b6a7c154c4202a2fa75dfbc9ef0113db7f3d",
+    "file": "gpuwm/core/mynn_v611_gpu.py",
+    "status": "unresolved"
+   },
+   {
+    "call_sha256": "c05aaddb911a50b6defa288eb77c86bef28bb984d496c2c6a18956e4dbccdd97",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_gpu_module_fast",
+    "factory_sha256": "9a816f9c1b5af2821978fc7db2b33a7aa68aadd36e03d12d84620dd08143db33",
+    "file": "gpuwm/core/rrtmg_lw.py",
+    "status": "unresolved"
+   },
+   {
     "call_sha256": "c0965170c144faa4ec60137de67dfeb0a5eb5691135c1ddb4630aba5646ac612",
     "constructor": "ElementwiseKernel",
     "factory": "_output_validation_kernel",
@@ -2326,6 +2366,14 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "ccc6995577058722452720ce9cf43f60a3f44f90d5b0ec5b42def86b94a1ea83",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_module",
+    "factory_sha256": "7a4d8bd0e77f32a9d2482296a54c8deaccd899f294781b2b2acee43d018364ed",
+    "file": "gpuwm/core/ruc_8c9f1a8_gpu.py",
+    "status": "unresolved"
+   },
+   {
     "call_sha256": "ceda1af11164aa755a6401c650b43dcc2f37d50ba3125b3185a9737e9870ce1c",
     "constructor": "RawModule",
     "factory": "module",
@@ -2494,6 +2542,14 @@
     "status": "unresolved"
    },
    {
+    "call_sha256": "e612962b450e881c93d16cfa49fff899199e92de1f1cf7ae990bd98085b66596",
+    "constructor": "compile_using_nvrtc",
+    "factory": "_get_jit",
+    "factory_sha256": "f15dae5e865de17daad01131268b0f6c2460b0f7f8b82247c99dabecfb5f4108",
+    "file": "gpuwm/core/winter_pbl.py",
+    "status": "unresolved"
+   },
+   {
     "call_sha256": "e85e6ac16145dae2c91072efdee72fa738fdf85418ab57762f6876d1ef86b2a1",
     "constructor": "RawModule",
     "factory": "_ugwp_fast_modules",
@@ -2577,7 +2633,7 @@
     "call_sha256": "ecf17d865e9adf9c6a4ec451f38ca41f5813a58938f0eef137465167daa587d6",
     "constructor": "compile_using_nvrtc",
     "factory": "__init__",
-    "factory_sha256": "4cd370758fab3a3d2e7b9d55a93ce00f1932e10d83e51877c518b567cd71c575",
+    "factory_sha256": "afb5b716ad3b58e8190bb614a05587e139ebfa43703b572f32b386a219f61e32",
     "file": "gpuwm/core/rrtmg_sw.py",
     "status": "unresolved"
    },
@@ -4240,6 +4296,10 @@
     "sha256": "91ccdd68fc9b87564a28f1554faa2a913171e02d963d86b46be292c65e47fffd"
    },
    {
+    "file": "gpuwm/core/kernels/land_flux.cu",
+    "sha256": "7a6c95d071dde503cbbce2f6db95209839c76f130b455e0d662fef1ae563f4b8"
+   },
+   {
     "file": "gpuwm/core/kernels/lbc_flow.cu",
     "sha256": "c189e8505b3b9c636eb4b8e884b04c9095d748a97444a3f251942245632cd9fd"
    },
@@ -4402,6 +4462,10 @@
    {
     "file": "gpuwm/core/kernels/mynn_surface_libm.cuh",
     "sha256": "05bff414d423ef312057ee6a3a2e6f71b9576e9fae53ec201e220b5273fac40f"
+   },
+   {
+    "file": "gpuwm/core/kernels/mynn_v611.cu",
+    "sha256": "af72be38ae35d09a904cb437742567db5d352598c302a0c64dcd6c7b8b3fc3fe"
    },
    {
     "file": "gpuwm/core/kernels/mynnsfc_b66187f.cu",
@@ -4856,6 +4920,10 @@
     "sha256": "8dc671351b3f59075f1236c74ca3c58c0d00448367f7b3953472faf00116c65c"
    },
    {
+    "file": "gpuwm/core/kernels/rad_shade.cu",
+    "sha256": "a3c006e8da61837fa4574c53b6bd4b66e1ae36aa407d4aba406a033cb3a485ec"
+   },
+   {
     "file": "gpuwm/core/kernels/radar_backscatter_common.cuh",
     "sha256": "7564e059e3e99be94134b97c625d85a9a74fdee872bba193197ade7196d9fd72"
    },
@@ -5026,6 +5094,10 @@
    {
     "file": "gpuwm/core/kernels/ruc.cu",
     "sha256": "fe9ce9dfa82b3379e7baae1c6a0e5803856dbefa49edafa9feb76c05139a8165"
+   },
+   {
+    "file": "gpuwm/core/kernels/ruc_8c9f1a8.cu",
+    "sha256": "d38a3ca87140043b7cede01bbd34b5b5b9c6cf34aa51dd5a1fcb276a733c390e"
    },
    {
     "file": "gpuwm/core/kernels/ruc_fused_driver.cuh",
@@ -5636,6 +5708,10 @@
     "sha256": "3afcb6e3b919e638dc609ef4aa2a87d38648b3fcb28b51080d8cd897e4fcd886"
    },
    {
+    "file": "gpuwm/core/kernels/wet_hail.cu",
+    "sha256": "0edcb36e7157c0ba076e4565d0d0ae16cc5fdc3d9914901ac7318285ccbe44d0"
+   },
+   {
     "file": "gpuwm/core/kernels/wind_farm.cu",
     "sha256": "21873ae7fe0aa2137107722bb0dd48b3f3cdc8bfe19791ee1541004ca331f257"
    },
@@ -5650,6 +5726,10 @@
    {
     "file": "gpuwm/core/kernels/wind_mav.cu",
     "sha256": "37d8d6900d8aad6c77cb61cf35d04ab2abc68412dfe111af156bfaecd1fe4843"
+   },
+   {
+    "file": "gpuwm/core/kernels/winter_pbl.cu",
+    "sha256": "a2a47792a225fe540200a2fdde811529989bf6bbed317322456f593c58de10fa"
    },
    {
     "file": "gpuwm/core/kernels/wrf471_log10f.cuh",
@@ -6059,7 +6139,7 @@
    },
    {
     "file": "gpuwm/core/arwen_plus_tempo.py",
-    "sha256": "0e2248ae20328669e8c85a939d4b268fe142bbdaeeba0b3109a58fadf62885b7"
+    "sha256": "2633ba0e0f5faff9a98aca0593e0fc7e6b7652b598d663e4f4ebd267caf6c15e"
    },
    {
     "file": "gpuwm/core/attribute_tracking.py",
@@ -6231,7 +6311,7 @@
    },
    {
     "file": "gpuwm/core/kernel_frame_recordings.py",
-    "sha256": "4a17b7b817b3e8549435d33a5ed2bf48c94395d6a28446debccfca7532c37a55"
+    "sha256": "d804a6e168f5c945a5156b56ff9806d231f0deffb8570a07f6ef2bf134b7eed9"
    },
    {
     "file": "gpuwm/core/kernels/__init__.py",
@@ -6244,6 +6324,10 @@
    {
     "file": "gpuwm/core/kf.py",
     "sha256": "869422a7ec134fbf67754f89a9312b4601f299ef1b0a294d23c13afad8a0104d"
+   },
+   {
+    "file": "gpuwm/core/land_flux.py",
+    "sha256": "9790d4353287ad65494c72627829d50552dff0026dc062c603b7e7f9c767f466"
    },
    {
     "file": "gpuwm/core/lbc_nest_units.py",
@@ -6307,15 +6391,19 @@
    },
    {
     "file": "gpuwm/core/mynn_pbl_gpu.py",
-    "sha256": "2e6380926772fa63b960921712d1bcb3a38692efd1cae424a34ffcfc32845718"
+    "sha256": "edd31f2c371c345513f8066b6cc6b40272d221ff8901ffee9ad0f19d4b9cce52"
    },
    {
     "file": "gpuwm/core/mynn_pbl_runtime.py",
-    "sha256": "231e7a6013e4f5784026a0df0caa629550304607108d46ed25e7cf17f967a8e9"
+    "sha256": "c2c9293fa13e27a5ab13cc4bed3935cd16242c7ea6f32c7f1c73363ac14ad246"
    },
    {
     "file": "gpuwm/core/mynn_scalar_mix_gpu.py",
     "sha256": "7ce823494530994e4d67ef06c4fa7ce7305aa7f4dc0668883012b285a72fbfe9"
+   },
+   {
+    "file": "gpuwm/core/mynn_v611_gpu.py",
+    "sha256": "e6580782c41216a571aaec1c8bd36f359eaf6d9382b99551719c34d95276729d"
    },
    {
     "file": "gpuwm/core/mynn_w30.py",
@@ -6323,7 +6411,7 @@
    },
    {
     "file": "gpuwm/core/mynnsfc_b66187f.py",
-    "sha256": "b8240a60fd17996198864eb95563141be905536debdb4b2fd73f5a353416badb"
+    "sha256": "90baa1bb1c3bb3e9b9c59fcee77fc2b146a52f2565fbbf89eb6d15db64b4102b"
    },
    {
     "file": "gpuwm/core/nest_interp.py",
@@ -6427,7 +6515,7 @@
    },
    {
     "file": "gpuwm/core/physics.py",
-    "sha256": "aacb099286d5002f8845631851fe8fc0833bf4ef79078dd9abcfa44ff2888303"
+    "sha256": "0a798f9b9f759b776006af38d87c891c758ff9392879c99c565b7f5e3ea93bf2"
    },
    {
     "file": "gpuwm/core/physics_fast.py",
@@ -6435,7 +6523,11 @@
    },
    {
     "file": "gpuwm/core/preflight.py",
-    "sha256": "275b0f332744897581a83b4768ca2e6408261fc2d78bd3f91bab147b02ab8902"
+    "sha256": "e37c3e37901ca237835e7417eda88881029db7acb90285b4db42031f272325d4"
+   },
+   {
+    "file": "gpuwm/core/rad_shade.py",
+    "sha256": "fa1c0296716773d41b7d891c776b60708ef480d8699e0281aa9a553974c65485"
    },
    {
     "file": "gpuwm/core/refl.py",
@@ -6443,7 +6535,7 @@
    },
    {
     "file": "gpuwm/core/regional_speed.py",
-    "sha256": "0e1b7a264208b65d148fe18cd6cefc8bd4765eb5bfcf15c63f1df49b51a04828"
+    "sha256": "81fc36df3c43f9d519c2c81357060309cb20f1b43595f93cca4acbeccedc7535"
    },
    {
     "file": "gpuwm/core/rk3_graph.py",
@@ -6471,11 +6563,11 @@
    },
    {
     "file": "gpuwm/core/rrtmg_fast.py",
-    "sha256": "04d95c29cf8ac6ad40f4670618f380765763a4e5f3911bffe71ce651fa57ec5f"
+    "sha256": "cacd6816daefcd502f47b0192f61497a6a5cf746176940c8acb5ed63006d015b"
    },
    {
     "file": "gpuwm/core/rrtmg_legacy.py",
-    "sha256": "41646f45d400c0718fa53101fabdc2faa649ab9343254804fe13f8d579f1420b"
+    "sha256": "50e5ce698ac3b4c6897581c8c0adde2342b14604456f5946b86db030b040474f"
    },
    {
     "file": "gpuwm/core/rrtmg_legacy_device.py",
@@ -6483,7 +6575,7 @@
    },
    {
     "file": "gpuwm/core/rrtmg_lw.py",
-    "sha256": "7537e5a5916e7c98aafb0d64bf682fb58b66c8f1b2e557d9d596008d5bf364ad"
+    "sha256": "025003a32a5126d5ebf27d17d2e5958f1e089ac7800a11eb9cedfdc717b07726"
    },
    {
     "file": "gpuwm/core/rrtmg_mcica.py",
@@ -6491,7 +6583,11 @@
    },
    {
     "file": "gpuwm/core/rrtmg_sw.py",
-    "sha256": "8b4f5d55fe5f48337d140cf942eddfcfcdbea48375221527685aece6f2105529"
+    "sha256": "770af6e678fb88b9b7fb2d3f8bcc040280f4c79ddf0c0e10941279ff6346a4f8"
+   },
+   {
+    "file": "gpuwm/core/ruc_8c9f1a8_gpu.py",
+    "sha256": "706dcd59d8da5950ca4a78fdce53eacbd4e3b6e6112b6d622c286624119fac93"
    },
    {
     "file": "gpuwm/core/ruc_fused.py",
@@ -6583,7 +6679,7 @@
    },
    {
     "file": "gpuwm/core/streaming.py",
-    "sha256": "1a959d7c92350db92ddf25fea8bd2041420eba220a670d55b5106cc3e761a738"
+    "sha256": "b84dba4e4c811f75419510fcf4fd828b23747083b858ed7084bba815face2255"
    },
    {
     "file": "gpuwm/core/surface_ocean.py",
@@ -6662,6 +6758,14 @@
     "sha256": "7185296027a6692c1cf3885439646c20c7da8d3da2241af7f4dc80eba97398ec"
    },
    {
+    "file": "gpuwm/core/wet_hail.py",
+    "sha256": "7f196ec22393c3014f0ee9a4f5a11fbf856641d429eb2464b8817de73f3ac4db"
+   },
+   {
+    "file": "gpuwm/core/winter_pbl.py",
+    "sha256": "8831d3422e4e2e8e0d5642fcb8cac67debc526959cce9431c177d799e422cd45"
+   },
+   {
     "file": "gpuwm/core/wrf_later.py",
     "sha256": "a02df5aec91af7d495ecae15727a6bf3e5934a369626a4b2538a57265618f575"
    },
@@ -6679,7 +6783,7 @@
    },
    {
     "file": "gpuwm/early_compile.py",
-    "sha256": "3798f4794916603acf956c79cd068480702bcc54b0a57bf1a88f8df7550a9768"
+    "sha256": "7f41b05c9a54417ef5c1d8e9980b10061c88fa960e4eb5b52db3a40801cf94df"
    },
    {
     "file": "gpuwm/early_dynamics.py",
@@ -6847,7 +6951,7 @@
    },
    {
     "file": "gpuwm/kernel_aot.py",
-    "sha256": "a3693a708fc6988ee0c743ebe285a5db22752488c04e9f109d4b3e7aa3dad696"
+    "sha256": "cb3dfcd154424776a7238625b4bb593d968df3b043c5501c97dfd71d231ce613"
    },
    {
     "file": "gpuwm/kernel_prebuild.py",
@@ -8176,6 +8280,14 @@
     "sha256": "5aec593d5a58c8c4a6389220575d6c1d30ae45f77f9d8a9ea2a52323214125f0"
    },
    {
+    "file": "gpuwm/core/mynnsfc_b66187f.py",
+    "sha256": "4e0101ad57880effb109324242f665881af15b09980831d62dca2d5dc31775be"
+   },
+   {
+    "file": "gpuwm/core/mynnsfc_b66187f.py",
+    "sha256": "f518c2529e675e4a755b9d674bfc0ef2184897a43449cb80e460447b128b53ee"
+   },
+   {
     "file": "gpuwm/core/noah_forcing.py",
     "sha256": "68cacdd21a6b29c426696b25bb91fe56619a996ab62b8ba723d94e36ed5331f9"
    },
@@ -8802,6 +8914,10 @@
    {
     "file": "gpuwm/core/thompson_smooth_entry.py",
     "sha256": "dcdecc5b52462b2f40cd3f31f5c6fcb3d9257ac210d4736fb35b92054b1c3801"
+   },
+   {
+    "file": "gpuwm/core/wet_hail.py",
+    "sha256": "efb9aefbca7c002b679b580600b343ca4eab3bd6767e22b6f23ac99665cd3d78"
    },
    {
     "file": "gpuwm/da/radar_tten.py",
@@ -9813,6 +9929,51 @@
    },
    "source_sha256": "3416cb2f3f55e99cec500a6d5ba68c0591191d8dccacd081e504e986380e2276"
   },
+  "composed:land_flux": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "7a6c95d071dde503cbbce2f6db95209839c76f130b455e0d662fef1ae563f4b8"
+  },
   "composed:lbc_nest": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
@@ -9859,6 +10020,55 @@
     ]
    },
    "source_sha256": "52b79d678c6f2bf6fde66b34753ee70aa1191917cd8a8ff0014db5cefdc38d16"
+  },
+  "composed:mynn_v611": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--fmad=true",
+     "--ftz=true",
+     "--prec-div=false",
+     "--prec-sqrt=false",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--fmad=true",
+     "--ftz=true",
+     "--prec-div=false",
+     "--prec-sqrt=false",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "af72be38ae35d09a904cb437742567db5d352598c302a0c64dcd6c7b8b3fc3fe"
   },
   "composed:mynnsfc_b66187f": {
    "assessment": "static_diagnostic_only",
@@ -10550,6 +10760,51 @@
    },
    "source_sha256": "b3bfc617e30f719878ee1b4a4d2ee75ff1607025f1a6eb25a31c1bd525c7c91a"
   },
+  "composed:rad_shade": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "a3c006e8da61837fa4574c53b6bd4b66e1ae36aa407d4aba406a033cb3a485ec"
+  },
   "composed:rrtmg_lw": {
    "assessment": "static_diagnostic_only",
    "coverage": "compiled",
@@ -10737,6 +10992,59 @@
     ]
    },
    "source_sha256": "93aef2afbdffc82821cc5568b7ebd6ca81f4bcd0dc96415fd3345141303c1213"
+  },
+  "composed:ruc_8c9f1a8": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--fmad=true",
+     "--ftz=false",
+     "--prec-div=true",
+     "--prec-sqrt=true",
+     "-DMPAS_FTZ_FALLBACK_ENABLED=0",
+     "-DHEX_NUMERICS_FAST=1",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--fmad=true",
+     "--ftz=false",
+     "--prec-div=true",
+     "--prec-sqrt=true",
+     "-DMPAS_FTZ_FALLBACK_ENABLED=0",
+     "-DHEX_NUMERICS_FAST=1",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "d38a3ca87140043b7cede01bbd34b5b5b9c6cf34aa51dd5a1fcb276a733c390e"
   },
   "composed:scalar_pack[3]": {
    "assessment": "static_diagnostic_only",
@@ -11315,6 +11623,96 @@
     ]
    },
    "source_sha256": "a8ddf0abf9b2daa5f028a5bf72476f01dae1133d1b74e0b2eb1f96367e60e8a3"
+  },
+  "composed:wet_hail": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "0edcb36e7157c0ba076e4565d0d0ae16cc5fdc3d9914901ac7318285ccbe44d0"
+  },
+  "composed:winter_pbl": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--use_fast_math",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "a2a47792a225fe540200a2fdde811529989bf6bbed317322456f593c58de10fa"
   },
   "direct:rrtmg_legacy_adapter": {
    "assessment": "static_diagnostic_only",
@@ -28820,6 +29218,53 @@
     ]
    },
    "source_sha256": "dfc3ce947719b0ccf7eab9368b81b9b0ec914d9ad01c30e63ef289d3cc190bfa"
+  },
+  "literal:gpuwm/core/wet_hail.py:216": {
+   "assessment": "static_diagnostic_only",
+   "coverage": "compiled",
+   "dataflow_differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "differences": {
+    "sha256": "e9365ece5241b1d968e31cd86566a49a709e267b49b9f44cc88ce5eafa2aea1a",
+    "sites": {
+     "100": 0
+    }
+   },
+   "errors": {},
+   "native_dataflow_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_differences": {
+    "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "sites": {}
+   },
+   "native_errors": {},
+   "options": {
+    "100": [
+     "--std=c++17",
+     "--fmad=false",
+     "--prec-div=true",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_100"
+    ],
+    "120": [
+     "--std=c++17",
+     "--fmad=false",
+     "--prec-div=true",
+     "-ftz=true",
+     "--device-as-default-execution-space",
+     "-lineinfo",
+     "-arch=compute_120"
+    ]
+   },
+   "source_sha256": "efb9aefbca7c002b679b580600b343ca4eab3bd6767e22b6f23ac99665cd3d78"
   },
   "literal:gpuwm/ensemble/batch_perturbation.py:331": {
    "assessment": "static_diagnostic_only",

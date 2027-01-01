@@ -180,6 +180,10 @@ MOVED = {
 
 #: The keys an echo at every default leaves out.
 DEFAULT_OFF = frozenset({
+    # The stages of the hrrr_next suite: with the switch off the header is the one written before they existed.
+    "wet_hail", "wet_hail_refl_mode", "wet_hail_refl_blend",
+    "wet_hail_phys_frac", "wet_hail_physics", "wet_hail_radar", "wet_hail_cloud_riming",
+    "winter_pbl", "ruc_version", "land_flux", "land_flux_use_urban_frac",
     "mfshconv",  # Read only by the active QNSE (PBL=4) package.
     "use_theta_m", "enable_severe_diagnostics", "severe_diagnostics_start_minutes",
     # Added port controls are absent while their scheme or forcing is off.
@@ -201,6 +205,9 @@ DEFAULT_OFF = frozenset({
     "ghg_input",
     # 3.0.20: WRF's cloud overlap at the one every earlier run drew.
     "cldovrlp", "idcor",
+    # Module 4 (radiation shading): absent when off so pre-module headers stay unchanged.
+    "rad_shade", "rad_shade_mode", "rad_shade_anvil_hops",
+    "rad_shade_terrain",
     "rain_mix6_off",
     # Theta relaxed on inflow cells only (experimental): off is absent.
     "relax_theta_inflow_only",

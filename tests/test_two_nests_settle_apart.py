@@ -19,9 +19,9 @@ from test_downscale_arwen_plus import child
 
 #: Nests with a default suite: a large-eddy one, one below a boundary-layer scheme, and an aerosol-aware one.
 FAST = {"large-eddy": lambda: _storm(nx=260, ny=260), "dry large-eddy": lambda: _storm(nx=260, ny=260, use_theta_m=0),
-        "Thompson": lambda: child(mp_physics=8), "NSSL": lambda: child(mp_physics=18), "Kessler": lambda: child(mp_physics=1)}
+        "dry theta": lambda: child(use_theta_m=0), "Thompson": lambda: child(mp_physics=8), "NSSL": lambda: child(mp_physics=18), "Kessler": lambda: child(mp_physics=1)}
 #: And without one.
-ORDINARY = {"dry theta": lambda: child(use_theta_m=0), "too large": lambda: _storm(nx=2881, ny=640),
+ORDINARY = {"dry and nudged": lambda: child(use_theta_m=0, obs_nudge_opt=1), "too large": lambda: _storm(nx=2881, ny=640),
             "nudged": lambda: child(mp_physics=1, obs_nudge_opt=1)}
 
 
@@ -102,7 +102,7 @@ def test_in_two_threads(automatic, monkeypatch, fast, ordinary):  # noqa: F811
 
 def test_a_question_that_names_no_nest_is_refused_once_they_differ(automatic):  # noqa: F811
     with ap.offline_child_scope():
-        one, two = _storm(nx=260, ny=260), child(use_theta_m=0)
+        one, two = _storm(nx=260, ny=260), child(use_theta_m=0, obs_nudge_opt=1)
         ap.settle_child(one)
         assert ap.on("ARWEN_PLUS_SCALARS")              # one nest: the question is about it
         ap.settle_child(two)
@@ -128,7 +128,7 @@ def test_a_step_asks_for_its_own_nest(automatic):  # noqa: F811
         said.append((state, ap.requested(), ap.on("ARWEN_PLUS_SCALARS"), settled._HERE.step is not None))
 
     with ap.offline_child_scope():
-        one, two = _storm(nx=260, ny=260), child(use_theta_m=0)
+        one, two = _storm(nx=260, ny=260), child(use_theta_m=0, obs_nudge_opt=1)
         ap.settle_child(one)
         ap.settle_child(two)
         for _ in range(4):
@@ -159,7 +159,7 @@ def test_what_was_settled_ends_with_its_scope(automatic):  # noqa: F811
         assert ap.requested() and ap.on("ARWEN_PLUS_SCALARS", cfg)
         with ap.offline_child_scope():                  # the run opens a scope inside that of its command
             assert ap.on("ARWEN_PLUS_SCALARS", cfg) and ap.requested()
-            ap.settle_child(child(use_theta_m=0))
+            ap.settle_child(child(use_theta_m=0, obs_nudge_opt=1))
             assert not ap.requested() and ap.set_off()
         assert ap.requested() and not ap.set_off()
     assert not ap.requested() and not ap.on("ARWEN_PLUS_SCALARS", cfg) and not ap.settled_aerosol_child(cfg)

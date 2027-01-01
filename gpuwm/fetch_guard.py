@@ -397,6 +397,17 @@ def refuse_unwritable_output(out: str | Path) -> None:
         "the download."), folder=probe)
 
 
+def _one_windows_spelling(path: str) -> str:
+    """The same words for every spelling of a folder: small letters, as NTFS compares names, and no ``\\\\?\\`` in front.
+
+    ``Path.resolve`` leaves that prefix on when another thread creates the folder while it looks.  Two threads then held
+    two locks for one archive, and it was asked over two connections at once.
+    """
+
+    path = path.lower()
+    return "\\\\" + path[8:] if path.startswith("\\\\?\\unc\\") else path.removeprefix("\\\\?\\")
+
+
 def lock_path(kind: str, target: str | Path) -> Path:
     """The lock file for ``kind`` over ``target``.
 
@@ -409,7 +420,7 @@ def lock_path(kind: str, target: str | Path) -> Path:
     resolved = Path(target).expanduser().resolve()
     key = str(resolved)
     if os.name == "nt":
-        key = key.lower()  # NTFS is case-insensitive; the key must be too
+        key = _one_windows_spelling(key)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
     return lock_root() / f"{kind}-{digest}.lock"
 

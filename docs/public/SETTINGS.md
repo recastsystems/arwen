@@ -877,3 +877,18 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `relax_theta_inflow_only` | false | [CONFIGURATION.md](CONFIGURATION.md) |
 | `vinterp_ground_floor` | true | [CONFIGURATION.md](CONFIGURATION.md) |
 | `lbc_outflow` | "model" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `wet_hail` | false | TEMPO (`mp_physics = 900`): `true` adds wet growth and shedding of hail behind TEMPO, with the S-band radar of the same spectra. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental. |
+| `wet_hail_refl_mode` | "nexrad_realistic" | Reflectivity of the wet hail stage: `nexrad_realistic` (S-band) or `legacy` (TEMPO's own). |
+| `wet_hail_refl_blend` | 1 | Weight in `[0, 1]` of the corrected S-band reflectivity against the plain one. |
+| `wet_hail_phys_frac` | 0.25 | Share in `[0, 1]` of the model step the hail step runs over. |
+| `wet_hail_physics` | true | `true` runs the hail step; `false` keeps the radar alone. |
+| `wet_hail_radar` | true | `true` forms reflectivity and the largest hail diameter; `false` keeps the hail step alone. |
+| `wet_hail_cloud_riming` | false | `true` lets cloud water rime on wet hail. |
+| `winter_pbl` | false | MYNN (`bl_pbl_physics = 5`): `true` adds the winter boundary-layer stage behind MYNN. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental. |
+| `ruc_version` | "wrf_461" | RUC land surface: `"wrf_461"` (WRF 4.6.1) or `"ruc_8c9f1a8"` (NOAA-GSL/RUCLSM `8c9f1a8`). |
+| `land_flux` | false | RUC (`sf_surface_physics = 3`, 9 soil levels): `true` refines the surface fluxes after the land surface. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental. |
+| `land_flux_use_urban_frac` | false | `true` takes the urban fraction from the static fields (`frc_urb2d`); `false` takes 0.85 on urban cells. |
+| `rad_shade` | false | RRTMG (`ra_sw_physics = 4`): `true` adds the shadows of anvils and terrain to the surface radiation; the heating of the air is unchanged. A stage of the [HRRR-Next suite](../hrrr-next.md), experimental. |
+| `rad_shade_mode` | "hybrid" | `hybrid`: the shadows act on RRTMG's surface fluxes. |
+| `rad_shade_anvil_hops` | 1 | Cells toward the sun whose anvils shade a column, `0` to `16`; `0` leaves anvils out. |
+| `rad_shade_terrain` | true | `true` adds slope, sky view and horizon shadows over 32 cells (with `slope_rad = 0` and `topo_shading = 0`). |

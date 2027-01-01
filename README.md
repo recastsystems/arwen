@@ -103,6 +103,9 @@ them. [Hardware and memory](https://github.com/recastsystems/arwen/blob/v3.1.5/d
 
 In 3.1.5:
 
+- `physics_suite = "hrrr_next"`, experimental and off by default, runs a physics set for grids of 3 km and finer: TEMPO with wet hail,
+  MYNN-EDMF 6.1.1, the RUC land surface and RRTMG with the shadows of anvils and terrain
+  ([HRRR-Next suite](https://github.com/recastsystems/arwen/blob/v3.1.5/docs/hrrr-next.md)).
 - `gpuwm hunt` runs the best rotating storm of a finished forecast again with moving nests of about 300 m and 100 m, and leaves a page with
   maps and films. [Hunting storms](https://github.com/recastsystems/arwen/blob/v3.1.5/docs/public/HUNT.md)
 - A forecast from HRRR starts with HRRR's own snow, and patchy snow melts only with the heat that reaches it.

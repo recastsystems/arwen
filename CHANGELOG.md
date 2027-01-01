@@ -12,6 +12,15 @@ New:
   leaves a page with maps, films, tracks over the ground and `storm.txt`. `--list` shows the storms and what they would cost, without
   a card. With a CONFIG.toml it makes the forecast first. The same command again goes on where it stopped. Spacing and box are chosen for the
   card (docs/public/HUNT.md, all options in docs/hunt.md).
+- **`physics_suite = "hrrr_next"`: a physics set for grids of 3 km and finer, experimental and off by default.** One name runs TEMPO
+  microphysics with wet hail, MYNN-EDMF 6.1.1 with a winter boundary layer, the RUC land surface with refined surface fluxes, and RRTMG
+  with the shadows of anvils and terrain. `gpuwm domain --physics-suite hrrr_next` writes it into a configuration. It was run from HRRR
+  for 21 May 2024, 18 UTC: 6 hours at 3 km, and nests of 1 km, 500 m and 333 m, on Linux with one 32 GB, one 24 GB and one 16 GB card. It
+  has not been run on a card under Windows yet. One forecast hour of 320 x 320 x 49 points at 3 km took 11.4 s
+  of steps on a 32 GB GPU of compute capability 12.0, where the default set takes 7.3 s. The first run that uses it fetches its kernels
+  in a file of their own. Tiles, strict numerics and the adjoint refuse it by name (docs/hrrr-next.md).
+- **`gpuwm downscale --clock adaptive`** gives a child of `--point` or `--follow` the variable step of a main domain. `--clock fixed` keeps
+  one step (docs/public/DOWNSCALE.md).
 - **With `enable_severe_diagnostics` every history file also holds `MSLP_MIN` and `MSLP_MAX`**, the lowest and highest sea-level
   pressure of all model steps since the last file (Pa; docs/public/SEVERE-WEATHER-FIELDS.md).
 - **`gpuwm.live`: live weather for games and other programs.** A nested storm grid in an idealized world that follows the player,
@@ -23,12 +32,16 @@ New:
 - Five maps for the fine nests of a storm, drawn when named: `lowest_level_vorticity`, `lowest_level_wind`, `nest_sea_level_pressure`,
   `nest_reflectivity` and `nest_2m_temperature`.
 
-Changes of the numbers in a plain run:
+Changes of the numbers in a plain run. An entry names the setting that keeps the numbers of 3.1.4 where there is one:
 
 - **A forecast from HRRR starts with HRRR's own snow.** Where the grid is a whole-cell cut of HRRR, snow water and depth are copied cell for
   cell. Elsewhere both use the same four-point weights, so the cells with snow are HRRR's.
-- **With RUC, the snow-covered and the bare part of a grid cell each keep their own temperature**, and patchy snow melts only with
-  the heat that reaches its covered part. A run that is carried on takes this up too.
+- A start from a source on pressure levels (GFS and others) takes the wind shear of a surface inversion only where the ground is colder than
+  the air at 2 m. Over high ground by day the wind of the lowest levels changes, by up to 0.15 m/s in a 3 km start over Colorado.
+- **With RUC, patchy snow melts only with the heat that reaches its covered part**, so the snow lasts as long as the heat allows.
+  Ordinary RUC runs with patchy snow or hail on the ground change; `GPUWM_RUC_SNOW_MELT_SHARE=0` melts it as 3.1.4 does.
+- With HRRR's form of the snow (`ruc_snow = "wrf_45"`), the temperature of a cell with patchy snow no longer depends on the length
+  of the step; `GPUWM_RUC_SNOW_PARTS=0` keeps the former form. A run that is carried on takes this and the melt up too.
 - **Goddard three-ice (`mp_physics = 97`), WSM7 (`mp_physics = 24`), Milbrandt-Yau (`mp_physics = 9`), CAM5 (`mp_physics = 11`), RCON
   (`mp_physics = 29`) and spectral bin (`mp_physics = 30`) microphysics, UW shallow convection (`shcu_physics = 2`) and the SASE boundary
   layer (`bl_pbl_physics = 900`) run in 32 bits by default.** `GPUWM_BINARY64=NAME` keeps a scheme in 64 bits, and a run that is
@@ -39,8 +52,14 @@ Changes of the numbers in a plain run:
   and coarser grids are the same.
 - A sounding starts from the pressure at the ground under its own levels, on every grid. The centre pressure of a cyclone does the same on
   grids finer than 2 km.
-- Fixed moist nests at 1 km or finer on their own terrain keep the pressure of the parent's storm.
-- `gpuwm downscale`: the parent supplies cloud and rain on the outer row only, and rain leaves the child with the outgoing wind.
+- Fixed moist nests of `gpuwm downscale` at 1 km or finer on their own terrain keep the pressure of the parent's storm.
+  `--no-parent-pressure`, or `pressure = "balanced"` in the child file, keeps the former start.
+- `gpuwm downscale` with dry theta (`use_theta_m = 0`) takes the fast steps of a main domain with any suite. The last digits change; with
+  the suite of the HRRR recipes every number stays.
+- `gpuwm downscale`: rain no longer collects along a nest's edge. The parent supplies cloud and rain on the outer row only, and rain
+  leaves the child with the outgoing wind. In one storm case at 1 km the largest hourly rain of the edge rows went from 1.36 to 0.96
+  times that of the rows further in. In one storm day at 333 m, gusts of storms that enter a small standing nest came out closer to
+  those of a larger nest; 2 m temperature and echo were slightly farther from it.
 - A nest that is born or moves during a run gets drop numbers that fit its rain.
 - The adaptive time step reads the wind on both faces of a cell. A storm nest shortens its remaining steps as soon as a completed step
   exceeds a wind limit, also in an ensemble member and after a restart.
@@ -55,6 +74,11 @@ Changes of the numbers in a plain run:
   Such runs go in tiles and are carried on; 2 m temperature changes near those lakes.
 - `gpuwm downscale --follow`: where a two-way nest of the parent changed the ground a little (25 m at most), the child keeps one
   ground for its whole run, with the air at its height.
+- A large-eddy nest that follows a storm takes the depth and the levels of its inflow perturbation from where it stands now. A run
+  carried on from a checkpoint gives the same words as the whole run.
+- WDM6 (`mp_physics = 16`) takes the source's own numbers of cloud and rain drops per cubic metre, at the start and at the edge.
+- Irrigation with `bldt` above 0 adds the water of the whole time between two calls of the surface scheme.
+- Nests of `gpuwm go --storm-nests` and `--nest-at` at 250 m and finer: see Nests.
 
 Time and card memory, with the same numbers in the files:
 
@@ -100,8 +124,6 @@ Nests (docs/public/DOWNSCALE.md):
 - `gpuwm downscale --follow-target path --follow-path-again` reads the path file again before each move.
 - The maps of a nest that starts during the run, a storm nest among them, are drawn while the run goes on and stand on its page; its
   frames are announced like those of every other domain.
-- A large-eddy nest that follows a storm takes the depth and the levels of its inflow perturbation from where it stands now. A run
-  carried on from a checkpoint gives the same words as the whole run.
 - A nest left out of `[static.highres]` by `except_domains` starts where `geog_data_res` of the domain around it names
   `cglc_modis_lcz`; it takes the other datasets of that list.
 - `gpuwm downscale --nssl-snow-number` sets where snow without a number takes the value of WRF 4.7.0, as `nssl_snow_number` does in
@@ -150,6 +172,15 @@ Other:
 - Windows: a configuration with accented letters in a folder's name is written so that it can be read again; an ensemble with RRFS
   members prepares its members; column files of a run that is carried on need no symbolic links; the `auxhist` files have
   underscores instead of colons in their names there; `gpuwm verify-ensemble` runs to its end.
+- A Windows computer without an NVIDIA driver plans forecasts: `gpuwm domain --card 16gb` and `gpuwm check --card 16gb` run to their
+  end there, and `gpuwm go` says that it needs a card.
+- Windows: the first downloads on a new computer take turns at an archive that allows one connection (NSIDC), as later ones do.
+
+Known limits:
+- With RUC, where more than 3 mm of snow lie in patches, 2 m temperatures at midday can be several degrees too low.
+- The comparison of nest edges at 333 m rests on one storm, one place, two placements of the small nest, no observations.
+- Windows and WSL2 let a forecast in tiles use about half of the main memory, as in 3.1.4: 1760 x 1408 x 49 points do not fit 64 GB
+  there.
 
 ## 3.1.4 (2026-12-30)
 

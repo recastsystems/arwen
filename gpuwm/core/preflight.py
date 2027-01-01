@@ -3586,6 +3586,9 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # samf_shal, ugwpv1_gsldrag) compiles alone and left this set on 2026-12-12 with
     # rows test host B's RTX 5090 read (kernel_frame_recordings, E3_STANDALONE_FRAMES).
     "gfs_radiation_inputs", "gfs_v17_start",
+    # The suite hrrr_next (experimental, opt-in): whole programs their own modules compile without the shared preamble,
+    # charged as named_suite_* in CHAINED_TRANSLATION_UNIT_FRAMES.
+    "wet_hail", "land_flux", "rad_shade", "winter_pbl", "mynn_v611", "ruc_8c9f1a8",
     # The fork Thompson unit (thompson_version = "wrf_39_noaa") launches
     # only through gpuwm/core/thompson_fork.py's own NVRTC compile
     # (its MODULE_OPTIONS).  The loader's default-option standalone
@@ -3966,6 +3969,16 @@ CHAINED_TRANSLATION_UNIT_FRAMES: dict[str, ChainedTranslationUnitFrame] = {
         module="acm2pbl_composed",
         max_local_size_bytes=32,
         covers=frozenset({"acm2pbl"})),
+    # The suite hrrr_next, each unit as its module compiles it (KERNEL_OPTIONS): the widest of all its kernels as the driver
+    # gives it, RTX 5090 (sm_120) and RTX 4090 (sm_89), NVRTC 13.4.92, 2026-12-30.  The column arrays lie in work memory
+    # of the pool (column_suite_workspace_bytes).
+    "named_suite_mynn": ChainedTranslationUnitFrame(
+        module="named_suite_mynn", max_local_size_bytes=2336, covers=frozenset({"mynn_v611"})),
+    "named_suite_land": ChainedTranslationUnitFrame(
+        module="named_suite_land", max_local_size_bytes=912, covers=frozenset({"ruc_8c9f1a8"})),
+    "named_suite_stages": ChainedTranslationUnitFrame(
+        module="named_suite_stages", max_local_size_bytes=8,
+        covers=frozenset({"wet_hail", "land_flux", "rad_shade", "winter_pbl"})),
 }
 
 _seen_covers: set[str] = set()
@@ -4743,6 +4756,12 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.add("lake")
     if int(getattr(dc.run, "sf_ocean_physics", 0)) == 1:
         modules.add("oml")
+    if int(dc.run.bl_pbl_physics) == 5 and dc.run.bl_mynn_version == "mynn_v611":
+        modules.add("named_suite_mynn")
+    if int(dc.run.sf_surface_physics) == 3 and dc.run.ruc_version == "ruc_8c9f1a8":
+        modules.add("named_suite_land")
+    if dc.run.wet_hail or dc.run.land_flux or dc.run.rad_shade or dc.run.winter_pbl:
+        modules.add("named_suite_stages")
     mp_physics = int(dc.run.mp_physics)
     from gpuwm.thompson_generations import CLASSIC_GENERATIONS
     classic_generation = (CLASSIC_GENERATIONS.get(getattr(dc.run,"thompson_version","wrf_461"))
@@ -5405,6 +5424,7 @@ def column_workspace_bytes(
             + cam5_column_workspace_bytes(exp)
             + acm2pbl_column_workspace_bytes(exp, profile=profile)
             + mrf_column_workspace_bytes(exp, profile=profile)
+            + column_suite_workspace_bytes(exp)
             + gbmpbl_column_workspace_bytes(exp, profile=profile)
             + gfs_pbl_column_workspace_bytes(exp, profile=profile)
             + keps_column_workspace_bytes(exp, profile=profile)
@@ -5721,6 +5741,41 @@ def mrf_column_workspace_bytes(
         columns = min(int(dc.run.nx) * int(dc.run.ny), tile_cap)
         worst = max(worst, mrf_workspace_floats(int(dc.run.nz), columns) * 4)
     return int(worst)
+
+
+def column_suite_work_bytes(run: RunConfig) -> int:
+    """The widest work memory MYNN-EDMF 6.1.1, RUC 8c9f1a8 and the wet hail stage ask for in one call on this domain.
+
+    They run one after another and give it back, so the widest is what they hold (gpuwm.core.transient_block.lent)."""
+    nz, columns, asked = int(run.nz), int(run.nx) * int(run.ny), [0]
+    if int(run.bl_pbl_physics) == 5 and run.bl_mynn_version == "mynn_v611":
+        from gpuwm.core.mynn_v611_gpu import least_arena_bytes
+        asked.append(least_arena_bytes(nz, columns))
+    if int(run.sf_surface_physics) == 3 and run.ruc_version == "ruc_8c9f1a8":
+        from gpuwm.core.ruc_8c9f1a8_gpu import arena_bytes
+        asked.append(arena_bytes(int(run.num_soil_layers), columns))
+    if getattr(run, "wet_hail", False):
+        from gpuwm.core.wet_hail import held_bytes
+        asked.append(held_bytes(nz, columns))
+    return max(asked)
+
+
+def column_suite_workspace_bytes(exp: ExperimentConfig, *, card_free_bytes: int | None = None) -> int:
+    """What the schemes of ``hrrr_next`` hold in the arena the domains of a nest share, or zero.
+
+    THE BREAKAGE THIS PREVENTS (30 Dec 2026): the check admitted 320 x 320 x 49 with one nest on 13.4 GiB and the run ended
+    after three steps, for TEMPO's work block and these schemes' were in no sum.  A domain that runs alone has them in its
+    transient block, which :func:`transient_block_credit_bytes` counts.
+    """
+    from gpuwm.core import arwen_plus
+    from gpuwm.core.transient_block import radiation_borrows_config
+    if len(exp.domains) == 1 and radiation_borrows_config(exp.domains[0].run, domains=1):
+        return 0
+    from gpuwm.named_suite import quick_shared_kernels
+    return max((max(column_suite_work_bytes(dc.run), arwen_plus.tempo_work_bytes(dc.run, room=card_free_bytes)
+                    if quick_shared_kernels(dc.run) else 0) for dc in exp.domains), default=0)
+
+
 def ksas_column_workspace_bytes(exp: ExperimentConfig) -> int:
     """Device bytes the SAS-family cumulus workspace holds, or zero.
 
@@ -7529,7 +7584,7 @@ def _priced_as_run(estimate):
 
 
 @_priced_as_run
-def transient_block_credit_bytes(exp, *, resident_threads=None) -> int:
+def transient_block_credit_bytes(exp, *, resident_threads=None, card_free_bytes: int | None = None) -> int:
     """What the itemization over-counts where MYNN and the legacy RRTMG
     engines borrow one transient block (gpuwm.core.transient_block).
 
@@ -7541,7 +7596,7 @@ def transient_block_credit_bytes(exp, *, resident_threads=None) -> int:
     that does not borrow (several domains, another PBL, the generated MYNN
     solvers), so their estimates are unchanged.
     """
-    parts = _transient_block_parts(exp, resident_threads=resident_threads)
+    parts = _transient_block_parts(exp, resident_threads=resident_threads, card_free_bytes=card_free_bytes)
     if parts is None:
         return 0
     declared, held, take, column_work, zeros = parts
@@ -7552,7 +7607,7 @@ def transient_block_credit_bytes(exp, *, resident_threads=None) -> int:
     return max(0, declared + take - max(held, take)) + zeros
 
 
-def _transient_block_parts(exp, *, resident_threads=None):
+def _transient_block_parts(exp, *, resident_threads=None, card_free_bytes: int | None = None):
     """``(declared, held, take, column work, zeros)`` of the block of a lone domain; None where nobody borrows one."""
     from gpuwm.core.transient_block import radiation_borrows_config
     domains = tuple(exp.domains)
@@ -7565,10 +7620,15 @@ def _transient_block_parts(exp, *, resident_threads=None):
     from gpuwm.core.mynn_pbl_scratch import (
         mynn_pbl_borrowed_bytes, mynn_pbl_shared_zero_saving)
     from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
-    chunk = mynn_pbl_column_chunk(cfg)
-    declared, held = mynn_pbl_borrowed_bytes(
-        chunk, int(cfg.nz), bl_mynn_version=version)
-    zeros = mynn_pbl_shared_zero_saving(chunk, int(cfg.nz), bl_mynn_version=version)
+    suite = column_suite_work_bytes(cfg)
+    if version == "mynn_v611":
+        declared, held, zeros = 0, 0, 0     # it keeps no slots of its own
+    else:
+        chunk = mynn_pbl_column_chunk(cfg)
+        declared, held = mynn_pbl_borrowed_bytes(
+            chunk, int(cfg.nz), bl_mynn_version=version)
+        zeros = mynn_pbl_shared_zero_saving(chunk, int(cfg.nz), bl_mynn_version=version)
+    held = max(held, suite)
     take = 0
     if (4 in radiation_scheme_ids(cfg)
             and rrtmg_variant(cfg) == RRTMG_VARIANT_LEGACY):
@@ -7580,7 +7640,7 @@ def _transient_block_parts(exp, *, resident_threads=None):
             longwave=ids[0] == 4, shortwave=ids[1] == 4)
     from gpuwm.core import arwen_plus
     from gpuwm.core import fast_sbm_room
-    column_work = arwen_plus.tempo_work_bytes(cfg)
+    column_work = max(suite, arwen_plus.tempo_work_bytes(cfg, room=card_free_bytes))
     if fast_sbm_room.borrows(cfg):      # the spectral bins' transport and scheme, one after the other
         column_work = max(column_work, fast_sbm_room.work_bytes(cfg))
         declared += fast_sbm_room.declared_bytes(cfg)
@@ -7758,6 +7818,26 @@ def fit_convection_scratch(estimate, exp, card_free_bytes: int, *, tile_buffer: 
         estimate, **counted,
         non_pool_device_bytes=estimate.non_pool_device_bytes - cut,
         column_workspace_bytes=max(0, estimate.column_workspace_bytes - cut))
+
+
+def with_the_cards_work_block(estimate, reserve, exp, card_free_bytes: int):
+    """``estimate`` and ``reserve`` with the work block TEMPO of ``hrrr_next`` takes on a card with that much room.
+
+    THE BREAKAGE THIS PREVENTS (31 Dec 2026): the allocation gate read the block at its widest, 3.5 GiB more than the run
+    takes on a 16 GB card, so ``gpuwm check`` refused the file ``gpuwm domain`` had just sized for that card.
+    """
+    threads = getattr(estimate.local_memory_profile, "resident_thread_capacity", None)
+    credit = (transient_block_credit_bytes(exp, resident_threads=threads, card_free_bytes=card_free_bytes)
+              - transient_block_credit_bytes(exp, resident_threads=threads))
+    beside = column_suite_workspace_bytes(exp) - column_suite_workspace_bytes(exp, card_free_bytes=card_free_bytes)
+    if not credit and not beside:
+        return estimate, reserve
+    fitted = replace(estimate, transient_block_credit_bytes=estimate.transient_block_credit_bytes + credit,
+                     non_pool_device_bytes=estimate.non_pool_device_bytes - beside,
+                     column_workspace_bytes=estimate.column_workspace_bytes - beside)
+    kept = math.ceil(POOL_RESERVED_OVER_ESTIMATE_FRACTION * (estimate.alloc_estimate_bytes - fitted.alloc_estimate_bytes))
+    return fitted, replace(reserve, device_overhead_bytes=max(0, reserve.device_overhead_bytes - beside),
+                           retention_residual_bytes=max(0, reserve.retention_residual_bytes - kept))
 
 
 def borrowed_history_snapshot_bytes(exp) -> int:
@@ -14027,9 +14107,15 @@ def estimate_experiment(
                           if profile is None else profile)),
         physics_tables_bytes=experiment_thompson_coefficient_bytes(exp) + (sum(((n * 4 + 511) // 512) * 512 for n in (10789, 7501, 7501, 43, 17, 1)) if any(int(dc.run.mp_physics) == 95 for dc in exp.domains) else 0),
         transient_block_credit_bytes=transient_block_credit_bytes(
-            exp, resident_threads=device_profile.resident_thread_capacity),
+            exp, resident_threads=device_profile.resident_thread_capacity, card_free_bytes=card_free_bytes),
         history_snapshot_bytes=borrowed_history_snapshot_bytes(exp),
     )
+    if card_free_bytes is not None:
+        # TEMPO's work block is by the card's room (gpuwm.core.arwen_plus.tempo_work_cap).
+        less = column_suite_workspace_bytes(exp) - column_suite_workspace_bytes(exp, card_free_bytes=card_free_bytes)
+        if less:
+            estimate = replace(estimate, non_pool_device_bytes=estimate.non_pool_device_bytes - less,
+                               column_workspace_bytes=estimate.column_workspace_bytes - less)
     if not tile_buffer:
         estimate = price_cumulus_whole(estimate, exp)
     if (allow_main_workspace and not tile_buffer and len(exp.domains) == 1
@@ -14986,6 +15072,7 @@ def run_alloc_preflight(
 
     pool = cp.get_default_memory_pool()
     free_before, total = cp.cuda.runtime.memGetInfo()
+    estimate = with_the_cards_work_block(estimate, reserve, exp, free_before)[0]
     # Growth from entry, not the pool's absolute level: the estimate prices
     # THIS run's allocations, and free_before/free_at_peak are already a
     # delta.  Breakage it prevents (2.9.4 R6 sweep, RTX 5070 Ti, 2026-10-22):
@@ -16541,6 +16628,9 @@ def _check_main(args) -> int:
     prepared = _prepared_check_inputs(args)
     exp = (prepared.experiment if prepared is not None
            else _load_experiment_any(args.config))
+    from gpuwm.named_suite import refuse_exact_numerics
+    for domain in exp.domains:   # the check says it before anything is downloaded
+        refuse_exact_numerics(domain.run)
     if getattr(args, "met_em", None) is None:   # that door wrote the options into the file it checks
         from gpuwm.core.streaming import with_tiles_mode
         exp = with_tiles_mode(exp, getattr(args, "tiles", None), getattr(args, "tiles_vram_gib", None))
@@ -17085,6 +17175,16 @@ def _check_main(args) -> int:
             if args.reserve_gib is None:
                 reserve = replace(reserve, device_overhead_bytes=(
                     reserve.device_overhead_bytes - cut))
+            gates = evaluate_alloc_gates(
+                measured_used_bytes=measured_used,
+                estimate_bytes=estimate.alloc_estimate_bytes,
+                measured_free_bytes=free, reserve=reserve)
+        # One work block of the suite's TEMPO on the page, the one the envelope below prices on this card.
+        fitted, fitted_reserve = with_the_cards_work_block(estimate, reserve, exp, free)
+        if fitted is not estimate:
+            estimate = fitted
+            if args.reserve_gib is None:
+                reserve = fitted_reserve
             gates = evaluate_alloc_gates(
                 measured_used_bytes=measured_used,
                 estimate_bytes=estimate.alloc_estimate_bytes,

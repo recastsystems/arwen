@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from gpuwm import downscale_pricing as dp
-from gpuwm.core import preflight as pf, regional_speed, streaming as st
+from gpuwm.core import arwen_plus, preflight as pf, regional_speed, streaming as st
 from gpuwm.core.mynn_pbl_scratch import mynn_pricing_memory
 from gpuwm.core.child_memory import child_forcing_words
 from tilestream import autoplan as ap, spec
@@ -96,10 +96,12 @@ def price(cfg, machine, **kw):
     (750, 660, 49, 18, 0), (699, 630, 65, 18, 1),
     (300, 1800, 49, 8, 0), (1791, 297, 40, 18, 1),
 ])
-@pytest.mark.parametrize("moist_theta", [1, 0])
-def test_forced_host_windows_and_their_exact_cost(window_machine, args, moist_theta, edge_cache, monkeypatch):
-    """Tiles asked for with "on": a nest with moist theta runs the windows expected to be fastest, as under "auto", and
-    any other nest the fewest that fit."""
+@pytest.mark.parametrize("moist_theta, fast", [(1, True), (0, True), (0, False)], ids=["moist theta", "dry theta", "ordinary"])
+def test_forced_host_windows_and_their_exact_cost(window_machine, args, moist_theta, fast, edge_cache, monkeypatch):
+    """Tiles asked for with "on": a nest that takes the fast steps by itself runs the windows expected to be fastest, as
+    under "auto", and any other nest the fewest that fit."""
+    if not fast:
+        monkeypatch.setattr(arwen_plus, "_automatic_child", lambda cfg: False)
     cfg = child(*args, moist_theta=moist_theta)
     p, env = price(cfg, window_machine, mode="on", store="host")
     d = p.decision
@@ -108,7 +110,7 @@ def test_forced_host_windows_and_their_exact_cost(window_machine, args, moist_th
                                 machine=window_machine)
     fp = ap.with_build_budget(ap.host_snapshot_reserve(fp), d.budget_bytes)
     shapes = ap._window_shapes(cfg, d.halo, 4.)
-    if moist_theta:
+    if fast:
         # Fewer windows fit too; what the smaller ones leave free holds more fields on the card, which is faster.
         taken = d.detail["predicted_ms"]
         with monkeypatch.context() as patch:

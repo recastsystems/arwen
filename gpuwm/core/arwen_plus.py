@@ -229,6 +229,29 @@ def in_nest(cfg):
         _NEST.reset(token)
 
 
+def these_parts(*parts) -> _Suite:
+    """What :func:`with_parts` takes: these parts of :data:`PARTS` on, every other off.  Keep the one object for a run."""
+    unknown = sorted(set(parts) - set(PARTS))
+    if unknown:
+        raise ValueError(f"no such part of ArWen+: {', '.join(unknown)}; the parts are {', '.join(PARTS)}")
+    return _Suite("1", off=frozenset(PARTS) - frozenset(parts))
+
+
+@contextmanager
+def with_parts(suite):
+    """Questions about the parts are answered by ``suite`` (:func:`these_parts`) in here, on this thread.
+
+    For a host that runs ArWen's columns inside a model of its own (woof-nam, gpuwm-hex) and wants a part for one suite.
+    BREAKAGE PREVENTED: such a host wrote ``ARWEN_PLUS=1`` into the environment, and every other suite, nest and member
+    of the process ran other kernels from then on.  ``ARWEN_PLUS=0``, or a part set to 0, still turns it off."""
+    token = _NEST.set(suite)
+    try:
+        with settled.outside_the_step():
+            yield
+    finally:
+        _NEST.reset(token)
+
+
 @contextmanager
 def beside_others():
     """What is settled in here is this thread's own: for the preparations of an ensemble, which run side by side.
@@ -699,14 +722,26 @@ def _automatic_child(cfg) -> bool:
 
     A nest with moist theta takes the parts a main domain takes (:func:`moist_coordinates`); each part still answers
     for its own settings (:func:`holds`), and a suite outside :data:`_CHILD_SETS` keeps the words of its ordinary
-    steps (:func:`ordinary_words`).
+    steps (:func:`ordinary_words`).  So does one with dry theta (:func:`dry_child`), to rounding.
     """
-    if planned_child(cfg):
+    if planned_child(cfg) or dry_child(cfg):
         return True
     # THE BREAKAGE: only Thompson (8) and NSSL (18) with the MYNN of WRF 4.6.1, RUC and RTE counted.  Every other
     # suite of a downscale nest ran each step on the ordinary kernels, though the same suite on a main domain did not.
     # Nudging to observations stays ordinary: no nest with it was compared.
     return moist_coordinates(cfg) and not cfg.obs_nudge_opt
+
+
+def dry_child(cfg) -> bool:
+    """A nest with dry theta below a boundary-layer scheme: the parts a main domain with its settings takes.
+
+    THE BREAKAGE: with dry theta only the aerosol-aware row of :data:`_CHILD_SETS` counted.  A 1 km nest of a suite with
+    TEMPO took the ordinary steps, 470 ms each where a main domain of its size and suite takes 330.
+    A nest without a boundary-layer scheme answers in :func:`les_child`.
+    """
+    return (not getattr(cfg, "use_theta_m", 0) and bool(getattr(cfg, "bl_pbl_physics", 0))
+            and bool(getattr(cfg, "specified", False)) and not getattr(cfg, "nested", False)
+            and not getattr(cfg, "obs_nudge_opt", 0) and any(holds(part, cfg) for part in DYNAMICS))
 
 
 def planned_child(cfg) -> bool:
@@ -718,13 +753,7 @@ def planned_child(cfg) -> bool:
     if les_child(cfg):
         return True
     if not getattr(cfg, "use_theta_m", 0):
-        return (getattr(cfg, "mp_physics", None) == 28
-                and cfg.specified and not cfg.nested and not cfg.dfi_opt and not cfg.chem_sets
-                and cfg.moist and cfg.moist_cq and cfg.momentum_adv_opt == 1
-                and cfg.moist_adv_opt == cfg.scalar_adv_opt == 1
-                and not cfg.use_adaptive_time_step and not cfg.obs_nudge_opt
-                and not cfg.cu_physics and not cfg.shcu_physics
-                and _child_set(cfg) is not None)
+        return aerosol_row(cfg) and not cfg.use_adaptive_time_step
     # The general forecast gates also allow other orders, WENO, implicit
     # vertical transport and different physics. No storage plan is
     # measured with those, and none with diff_opt = 2.
@@ -736,6 +765,16 @@ def planned_child(cfg) -> bool:
             and not cfg.cu_physics and not cfg.shcu_physics and not cfg.obs_nudge_opt
             and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
             and cfg.ra_lw_physics in (-1, 4) and cfg.ra_sw_physics in (-1, 4))
+
+
+def aerosol_row(cfg) -> bool:
+    """The dry-theta nest of the HRRR recipes, on a fixed or a variable step: it keeps the parts of its own row."""
+    return (getattr(cfg, "mp_physics", None) == 28 and not cfg.use_theta_m
+            and cfg.specified and not cfg.nested and not cfg.dfi_opt and not cfg.chem_sets
+            and cfg.moist and cfg.moist_cq and cfg.momentum_adv_opt == 1
+            and cfg.moist_adv_opt == cfg.scalar_adv_opt == 1 and not cfg.obs_nudge_opt
+            and not cfg.cu_physics and not cfg.shcu_physics
+            and _child_set(cfg) is not None)
 
 
 #: One downscale child of each kind that takes the fused steps, beside its row of :data:`_CHILD_SETS`.  Only the words
@@ -756,8 +795,10 @@ def _child_kinds(cfg) -> list[dict]:
     if not getattr(cfg, "bl_pbl_physics", 0):
         return []
     dry, *moist = ({key: values[0] for key, values in schemes.items()} for _, schemes in _CHILD_SETS)
-    return [{**_CHILD_COMMON, **dry},
-            *({**_CHILD_MOIST, "diff_opt": 1, "km_opt": 4, "damp_opt": 3, **row} for row in moist)]
+    kinds = [{**_CHILD_COMMON, **dry},
+             *({**_CHILD_MOIST, "diff_opt": 1, "km_opt": 4, "damp_opt": 3, **row} for row in moist)]
+    # Of two equal answers the one that leaves the nest its form of theta.
+    return sorted(kinds, key=lambda kind: kind["use_theta_m"] != getattr(cfg, "use_theta_m", 0))
 
 
 def child_settings(cfg) -> dict:
@@ -792,8 +833,6 @@ def child_settings(cfg) -> dict:
 def child_line(cfg) -> str:
     """The sentence of a downscale child that runs the ordinary steps: which of its settings do that."""
     said = [f"{key} = {getattr(cfg, key)}" for key in child_settings(cfg)]
-    if len(said) > 6:
-        said[6:] = [f"{len(said) - 6} more"]
     where = f"d{int(getattr(cfg, 'grid_id', 1) or 1):02d} ({float(cfg.dx) / 1000.0:g} km)"
     return (f"{where} runs the ordinary steps, not the fast ones, because of: "
             + ("; ".join(said) or "no fast form of them is checked for this nest")
@@ -840,7 +879,8 @@ def settle_child(cfg, *, ordinary: bool = False) -> None:
 
 def opened_nest(cfg) -> bool:
     """Whether this nest has the parts only because its suite outside :data:`_CHILD_SETS` was opened.  Its words are the
-    ordinary steps' words, so the run may take either (:func:`gpuwm.downscale_pricing.price_child`)."""
+    ordinary steps' words, with dry theta to rounding, so the run may take either
+    (:func:`gpuwm.downscale_pricing.price_child`)."""
     suite = _own_suite(cfg)
     return suite is not None and suite.ordered
 
@@ -850,7 +890,7 @@ def say_no_room(cfg, missing: int | None) -> None:
     line = (f"d{int(getattr(cfg, 'grid_id', 1) or 1):02d} runs the ordinary steps after all, not the fast ones: the free card "
             "memory has no room for their work array"
             + (f", {-(-missing // 2**20)} MiB are missing" if missing else "")
-            + ". The forecast is the same; only the step takes longer.")
+            + f". The forecast is the same{'' if getattr(cfg, 'use_theta_m', 0) else ' to rounding'}; only the step takes longer.")
     if line not in _SAID:
         _SAID.add(line)
         import sys
@@ -871,7 +911,7 @@ def _settle_child(cfg) -> None:
         if line:
             _say_child(line)
         return
-    if automatic and cfg.mp_physics == 28 and not cfg.use_theta_m:
+    if automatic and aerosol_row(cfg):
         # Preserve the row across the inventory's nested priced_for
         # call, the child launcher, and libraries built without cfg.
         _hold(parts=_child_set(cfg)[0])
@@ -1026,6 +1066,7 @@ _MOIST_PARTS = frozenset(("ARWEN_PLUS_ADVECTION", "ARWEN_PLUS_MIXING", "ARWEN_PL
 #: Each row names the required parts and the schemes of one offline child.
 #: The dry-theta aerosol row keeps the ordinary momentum transport,
 #: forcing and GSD MYNN. Those three alternatives change output words.
+#: Another nest with dry theta takes a main domain's parts (:func:`dry_child`).
 _CHILD_SETS = (
     (frozenset((
         "ARWEN_PLUS_ACOUSTIC",
@@ -1497,10 +1538,20 @@ TEMPO_COLUMN_BYTES_PER_LEVEL = 719
 
 
 @_of_its_nest
-def tempo_work_bytes(cfg) -> int:
-    """What the fused TEMPO borrows of the transient block for ``cfg``'s domain; 0 where it does not run."""
+def tempo_work_cap(room: int) -> int:
+    """The widest work block of the fused TEMPO of ``hrrr_next`` for ``room`` bytes a process can have on its card."""
+    return (11 << 29) if room >= (22 << 30) else (2 << 30) if room >= (13 << 30) else (1 << 30)
+
+
+def tempo_work_bytes(cfg, *, room: int | None = None) -> int:
+    """What the fused TEMPO borrows of the transient block for ``cfg``'s domain; 0 where it does not run.
+
+    ``room``: the free memory of the card the check was asked about, which bounds the block of ``hrrr_next``."""
     if not on("ARWEN_PLUS_TEMPO", cfg):
         return 0
+    from gpuwm.named_suite import quick_shared_kernels
+    if room is not None and quick_shared_kernels(cfg):
+        return min((int(cfg.ny) * int(cfg.nx) + 64) * (int(cfg.nz) + 2) * TEMPO_COLUMN_BYTES_PER_LEVEL, tempo_work_cap(int(room)))
     # The runtime takes at most its work block (gpuwm.core.arwen_plus_tempo._default_work_bytes: 5.5 GiB at most).
     return min((int(cfg.ny) * int(cfg.nx) + 64) * (int(cfg.nz) + 2) * TEMPO_COLUMN_BYTES_PER_LEVEL, 11 << 29)
 

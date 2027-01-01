@@ -220,12 +220,16 @@ class Lease:
 _CURRENT = threading.local()
 
 
+#: The MYNN versions whose work lies in the block: the split solver's, and 6.1.1 (:func:`lent`).
+BORROWERS = ("wrf_461", "gsd_41", "mynn_v611")
+
+
 def mynn_borrows(state, bl_mynn_version: str) -> bool:
-    """MYNN's split solver on a domain with no shared scratch arena (a
+    """MYNN's split solver, or 6.1.1, on a domain with no shared scratch arena (a
     single-domain run): its write-before-read slots borrow the block.  The
     nested runs' arena already shares those slots between domains, and the
     generated whole-column solvers (wrf_471, wrf_480) own their workspace."""
-    return (bl_mynn_version in ("wrf_461", "gsd_41")
+    return (bl_mynn_version in BORROWERS
             and hasattr(state, "transient_block")
             and getattr(state, "_scratch_arena", None) is None)
 
@@ -235,7 +239,7 @@ def radiation_borrows_config(run, *, domains: int) -> bool:
     estimator's side of the same rule): one domain, MYNN's split solver."""
     return (int(domains) == 1
             and int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
-            and getattr(run, "bl_mynn_version", "wrf_461") in ("wrf_461", "gsd_41"))
+            and getattr(run, "bl_mynn_version", "wrf_461") in BORROWERS)
 
 
 def radiation_borrows(state, cfg) -> bool:
@@ -244,6 +248,46 @@ def radiation_borrows(state, cfg) -> bool:
     configuration keeps its per-call pool workspace exactly as before."""
     return (int(getattr(cfg, "bl_pbl_physics", 0) or 0) == 5
             and mynn_borrows(state, getattr(cfg, "bl_mynn_version", "wrf_461")))
+
+
+@contextlib.contextmanager
+def lent(state, owner: str, least: int, most: int = 0):
+    """The work memory of one call of a scheme: ``(array, bytes)``, ``array(shape, dtype)`` carving what the call needs.
+
+    A domain that runs alone lends its block. The domains of a nest step one after another and share the arena of the
+    card's column schemes (:mod:`gpuwm.core.column_scratch`), as a call without a state does. A scheme that is faster with
+    more room says ``most``: it gets what the block has already, up to that, and never makes it larger than ``least``.
+
+    THE BREAKAGE THIS PREVENTS (30 Dec 2026, hrrr_next, 320 x 320 x 49): MYNN 6.1.1 took 40 % of the free memory at the
+    first step and kept it, beside TEMPO's block, RUC's and the hail stage's, and the run ended in that step on 11 GiB.
+    """
+    import cupy as cp
+    block = None
+    if hasattr(state, "transient_block") and getattr(state, "_scratch_arena", None) is None:
+        block = state.transient_block()
+    if block is not None and block.active is None and not cp.cuda.get_current_stream().is_capturing():
+        size = max(int(least), min(int(most), max(block.capacity, int(block.high_water))))
+        lease = block.lease(owner, size)
+        try:
+            yield lease.array, size
+        finally:
+            lease.close()
+        return
+    from gpuwm.core import column_scratch
+    size = max(int(least), min(int(most), column_scratch.held_bytes()))
+    whole, at = column_scratch.borrow(size), 0
+
+    def array(shape, dtype):
+        nonlocal at
+        dtype = np.dtype(dtype)
+        count = int(np.prod(shape, dtype=np.int64))
+        start = _round_up(at, ALIGN)
+        at = start + count * dtype.itemsize
+        if at > size:
+            raise ValueError(f"{owner}: its work arrays need more than the {size:,} bytes it asked for")
+        return whole[start:at].view(dtype).reshape(shape)
+
+    yield array, size
 
 
 def current_block() -> TransientBlock | None:

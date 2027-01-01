@@ -69,10 +69,11 @@ saying which and runs the ordinary kernels. A run that asked for it by name is r
 is under strict numerics and `GPUWM_WRF_EXACT=1`, and with the switches that replace the same kernels:
 `GPUWM_RK3_GRAPH`, `GPUWM_MYNN_W30`, `GPUWM_MICRO_W30`, `GPUWM_STORM_SCALE_FAST`, `GPUWM_MULTIRATE_PHYSICS`.
 
-**Downscale nests.** `gpuwm downscale` takes the fused steps for a nest with moist theta and any scheme a main domain takes
-them with, and writes every word of its ordinary steps; with dry theta it takes them for the aerosol-aware suite of the HRRR
-recipes. Another nest, or one with observation nudging, runs the ordinary steps, writes the same forecast to rounding, and
-prints one line at its start with the settings that keep it there, for example `use_theta_m = 0`. A nest that is too big for
+**Downscale nests.** `gpuwm downscale` takes the fused steps for a nest with any suite a main domain takes them with. With
+moist theta it writes every word of its ordinary steps. With dry theta it takes the parts of a main domain with its settings
+and writes the forecast of the ordinary steps to rounding; the aerosol-aware suite of the HRRR recipes keeps a shorter list of
+parts, which writes every word of them. A nest with observation nudging runs the ordinary steps, writes the same forecast to
+rounding, and prints one line at its start with the settings that keep it there. A nest that is too big for
 the card only by the work array of the fused steps runs the ordinary ones too, and says so.
 
 ## Measured

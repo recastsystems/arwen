@@ -600,13 +600,18 @@ def mynn_pbl_step(
                 check_tendencies(result)
             return result
 
+    from gpuwm.core import mynn_w30
+    v611 = options.get("bl_mynn_version") == "mynn_v611"
+    # The whole domain in one launch on the model's own arrays: no work slots.
+    whole_611 = (v611 and first == 0 and last == ncol and not stochastic and not mynn_w30.enabled()
+                 and int(options.get("tke_budget", 0)) == 0)
     if state is None:
-        work = MynnPblScratch.standalone(chunk, nz)
+        work = None if whole_611 else MynnPblScratch.standalone(chunk, nz)
         tendencies = {name: cp.zeros((nz, ny, nx), dtype=DTYPE)
                       for name in MYNN_PBL_TENDENCY_FIELDS}
     else:
-        work = MynnPblScratch.from_state(state, chunk, nz,
-                                        bl_mynn_version=options.get("bl_mynn_version", "wrf_461"))
+        work = None if whole_611 else MynnPblScratch.from_state(
+            state, chunk, nz, bl_mynn_version=options.get("bl_mynn_version", "wrf_461"))
         tendencies = {
             name: state.scratch(shape, slot) for name, (slot, shape) in zip(
                 MYNN_PBL_TENDENCY_FIELDS,
@@ -625,7 +630,13 @@ def mynn_pbl_step(
     # share the wrapper staging below. wrf480 marks 4.8.0's driver changes.
     wrf480 = options.get("bl_mynn_version") == "wrf_480"
     wrf471 = options.get("bl_mynn_version") == "wrf_471" or wrf480
-    mixscalars_on = int(options.get("bl_mynn_mixscalars", 0)) == 1
+    rthraten_override = options.pop("rthraten_field", None)
+    mixscalars_on = (
+        int(options.get("bl_mynn_mixscalars", 0)) == 1
+        or (v611 and qn_scalars is not None
+            and (int(options.get("bl_mynn_mixaerosols", 0)) == 1
+                 or int(options.get("bl_mynn_mixnumcon", 0)) == 1))
+    )
     scalar_diffusion_on = scalar_pblmix == 1
     qn_source: dict[str, cp.ndarray] = {}
     qn_out: dict[str, cp.ndarray] = {}
@@ -642,6 +653,8 @@ def mynn_pbl_step(
         qn_out = {out_name: cp.zeros((nz, ny, nx), dtype=DTYPE)
                   for _, _, out_name in MYNN_MIXSCALARS_QN}
     if mixscalars_on:
+        if v611:      # no scheme here carries black carbon numbers, and 6.1.1 asks for each family by itself
+            options.setdefault("flag_qnbca", False)
         # The driver's fixture-pinned combo requires all five qn flags.
         for flag in ("flag_qnc", "flag_qni", "flag_qnwfa", "flag_qnifa",
                      "flag_qnbca"):
@@ -683,7 +696,6 @@ def mynn_pbl_step(
         # domain's, made once before the column pieces, so every piece
         # takes the same branch (one WRF tile spanning the domain).
         options = dict(options, initialize_qke=cycled_start_is_calm(source["qke"][0]))
-    from gpuwm.core import mynn_w30
     w30 = mynn_w30.enabled()
     if w30:
         mynn_w30.check_version(options.get("bl_mynn_version", "wrf_461"))
@@ -709,6 +721,30 @@ def mynn_pbl_step(
     # Reuse one dense prefix even when the last piece is shorter.
     zero_qnbca = (cp.zeros(piece * nz, dtype=DTYPE)
                   if mixscalars_on and fused is None else None)
+
+    if whole_611:
+        from gpuwm.core.mynn_v611_gpu import driver_direct_nz_nc
+        driver_direct_nz_nc(
+            source=source, out_state=out_state, flat_tendencies=flat_tendencies,
+            flat_columns=flat_columns, fields=fields, atmosphere=atmosphere,
+            w_full=w, qn_source=qn_source, qn_out=qn_out,
+            dx=dx, delt=float(delt), initflag=initflag, mp_physics=int(mp_physics),
+            options=options, rthraten_override=rthraten_override, state=state,
+        )
+        if diffuse is not None:
+            dz_f = source["dz"].T
+            rho_f = source["rho"].T
+            exch_f = out_state["exch_h"].T
+            for lo in range(first, last, piece):
+                hi = min(lo + piece, last)
+                diffuse(lo, hi, cp.asfortranarray(dz_f[lo:hi]), cp.asfortranarray(rho_f[lo:hi]), cp.asfortranarray(exch_f[lo:hi]))
+        if strips is not None:
+            strips.join(written_fields(options, fields, tendencies, qn_out))
+        result = dict(tendencies)
+        result.update(qn_out)
+        if check_tendencies is not None:
+            check_tendencies(result)
+        return result
 
     def walk():
         # The input piece is staged before any carried output is replaced.
@@ -787,6 +823,18 @@ def mynn_pbl_step(
                            ("dz", "u", "v", "w", "th", "p", "exner", "rho", "tk")})
             if options.get("bl_mynn_version", "wrf_461") == "gsd_41":
                 values.update({name: stage[name] for name in ("qv", "qc", "qi")})
+            elif v611:
+                values.update({name: stage[name] for name in ("qv", "qc", "qi", "qs")})
+                if w.shape[0] >= nz + 1:
+                    values["w"] = cp.asfortranarray(w[:nz + 1].reshape(nz + 1, ncol)[:, lo:hi].T)
+                if "p_interface" in atmosphere and atmosphere["p_interface"].shape[0] >= nz + 1:
+                    values["pint"] = cp.asfortranarray(atmosphere["p_interface"][:nz + 1].reshape(nz + 1, ncol)[:, lo:hi].T)
+                for _sf in ("qsfc", "ch", "znt"):
+                    if _sf in fields:
+                        values[_sf] = fields[_sf].reshape(ncol)[lo:hi]
+                _rth_src = rthraten_override if rthraten_override is not None else fields.get("rthraten")
+                if _rth_src is not None:
+                    values["rthraten"] = cp.asfortranarray(_rth_src.reshape(nz, ncol)[:, lo:hi].T)
             if w30:
                 # GPUWM_MYNN_W30=1: the columns are dry mixing ratios over dry-air
                 # density, in and out; no conversion either way.
@@ -844,6 +892,8 @@ def mynn_pbl_step(
                          flat_tendencies["dqc"], flat_tendencies["dqi"],
                          out_state["qc_bl"], out_state["qi_bl"],
                          np.int32(lo), np.int32(n), np.int32(ncol)))
+            elif v611:
+                pass  # NCAR MYNN-EDMF v6.1.1 performs pre_run and post_run internally on dry mixing ratios
             elif wrf480:
                 from gpuwm.core.mynn480_gpu import post_run
                 post_run(stage, out, delt, column_mass=options.get("mynn_column_mass", False))
@@ -877,7 +927,7 @@ def mynn_pbl_step(
                 if wrf471 and not wrf480 and options.get("icloud_bl",1)==0 and name in ("qc_bl","qi_bl","cldfra_bl"):
                     continue
                 put(target[:, lo:hi], out[name].T)
-            if wrf471:
+            if wrf471 or v611:
                 from gpuwm.core.mynn471_gpu import BUDGET, PLUMES
                 for name in (*BUDGET,*PLUMES):
                     if name in out and name in fields:

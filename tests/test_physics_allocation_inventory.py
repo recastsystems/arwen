@@ -2424,3 +2424,7 @@ def test_initial_gust_workspace_follows_the_actual_strip(monkeypatch):
         for key in ("GUST10", "MAX_GUST10"):
             assert np.all(made[key] == expected[:, None])
             assert not frame[key].any()
+
+
+# MYNN-EDMF 6.1.1 (bl_mynn_version = "mynn_v611"): its own diagnostic planes, allocated once at the start.
+_PHYSICS_ALLOCATION_INVENTORY['gpuwm/core/physics.py']['initialize_physics'] += 1

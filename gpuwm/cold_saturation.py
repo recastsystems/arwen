@@ -47,6 +47,8 @@ _CLAMP = re.compile(r"if\s*\(\s*(\w+)\s*<\s*-80\.0?f\s*\)\s*\1\s*=\s*-80\.0?f\s*
 _BARE = re.compile(r"(\b\w+\s*=\s*\w+\s*-\s*273\.1[56]f)(\s*;\s*(?:const\s+)?(?:float\s+|real\s+)?\w+\s*=\s*6\.11(?:239921|147274)f)")
 _TAKES_IT = re.compile(r"\(\s*(?:real|float)\s+(\w+)\s*\)\s*\Z")       # a fit that is handed the Celsius temperature
 _TRANSLATED = re.compile(r"(=\s*-\s*\w+\s*,\s*r__2\s*=\s*\*t\s*-\s*t0c\s*;\s*xc\s*=\s*max\(r__1\s*,\s*r__2\))(\s*;)")
+#: MYNN 6.1.1's: ``xc = mynn_max((float)(r6_neg(80.f)), (float)(r6_sub(t, t0c)));``
+_NAMED = re.compile(r"(\bxc\s*=\s*mynn_max\(\(float\)\(r6_neg\(80\.f\)\),\s*\(float\)\(r6_sub\(t,\s*t0c\)\)\))(\s*;)")
 _CALL = re.compile(r"\b\w+\s*=\s*\w+\s*\(")
 
 
@@ -113,6 +115,7 @@ def _taken_from_the_centre(head: str, body: str) -> str:
     new = _CLAMP.sub(lambda m: f"{m.group(0)} {m.group(1)} += {_SHIFT};", new)
     new = _BARE.sub(rf"\1 + {_SHIFT}\2", new)
     new = _TRANSLATED.sub(rf"\1 + {_SHIFT}\2", new)
+    new = _NAMED.sub(rf"\1 + {_SHIFT}\2", new)
     if new == body:
         handed = _TAKES_IT.search(head)
         if handed is None:

@@ -1,0 +1,216 @@
+--- a/rrtmg_fast_sw.cu
++++ b/rrtmg_fast_sw.cu
+@@ -145,21 +145,21 @@
+     const bool active = (tid < RSW_NGPT);
+     const int klev = nlayers;
+     const int n1 = nlayers + 1;
+     const real* exp_tbl = tab + RSW_T_EXP_TBL;
+     const real repclc = 1.0e-12f;
+ 
+     // 2 SMEM arrays: s_rup[n1][112] and s_rupd[n1][112] = 45.5 KB @ nl=51
+     extern __shared__ float sm[];
+     float* s_rup  = sm;
+     float* s_rupd = sm + n1 * RSW_NGPT;
+-    __shared__ float sh_red[2][4][5];
++    __shared__ float sh_red[2][4][10];
+ 
+     const size_t ob  = (size_t)col * RSW_NBND;
+     const size_t og  = (size_t)col * RSW_NGPT;
+     const size_t ogl = (size_t)col * nlayers * RSW_NGPT;
+     const size_t obl = (size_t)col * nlayers * RSW_NBND;
+     const size_t o1  = (size_t)col * n1;
+ 
+     const int ibm = active ? (ngb[tid] - 15) : 1;
+     const bool is_uv = active && (ibm >= 10 && ibm <= 13);
+     const bool is_ni = active && !is_uv;
+@@ -170,32 +170,33 @@
+     const real w_inc = active ? MU(MU(adjflux_v[ob + (ibm - 1)], sflux_v[og + tid]), prmu0) : 0.0f;
+ 
+     const real* pcldfmc_c = pcldfmc + ogl;
+     const real* taug_c    = taug_v + ogl;
+     const real* taur_c    = taur_v + ogl;
+     const real* ptaua_c   = ptaua + obl + (size_t)nlayers * (ibm - 1);
+     const real* pasya_c   = pasya + obl + (size_t)nlayers * (ibm - 1);
+     const real* pomga_c   = pomga + obl + (size_t)nlayers * (ibm - 1);
+ 
+     int any_cloud = 0;
++    int j_bot_cld = -1;
+ 
+     // ---- PASS 1A: CLEAR SKY BOTTOM-UP (computes s_rup, s_rupd) ------------
+     if (active) {
+         real rup_cur = palbp_b;
+         real rupd_cur = palbd_b;
+         s_rup[klev * RSW_NGPT + tid] = rup_cur;
+         s_rupd[klev * RSW_NGPT + tid] = rupd_cur;
+ 
+         for (int J = klev - 1; J >= 0; --J) {
+             int K = klev - 1 - J;
+             size_t pKw = (size_t)K * RSW_NGPT + tid;
+-            if (pcldfmc_c[pKw] > repclc) any_cloud = 1;
++            if (pcldfmc_c[pKw] > repclc) { any_cloud = 1; if (j_bot_cld < 0) j_bot_cld = J; }
+ 
+             real r_l, rd_l, t_l, td_l, dbt_l, dbt_nd_l;
+             real ztauc_d, zomcc_d, zgcc_d, ztauc_raw;
+             rsw_clear_layer_optics(
+                 taur_c[pKw], taug_c[pKw], ptaua_c[K], pomga_c[K], pasya_c[K],
+                 prmu0, inv_mu0, exp_tbl,
+                 r_l, rd_l, t_l, td_l, dbt_l, dbt_nd_l,
+                 ztauc_d, zomcc_d, zgcc_d, ztauc_raw);
+ 
+             real zref = DV(1.0f, SU(1.0f, MU(rupd_cur, rd_l)));
+@@ -242,26 +243,42 @@
+                     tdbt_cur = MU(tdbt_cur, dbt_l);
+                     nodel_cur = MU(nodel_cur, dbt_nd_l);
+                 }
+             }
+             const int buf = jk & 1;
+             float s_uvd   = rsw_wsum32(is_uv ? fd : 0.0f);
+             float s_nid   = rsw_wsum32(is_ni ? fd : 0.0f);
+             float s_uvdir = rsw_wsum32(is_uv ? nd : 0.0f);
+             float s_nidir = rsw_wsum32(is_ni ? nd : 0.0f);
+             float s_bbu   = rsw_wsum32(fu);
++            float c_uvd = 0.0f, c_nid = 0.0f, c_uvdir = 0.0f, c_nidir = 0.0f, c_bbu = 0.0f;
++            if (col_has_cloud) {
++                const bool clr_only = active && !any_cloud;
++                c_uvd   = rsw_wsum32((clr_only && is_uv) ? fd : 0.0f);
++                c_nid   = rsw_wsum32((clr_only && is_ni) ? fd : 0.0f);
++                c_uvdir = rsw_wsum32((clr_only && is_uv) ? nd : 0.0f);
++                c_nidir = rsw_wsum32((clr_only && is_ni) ? nd : 0.0f);
++                c_bbu   = rsw_wsum32(clr_only ? fu : 0.0f);
++            }
+             if (lane == 0) {
+                 sh_red[buf][warp_id][0] = s_uvd;
+                 sh_red[buf][warp_id][1] = s_nid;
+                 sh_red[buf][warp_id][2] = s_uvdir;
+                 sh_red[buf][warp_id][3] = s_nidir;
+                 sh_red[buf][warp_id][4] = s_bbu;
++                if (col_has_cloud) {
++                    sh_red[buf][warp_id][5] = c_uvd;
++                    sh_red[buf][warp_id][6] = c_nid;
++                    sh_red[buf][warp_id][7] = c_uvdir;
++                    sh_red[buf][warp_id][8] = c_nidir;
++                    sh_red[buf][warp_id][9] = c_bbu;
++                }
+             }
+             __syncthreads();
+             if (tid == 0) {
+                 float uvd   = sh_red[buf][0][0] + sh_red[buf][1][0] + sh_red[buf][2][0] + sh_red[buf][3][0];
+                 float nid   = sh_red[buf][0][1] + sh_red[buf][1][1] + sh_red[buf][2][1] + sh_red[buf][3][1];
+                 float uvdir = sh_red[buf][0][2] + sh_red[buf][1][2] + sh_red[buf][2][2] + sh_red[buf][3][2];
+                 float nidir = sh_red[buf][0][3] + sh_red[buf][1][3] + sh_red[buf][2][3] + sh_red[buf][3][3];
+                 float bbu   = sh_red[buf][0][4] + sh_red[buf][1][4] + sh_red[buf][2][4] + sh_red[buf][3][4];
+                 float bbd   = uvd + nid;
+                 float bbdir = uvdir + nidir;
+@@ -274,40 +291,51 @@
+                 pnicd[idx]    = nid;
+                 pnicddir[idx] = nidir;
+                 if (!col_has_cloud) {
+                     pbbfd[idx]    = bbd;
+                     pbbfu[idx]    = bbu;
+                     pbbfddir[idx] = bbdir;
+                     puvfd[idx]    = uvd;
+                     puvfddir[idx] = uvdir;
+                     pnifd[idx]    = nid;
+                     pnifddir[idx] = nidir;
++                } else {
++                    float cuvd   = sh_red[buf][0][5] + sh_red[buf][1][5] + sh_red[buf][2][5] + sh_red[buf][3][5];
++                    float cnid   = sh_red[buf][0][6] + sh_red[buf][1][6] + sh_red[buf][2][6] + sh_red[buf][3][6];
++                    float cuvdir = sh_red[buf][0][7] + sh_red[buf][1][7] + sh_red[buf][2][7] + sh_red[buf][3][7];
++                    float cnidir = sh_red[buf][0][8] + sh_red[buf][1][8] + sh_red[buf][2][8] + sh_red[buf][3][8];
++                    float cbbu   = sh_red[buf][0][9] + sh_red[buf][1][9] + sh_red[buf][2][9] + sh_red[buf][3][9];
++                    pbbfd[idx]    = cuvd + cnid;
++                    pbbfu[idx]    = cbbu;
++                    pbbfddir[idx] = cuvdir + cnidir;
++                    puvfd[idx]    = cuvd;
++                    puvfddir[idx] = cuvdir;
++                    pnifd[idx]    = cnid;
++                    pnifddir[idx] = cnidir;
+                 }
+             }
+         }
+     }
+ 
+     if (!col_has_cloud) return;
+ 
+     // ---- PASS 2A: CLOUDY COLUMNS ONLY (overwrite s_rup/s_rupd on cloudy g-pts)
+     const real* ptaucmc_c = ptaucmc + ogl;
+     const real* pasycmc_c = pasycmc + ogl;
+     const real* pomgcmc_c = pomgcmc + ogl;
+     const real* ptaormc_c = ptaormc + ogl;
+ 
+     if (active && any_cloud) {
+-        real rup_cur = palbp_b;
+-        real rupd_cur = palbd_b;
+-        s_rup[klev * RSW_NGPT + tid] = rup_cur;
+-        s_rupd[klev * RSW_NGPT + tid] = rupd_cur;
++        real rup_cur = s_rup[(j_bot_cld + 1) * RSW_NGPT + tid];
++        real rupd_cur = s_rupd[(j_bot_cld + 1) * RSW_NGPT + tid];
+ 
+-        for (int J = klev - 1; J >= 0; --J) {
++        for (int J = j_bot_cld; J >= 0; --J) {
+             int K = klev - 1 - J;
+             size_t pKw = (size_t)K * RSW_NGPT + tid;
+             real zcloud = pcldfmc_c[pKw];
+             real r_l, rd_l, t_l, td_l, dbt_l, dbt_nd_l;
+             if (zcloud > repclc) {
+                 rsw_cloudy_layer_optics(
+                     zcloud,
+                     taur_c[pKw], taug_c[pKw], ptaua_c[K], pomga_c[K], pasya_c[K],
+                     ptaucmc_c[pKw], pomgcmc_c[pKw], pasycmc_c[pKw], ptaormc_c[pKw],
+                     prmu0, inv_mu0, exp_tbl,
+@@ -331,21 +359,21 @@
+ 
+     // ---- PASS 2B: CLOUDY TOTAL-SKY TOP-DOWN + BLOCK REDUCTION -------------
+     {
+         real ztdn_cur = 1.0f;
+         real prdnd_cur = 0.0f;
+         real tdbt_cur = 1.0f;
+         real nodel_cur = 1.0f;
+ 
+         for (int jk = 0; jk <= klev; ++jk) {
+             float fu = 0.0f, fd = 0.0f, nd = 0.0f;
+-            if (active) {
++            if (active && any_cloud) {
+                 real rup_j = s_rup[jk * RSW_NGPT + tid];
+                 real rupd_j = s_rupd[jk * RSW_NGPT + tid];
+                 real zref = DV(1.0f, SU(1.0f, MU(prdnd_cur, rupd_j)));
+                 fu = w_inc * MU(AD(MU(tdbt_cur, rup_j), MU(SU(ztdn_cur, tdbt_cur), rupd_j)), zref);
+                 fd = w_inc * AD(tdbt_cur, MU(AD(SU(ztdn_cur, tdbt_cur), MU(MU(tdbt_cur, rup_j), prdnd_cur)), zref));
+                 nd = w_inc * nodel_cur;
+ 
+                 if (jk < klev) {
+                     int K = klev - 1 - jk;
+                     size_t pKw = (size_t)K * RSW_NGPT + tid;
+@@ -388,21 +416,25 @@
+                 sh_red[buf][warp_id][4] = s_bbu;
+             }
+             __syncthreads();
+             if (tid == 0) {
+                 float uvd   = sh_red[buf][0][0] + sh_red[buf][1][0] + sh_red[buf][2][0] + sh_red[buf][3][0];
+                 float nid   = sh_red[buf][0][1] + sh_red[buf][1][1] + sh_red[buf][2][1] + sh_red[buf][3][1];
+                 float uvdir = sh_red[buf][0][2] + sh_red[buf][1][2] + sh_red[buf][2][2] + sh_red[buf][3][2];
+                 float nidir = sh_red[buf][0][3] + sh_red[buf][1][3] + sh_red[buf][2][3] + sh_red[buf][3][3];
+                 float bbu   = sh_red[buf][0][4] + sh_red[buf][1][4] + sh_red[buf][2][4] + sh_red[buf][3][4];
+                 size_t idx = o1 + (klev - jk);
+-                pbbfd[idx]    = uvd + nid;
+-                pbbfu[idx]    = bbu;
+-                pbbfddir[idx] = uvdir + nidir;
+-                puvfd[idx]    = uvd;
+-                puvfddir[idx] = uvdir;
+-                pnifd[idx]    = nid;
+-                pnifddir[idx] = nidir;
++                float tot_uvd   = puvfd[idx] + uvd;
++                float tot_uvdir = puvfddir[idx] + uvdir;
++                float tot_nid   = pnifd[idx] + nid;
++                float tot_nidir = pnifddir[idx] + nidir;
++                puvfd[idx]    = tot_uvd;
++                puvfddir[idx] = tot_uvdir;
++                pnifd[idx]    = tot_nid;
++                pnifddir[idx] = tot_nidir;
++                pbbfd[idx]    = tot_uvd + tot_nid;
++                pbbfu[idx]    += bbu;
++                pbbfddir[idx] = tot_uvdir + tot_nidir;
+             }
+         }
+     }
+ }

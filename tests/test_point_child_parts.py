@@ -6,7 +6,7 @@ import pytest
 
 from gpuwm import numerics
 from gpuwm.core import arwen_plus as ap
-from test_downscale_arwen_plus import active, child, clean, ordinary  # noqa: F401
+from test_downscale_arwen_plus import active, as_a_main_domain, child, clean, ordinary  # noqa: F401
 
 
 def point(**changes):
@@ -66,20 +66,39 @@ def test_point_child_numerics_guards(monkeypatch, setting):
 
 
 @pytest.mark.parametrize("change", [
-    dict(mp_physics=8), dict(use_theta_m=1, obs_nudge_opt=1), dict(diff_opt=1), dict(km_opt=1),
+    dict(use_theta_m=1, obs_nudge_opt=1), dict(obs_nudge_opt=1), dict(specified=False)])
+def test_a_neighbour_no_main_domain_is_like_stays_ordinary(change):
+    cfg = point(**change)
+    with ap.offline_child_scope():
+        ap.settle_child(cfg)
+        ordinary(cfg)
+
+
+def test_the_row_stays_under_the_variable_step():
+    cfg = point(use_adaptive_time_step=True)
+    with ap.offline_child_scope():
+        ap.settle_child(cfg)
+        assert active(cfg) == EXPECTED and ap.settled_aerosol_child(cfg)
+
+
+@pytest.mark.parametrize("change", [
+    dict(mp_physics=8), dict(diff_opt=1), dict(km_opt=1),
     dict(h_mom_adv_order=3), dict(h_sca_adv_order=3), dict(v_mom_adv_order=3),
     dict(mix_full_fields=True), dict(v_sca_adv_order=3), dict(zadvect_implicit=0), dict(diff_6th_opt=0),
     dict(diff_6th_slopeopt=0), dict(diff_6th_form="wrf"), dict(moist_adv_opt=3),
     dict(ra_rrtmg_variant="rte-rrtmgp"), dict(ra_sw_physics=0), dict(ra_lw_physics=0),
     dict(bl_mynn_version="wrf_461"), dict(sf_sfclay_physics=1), dict(sf_surface_physics=2),
-    dict(thompson_version="wrf_461"), dict(scalar_pblmix=0), dict(obs_nudge_opt=1),
-    dict(use_adaptive_time_step=True), dict(cu_physics=1), dict(specified=False),
+    dict(thompson_version="wrf_461"), dict(scalar_pblmix=0), dict(cu_physics=1),
+    dict(bl_mynn_mixscalars=1), dict(bl_mynn_tkeadvect=True), dict(damp_opt=0),
 ])
-def test_unnamed_neighbours_stay_ordinary(change):
+def test_unnamed_neighbours_take_a_main_domains_parts(change):
+    """Outside the row nothing of the row is left: neither its shorter list of parts nor its order of terms."""
     cfg = point(**change)
+    expected = as_a_main_domain(cfg)
     with ap.offline_child_scope():
         ap.settle_child(cfg)
-        ordinary(cfg)
+        assert expected and active(cfg) == expected
+        assert not ap.settled_aerosol_child(cfg) and ap.opened_nest(cfg)
 
 
 def test_automatic_point_child_price_matches_forced_choice(monkeypatch):
@@ -123,16 +142,6 @@ def test_missing_row_part_is_absent_from_execution_and_inventory(monkeypatch, cu
             assert ("arwen_plus_phiw" in slots) == (cut != "ARWEN_PLUS_MIXING")
             assert ("arwen_plus_scalar_frame" in slots) == (cut != "ARWEN_PLUS_SCALARS")
     assert ap._CHILD_PARTS is None
-
-
-@pytest.mark.parametrize("change", [
-    dict(bl_mynn_mixscalars=1), dict(bl_mynn_tkeadvect=True), dict(damp_opt=0),
-])
-def test_unchecked_point_physics_retains_ordinary_path(change):
-    with ap.offline_child_scope():
-        cfg = point(**change)
-        ap.settle_child(cfg)
-        ordinary(cfg)
 
 
 def test_point_reports_ordinary_mynn_for_the_child():

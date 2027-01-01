@@ -35,6 +35,7 @@ gpuwm/go_cli.py::_reference_compare_stage
 gpuwm/grib2_export.py::Binary.probe
 gpuwm/grib2_export.py::main
 gpuwm/grib2_export.py::probe_post_device
+gpuwm/hunt_storms.py::_answers
 gpuwm/hydro/door.py::probe 2
 gpuwm/mapped_engine_bridge.py::declared_capabilities
 gpuwm/ml_export.py::Binary.probe
@@ -85,6 +86,7 @@ gpuwm/gfs_direct.py::_decode_series_bounded
 gpuwm/gfs_direct.py::_decode_series_bounded.run
 gpuwm/gfs_direct.py::_decode_whole_lead
 gpuwm/grib2_export.py::invoke
+gpuwm/hunt_storms.py::_ask
 gpuwm/hydro/acquire.py::_dem_tiles
 gpuwm/hydro/acquire.py::_partition_archives
 gpuwm/hydro/door.py::_materialize
@@ -207,6 +209,9 @@ gpuwm/free_threading.py::keep_gil_disabled
 gpuwm/free_threading.py::run_bound_child
 gpuwm/go_cli.py::SpeedHooks.warm_kernels_spawn
 gpuwm/go_cli.py::_run_stage._wait
+gpuwm/hunt_maps.py::_run
+gpuwm/hunt_plan.py::Asker._ask
+gpuwm/hunt_run.py::Engine.__init__
 gpuwm/ingest/stream_resume.py::continue_prefix
 gpuwm/late_source.py::Producer.__init__
 gpuwm/leg_server.py::_InProcessWorker.__init__
@@ -276,6 +281,7 @@ gpuwm/gui/assistant/local.py::gpu_memory_of
 gpuwm/hip_backend.py::compile_aot
 gpuwm/hip_backend.py::compile_shared
 gpuwm/hip_rust.py::driver
+gpuwm/hunt_plan.py::holders
 gpuwm/ingest/grib.py::build_rust_bridge
 gpuwm/ingest/preprocess_backend.py::_card_holders
 gpuwm/ingest/preprocess_backend.py::_mask_to_the_least_busy_card

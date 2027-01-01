@@ -1056,12 +1056,37 @@ def adaptive_parent_child_step(*, child_dx: float, child_dy: float,
     return child_clock_step(SECONDS_PER_KM * spacing_km, clocks)
 
 
+def adaptive_child_clock(child_dx: float, child_dt: float) -> dict:
+    """The clock settings ``--clock adaptive`` writes for a derived child: a main domain's at the child's own spacing.
+
+    ``gpuwm domain`` writes the same ones (:func:`gpuwm.core.adaptive_clock.with_storm_scale_step`): at 4 km and finer
+    the step may grow to 12 s per km with implicit vertical advection, else WRF's bounds.  THE BREAKAGE: a derived
+    child had a fixed step of 5 s per km, 720 steps an hour at 1 km where a main domain of its suite took 309.
+    None of the parent's own bounds and targets come down: they belong to its spacing and to the ground it runs on.
+    A spacing the adaptive clock has no bounds for is refused with ``ValueError``.
+    """
+    from dataclasses import fields as dataclass_fields
+    from fractions import Fraction
+
+    from gpuwm.config import RunConfig
+    from gpuwm.core.adaptive_clock import with_storm_scale_step
+    from gpuwm.core.model import ADAPTIVE_POLICY_RUN_FIELDS
+    from gpuwm.domain_wizard import clock_decision
+
+    clock_decision("adaptive", time_step=Fraction(child_dt).limit_denominator(10 ** 6), root_dx_m=float(child_dx),
+                   ratios=())
+    clock = {"use_adaptive_time_step": True}
+    with_storm_scale_step(clock, [], root_dx_m=float(child_dx))
+    return {**{field.name: field.default for field in dataclass_fields(RunConfig)
+               if field.name in ADAPTIVE_POLICY_RUN_FIELDS and field.name != "min_time_step_sound"}, **clock}
+
+
 def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
                              child_nx: int, child_ny: int,
                              run_seconds: float,
                              output_interval_s: float,
                              child_eta_levels=None,
-                             clock_seconds=(), exact_child_step=None) -> dict:
+                             clock_seconds=(), exact_child_step=None, adaptive: bool = False) -> dict:
     """Child RunConfig dict: parent physics verbatim, geometry rescaled,
     lateral zone sized in parent cells (:func:`child_lateral_zone`).
 
@@ -1076,8 +1101,10 @@ def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
     (:func:`adaptive_parent_child_step`) with the acoustic substeps that
     clock takes at that step
     (:func:`gpuwm.core.adaptive_clock.adaptive_sound_steps`), and the
-    child's config says it runs a fixed clock, which is what the offline
-    child integrates."""
+    child's config says it runs a fixed clock.  With ``adaptive``
+    (``--clock adaptive``) the child starts on that same step and goes on
+    with the adaptive clock (:func:`adaptive_child_clock`), whichever clock
+    the parent ran."""
     from dataclasses import fields as dataclass_fields
 
     from gpuwm.config import RunConfig, validate_run_config
@@ -1091,7 +1118,8 @@ def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
     child_dy = float(parent["dy"]) / ratio
     clocks = (run_seconds, output_interval_s,
               parent_config.get("restart_interval_s", 0.0), *clock_seconds)
-    if parent_config.get("use_adaptive_time_step"):
+    own_step = adaptive or parent_config.get("use_adaptive_time_step")
+    if own_step:
         child_dt = adaptive_parent_child_step(
             child_dx=child_dx, child_dy=child_dy, clocks=clocks)
         merged["use_adaptive_time_step"] = False
@@ -1105,7 +1133,9 @@ def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
     else:
         child_dt = child_clock_step(float(parent_config["dt"]) / ratio,
                                     clocks)
-    if parent_config.get("use_adaptive_time_step"):
+    if adaptive:
+        merged.update(adaptive_child_clock(min(child_dx, child_dy), child_dt))
+    if own_step:
         # The clock's other live value.  THE BREAKAGE: the checkpoint of a 1 km parent on an 8.31 s step said six acoustic
         # substeps, and its 333 m child ran six of 0.28 s in its own 1.67 s step.  The count followed the moment the set
         # was written, as the step once did, and with six none of the fast steps of a storm nest apply (29 Dec 2026).
@@ -1161,6 +1191,7 @@ def _derive_child_run_config(parent_config: dict, *, parent, ratio: int,
 
 #: Options that set one field of a derived child; without them the field is the parent's or the suite's, as ever.
 CHILD_SETTING_OPTIONS = {
+    "clock": "use_adaptive_time_step",
     "moist_adv_opt": "moist_adv_opt", "scalar_adv_opt": "scalar_adv_opt",
     "nwp_diagnostics": "nwp_diagnostics", "severe_diagnostics": "enable_severe_diagnostics",
     "nssl_snow_number": "nssl_snow_number",
@@ -1170,7 +1201,8 @@ CHILD_SETTING_OPTIONS = {
 def given_child_settings(args) -> dict:
     """``{field: value}`` for each of :data:`CHILD_SETTING_OPTIONS` that was given."""
     given = {field: getattr(args, option, None) for option, field in CHILD_SETTING_OPTIONS.items()}
-    kinds = {"enable_severe_diagnostics": bool, "nssl_snow_number": str}
+    kinds = {"enable_severe_diagnostics": bool, "nssl_snow_number": str,
+             "use_adaptive_time_step": "adaptive".__eq__}
     return {field: kinds.get(field, int)(value) for field, value in given.items() if value is not None}
 
 
@@ -1189,6 +1221,27 @@ def refuse_settings_beside_a_file(args) -> None:
 PHYSICS_PROFILE_PARENT = "parent"
 
 
+def _without_its_named_suite(parent_config: dict) -> dict:
+    """The settings of a run of a suite named by ``physics_suite`` as they stand without the name: the suite's rows as the
+    shipped profile under it has them.  Any other run's settings come back as they are.
+
+    THE BREAKAGE: a child on another profile by name kept the suite's MYNN 6.1.1 and was refused, or ran its stages."""
+    from gpuwm import named_suite
+    from gpuwm.config import RunConfig
+    from gpuwm.domain_wizard import profile_switches
+    from gpuwm.physics_source_defaults import authored_ruc_defaults, suite_physics_defaults, suite_root_defaults
+
+    suite = named_suite.suite_run(parent_config)
+    if suite is None:
+        return parent_config
+    base = named_suite.BASE_PROFILE[suite]
+    switches = dict(profile_switches(base))
+    shipped = {**authored_ruc_defaults(switches["sf_surface_physics"]), **suite_physics_defaults(base),
+               **suite_root_defaults(base), **switches}
+    return {**parent_config, **{key: shipped.get(key, RunConfig.__dataclass_fields__[key].default)
+                                for key in named_suite.SUITES[suite]}}
+
+
 def child_physics_config(parent_config: dict, *, child_dx_m: float,
                          requested: str | None,
                          les_below_m: float | None = None,
@@ -1201,7 +1254,9 @@ def child_physics_config(parent_config: dict, *, child_dx_m: float,
     (:func:`gpuwm.physics_menu.convection_permitting_child_profile` names the
     breakage); a coarser child inherits the parent's physics verbatim, as
     before.  ``--physics-profile ID`` names any shipped suite and
-    ``--physics-profile parent`` keeps the parent's at any spacing.  The
+    ``--physics-profile parent`` keeps the parent's at any spacing.  A
+    parent on a suite named by ``physics_suite`` hands that suite to its
+    child when no profile is named.  The
     suite replaces every switch it owns except ``epssm``, which stays the
     parent's so its off-centering label and the child's own-ground floor
     (``_with_parent_epssm_label``) still apply.
@@ -1217,6 +1272,8 @@ def child_physics_config(parent_config: dict, *, child_dx_m: float,
     fead4fee9a); the 2026-10-23 200 m nest-down ran MYNN at 200 m.
     """
 
+    if requested not in (None, PHYSICS_PROFILE_PARENT):
+        parent_config = _without_its_named_suite(parent_config)
     merged, profile, basis = _child_suite_config(
         parent_config, child_dx_m=child_dx_m, requested=requested)
     if les_below_m and float(child_dx_m) <= float(les_below_m):
@@ -1380,7 +1437,7 @@ def _fit_settings_to_suite(merged: dict, stated) -> str:
             left += [key for key in (*MYNN_PBL_OPTION_IDENTITY, "spp_pbl")
                      if getattr(run, key) != default[key] and not (key == "icloud_bl" and run.shcu_physics == 5)]
             left += ["bl_mynn_mixlength"] if run.bl_mynn_mixlength == 0 else []
-    if run.mynn_sfclay_variant != "mynnsfc_b66187f" and run.sf_sfclay_physics == 5:
+    if run.mynn_sfclay_variant not in ("mynnsfc_b66187f", "mynnsfc_v610") and run.sf_sfclay_physics == 5:
         left += [key for key in ("sf_mynn_sfcflux_land", "sf_mynn_sfcflux_water") if getattr(run, key) != default[key]]
     # WRF turns one of the two off (share/module_check_a_mundo.F:2497-2511) and the suite's own stays; the GSD MYNN has no
     # number mixing of its own.
@@ -1419,6 +1476,16 @@ def _child_suite_config(parent_config: dict, *, child_dx_m: float,
             return (dict(parent_config), None,
                     "the parent's physics (child at or coarser than "
                     f"{CONVECTION_PERMITTING_BELOW_M / 1000:g} km)")
+        from gpuwm import named_suite
+        suite = named_suite.suite_run(parent_config)
+        if suite is not None:
+            # THE BREAKAGE: the child of such a run took the profile below unasked, other physics than its parent's.
+            own = {key: named_suite.SUITES[suite][key] for key in named_suite.PER_DOMAIN}
+            off = [f"{key} = {parent_config[key]}" for key in own if parent_config.get(key, own[key]) != own[key]]
+            return ({**parent_config, **own}, None,
+                    f"the parent's suite {suite}, as no --physics-profile names another"
+                    + (f"; without the parent's {', '.join(off)}, which is for cells of "
+                       f"{CONVECTION_PERMITTING_BELOW_M / 1000:g} km and coarser" if off else ""))
         basis = (f"the default for a child finer than "
                  f"{CONVECTION_PERMITTING_BELOW_M / 1000:g} km")
     from gpuwm.domain_wizard import profile_switches
@@ -1534,7 +1601,8 @@ def _without_unread_parent_settings(merged: dict) -> tuple[dict, list[str]]:
         (("seaice_albedo_opt", "seaice_snowdepth_opt", "seaice_thickness_opt", "seaice_thickness_default",
           "seaice_snowdepth_min", "seaice_snowdepth_max"), lambda: land in (2, 4)),
         (("noahmp_wetland",), lambda: land == 4),
-        (("mosaic_lu", "mosaic_soil", "flag_sm_adj", "ruc_snow_closure"), lambda: land == 3),
+        (("mosaic_lu", "mosaic_soil", "flag_sm_adj", "ruc_snow_closure",
+          "ruc_version", "land_flux", "land_flux_use_urban_frac"), lambda: land == 3),
         (("topo_wind",), lambda: pbl in TOPO_WIND_PBL_SCHEMES),
         (("gwd_opt",), lambda: pbl not in (0, KEPS_PBL_SCHEME)),
         *(((name,), lambda name=name, admitted=admitted: mynn_option(name, admitted))
@@ -1548,7 +1616,7 @@ def _without_unread_parent_settings(merged: dict) -> tuple[dict, list[str]]:
             and not (run.bl_mynn_version == "gsd_41" and mynn_mixscalars_active(run))),
         (("bldt",), lambda: not scalar_pblmix_mixes(run)),
         (("sf_mynn_sfcflux_land", "sf_mynn_sfcflux_water"),
-         lambda: int(run.sf_sfclay_physics) != 5 or run.mynn_sfclay_variant == "mynnsfc_b66187f"),
+         lambda: int(run.sf_sfclay_physics) != 5 or run.mynn_sfclay_variant in ("mynnsfc_b66187f", "mynnsfc_v610")),
         (("grav_settling",), lambda: mp not in (28, 29)),
         (("thompson_version",), lambda: mp == 8 if run.thompson_version == "wrf_44" else mp not in (8, 38)),
         (("thompson_fork_snow_fall",), lambda: run.thompson_version == "wrf_39_noaa"),
@@ -1557,6 +1625,8 @@ def _without_unread_parent_settings(merged: dict) -> tuple[dict, list[str]]:
         (("o3input", "use_mp_re", "cldovrlp", "idcor"), lambda: legacy or 4 not in (longwave, shortwave)),
         (("alb_sol",), lambda: shortwave != 0),
         (("swint_opt",), lambda: run.swint_opt != 1 or shortwave == 4),
+        (("rad_shade", "rad_shade_mode", "rad_shade_anvil_hops",
+          "rad_shade_terrain"), lambda: shortwave == 4),
         (("rrtmg_cloud_optics_form",), lambda: legacy and 4 in (longwave, shortwave)),
         (("aer_opt",), lambda: shortwave == 4 and (run.aer_opt != 3 or carries_aerosol_numbers(mp))),
         (("rrtmg_aer3_type_source",), lambda: shortwave == 4 and run.aer_opt == 3),
@@ -2183,7 +2253,7 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
                     run_seconds: float, output_interval_s: float,
                     vram_gib: float, child_eta_levels=None,
                     measured_free_bytes: int | None = None,
-                    profile=None, clock_seconds=(), parent_top_pa=10000.) -> tuple:
+                    profile=None, clock_seconds=(), parent_top_pa=10000., adaptive: bool = False) -> tuple:
     """Largest centered square child whose peak envelope fits the card.
 
     Returns ``(size, estimate)``: the extent AND the estimator's own
@@ -2269,7 +2339,7 @@ def _fit_child_size(parent, parent_config, *, j0: int, i0: int, ratio: int,
                 # search returned a size the run could not allocate -- and
                 # discovered that only after the whole parent archive had
                 # been read.
-                child_eta_levels=child_eta_levels)
+                child_eta_levels=child_eta_levels, adaptive=adaptive)
         except OfflineChildContractError:
             return False
         except ValueError as error:
@@ -3082,8 +3152,15 @@ def _downscale_main(args, reservation: _OutputReservation,
             les_below_m=getattr(args, "les_below_m", None),
             les_closure=getattr(args, "les_closure", None))
         own_settings = given_child_settings(args)
+        from types import SimpleNamespace
+
+        from gpuwm.named_suite import adaptive_child_by_default
+        suite_steps = adaptive_child_by_default(SimpleNamespace(**parent_config), float(parent["dx"]) / ratio)
+        adaptive_child = own_settings.get("use_adaptive_time_step", suite_steps)
         if own_settings:
-            parent_config = {**parent_config, **own_settings}
+            # The clock is the child's alone: the parent's says what its checkpoint's step is.
+            parent_config = {**parent_config, **{key: value for key, value in own_settings.items()
+                                                 if key != "use_adaptive_time_step"}}
             physics_basis += "; given here: " + ", ".join(f"{key} = {value}" for key, value in own_settings.items())
         if _flag_terrain(args) is not None:
             parent_config = _on_parent_terrain(parent_config)
@@ -3152,7 +3229,7 @@ def _downscale_main(args, reservation: _OutputReservation,
                 vram_gib=sizing.vram_gib,
                 parent_top_pa=parent_archive_p_top(frames[0]),
                 child_eta_levels=child_levels,
-                clock_seconds=child_clock_seconds,
+                clock_seconds=child_clock_seconds, adaptive=adaptive_child,
                 **({"measured_free_bytes": sizing.free_bytes,
                     "profile": sizing.device_profile}
                    if sizing.measured else {}))
@@ -3205,7 +3282,7 @@ def _downscale_main(args, reservation: _OutputReservation,
             child_nx=child_nx, child_ny=child_ny,
             run_seconds=run_seconds, output_interval_s=output_interval_s,
             child_eta_levels=child_levels,
-            clock_seconds=child_clock_seconds, exact_child_step=exact_child_step)
+            clock_seconds=child_clock_seconds, exact_child_step=exact_child_step, adaptive=adaptive_child)
         if candidate is not None:
             merged["lbc_hydrometeor_envelope_km"] = 0.0
         elif getattr(args, "edge_hold", None) is not None:
@@ -3216,13 +3293,22 @@ def _downscale_main(args, reservation: _OutputReservation,
                 min(merged["dx"], merged["dy"]), contract.interval_seconds)
         for key, value in _lake_state_settings(args).items():
             merged[key] = value or ""
-        if parent_config.get("use_adaptive_time_step"):
+        if adaptive_child:
+            print(f"gpuwm downscale: the child runs the adaptive clock: it starts at {merged['dt']:g} s and then follows its "
+                  "own Courant number"
+                  + (f", up to {merged['max_time_step']} s" if merged["max_time_step"] > 0 else "")
+                  + ("" if "use_adaptive_time_step" in own_settings else
+                     " (the default of its physics suite; --clock fixed gives it one step throughout)"), flush=True)
+        elif suite_steps:
+            print(f"gpuwm downscale: the child runs one fixed step of {merged['dt']:g} s, as --clock fixed asks; the default "
+                  "of its physics suite is the adaptive clock, which takes fewer steps", flush=True)
+        elif parent_config.get("use_adaptive_time_step"):
             live = float(parent_config["dt"])
             warn(f"the parent ran the adaptive clock and its checkpoint "
                  f"carries the step it was on ({live:g} s); the child runs "
                  f"a fixed {merged['dt']:g} s step of its own, not "
                  f"{live / ratio:g} s",
-                 why="The offline child integrates one fixed step.  An "
+                 why="Without --clock adaptive a derived child integrates one fixed step.  An "
                      "adaptive parent's live step depends on the instant "
                      "its checkpoint was written, so the child takes the "
                      "engine's clock convention at its own spacing (5 s "
@@ -3463,6 +3549,8 @@ def _downscale_main(args, reservation: _OutputReservation,
     cfg, acoustic = adapt_child_acoustics(
         cfg, child_config_path=child_config, frame_path=frames[0],
         placement=placement)
+    from gpuwm.offline_child_clock import clock_on_the_ground
+    cfg, _ = clock_on_the_ground(cfg, acoustic, contract, placement)
     from gpuwm.core import arwen_plus, regional_speed
     arwen_plus.settle_child(cfg)
     surface_requirement = child_surface_requirement(cfg)
@@ -4236,7 +4324,8 @@ def register_cli(subparsers) -> None:
                              "keep the parent's physics verbatim (default: "
                              "thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1, "
                              "the HRRR-shape suite, for a child finer than "
-                             "4 km; the parent's physics otherwise)")
+                             "4 km, unless the parent ran a suite named by "
+                             "physics_suite; the parent's physics otherwise)")
     from gpuwm.domain_wizard import (DEFAULT_LES_BELOW_M, DEFAULT_LES_CLOSURE,
                                      LES_CLOSURES)
     parser.add_argument("--les-below-m", type=float,
@@ -4250,6 +4339,12 @@ def register_cli(subparsers) -> None:
                         default=DEFAULT_LES_CLOSURE,
                         help="the LES child's 3-D closure: smagorinsky "
                              "(km_opt 3, default) or tke (km_opt 2)")
+    parser.add_argument("--clock", choices=("fixed", "adaptive"), default=None,
+                        help="how a --point child steps; the run's first lines say which.  fixed (default, but for a physics "
+                             "suite whose notes name adaptive): one step throughout, 5 s per km under a parent "
+                             "on the adaptive clock, else the parent's step over the ratio.  adaptive: it starts at 5 s per km and then follows its "
+                             "own Courant number, up to 12 s per km at 4 km and finer with implicit vertical advection, "
+                             "as `gpuwm domain --clock adaptive` writes a domain; the terrain clock caps it over steep ground")
     from gpuwm.config import SCALAR_ADV_OPTIONS
     for option, what in (("--moist-adv-opt", "water vapour and hydrometeors"),
                          ("--scalar-adv-opt", "numbers, volumes and aerosol")):

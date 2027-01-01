@@ -1131,6 +1131,24 @@ def _door_written_environment_restored():
             os.environ[name] = value
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _state_of_a_run_ends_with_its_file():
+    """A test file leaves no run behind: the switches a door wrote, and the note that a forecast ended on the card.
+
+    THE BREAKAGE THIS PREVENTS (whole suite of 3.1.5): files that ran a door in the test process left the fast numerics on
+    and "a forecast has run here" set. Later files on the same worker then compared fast kernels with WRF's words, or asked
+    a card that is not there for its memory pool: 80 failures in the full suite, none of them alone.
+    """
+    saved = {name: value for name, value in os.environ.items() if name.startswith("GPUWM_")}
+    yield
+    for name in [name for name in os.environ if name.startswith("GPUWM_") and name not in saved]:
+        os.environ.pop(name)
+    os.environ.update(saved)
+    pricing = sys.modules.get("gpuwm.downscale_pricing")
+    if pricing is not None:
+        pricing._before_any_run.update(free=None, ran=False)
+
+
 @pytest.fixture(autouse=True)
 def _step_records_land_at_once(monkeypatch):
     """A test reads the record of a step right after it: the writer's thread gets the time it needs on a busy machine.
@@ -1361,10 +1379,18 @@ def drop_kernel_handles() -> None:
     CuPy keeps a ``RawModule`` of its own by the source and the options it was asked for, and the strict options are
     added after that look-up: tests/test_zadvect_implicit.py, run after a fast step with the same module, compared
     the fast one with WRF's words.
+
+    What a kernel wrote into a module's own memory goes with the module, and so does the note that it is there: the step
+    of Thompson's binary32 units and NSSL's collection tables.  THE BREAKAGE THIS PREVENTS (3.1.5's card suite): the
+    second of two recordings with smoke stopped on "fire-column meteorology must be finite".  The units had come back
+    with a step of zero, which their replayed graph reads, and gpuwm.core.thompson_f32 still held the step for written.
     """
     forget = getattr(sys.modules.get("cupy"), "clear_memo", None)       # a test's stand-in for CuPy has none
     if forget is not None:
         forget()
+    for card in getattr(sys.modules.get("gpuwm.core.thompson_f32"), "_GRAPH_DT_STATE", {}).values():
+        card["synced"].clear()
+    getattr(sys.modules.get("gpuwm.core.nssl2_fused_gs"), "_TABLES_READY", {}).clear()
     named = re.compile(r"(?:^|_)(?:kernels?|modules?|ptx)(?:_|$)")
     for name, module in list(sys.modules.items()):
         if module is None or not name.startswith("gpuwm."):

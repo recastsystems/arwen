@@ -75,8 +75,9 @@ def is_les(cfg) -> bool:
 
 def check_les_config(cfg) -> None:
     """Raise ``RefusedOption`` naming the first option outside :data:`LES_SUITE`."""
-    from gpuwm.ad.regional.suite import RefusedOption, refuse_gfs_v17_words, refuse_horizontal_orders
+    from gpuwm.ad.regional.suite import RefusedOption, refuse_gfs_v17_words, refuse_horizontal_orders, refuse_hrrr_next_stages
     refuse_gfs_v17_words(cfg, "the regional adjoint's large-eddy configuration")
+    refuse_hrrr_next_stages(cfg, "the regional adjoint's large-eddy configuration")
     refuse_horizontal_orders(cfg, "the regional adjoint's large-eddy configuration")
     for option, (allowed, what) in LES_SUITE.items():
         value = getattr(cfg, option, None)

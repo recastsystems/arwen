@@ -271,6 +271,10 @@ def _runtime(cfg, nz: int):
         from gpuwm.core import arwen_plus_tempo
         if arwen_plus_tempo.enabled(version, mixed) and not w30:
             dry, runtime_class = ("arwen-plus",), arwen_plus_tempo.ArwenPlusTempoRuntime
+            from gpuwm.named_suite import quick_shared_kernels
+            if quick_shared_kernels(cfg):
+                from functools import partial
+                dry, runtime_class = ("arwen-plus", "quick"), partial(runtime_class, quick=True)
     default_key = ("tables", str(tempo_table_root()), nz, version, mixed) + dry + w30 + card
     cached = _RUNTIME.get(default_key)
     if cached is not None:
@@ -384,7 +388,9 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False) -> Microphysics
             slot.fill(0)
             fields[key] = slot
         emission = None
-    ml = bool(cfg.tempo_ml_for_bl_nc) and not gfs
+    # A host that calls radiation less often than microphysics says when the cloud radii are read (MpasColumnPhysics).
+    eff_due = bool(getattr(state, "_tempo_eff_due", True))
+    ml = bool(cfg.tempo_ml_for_bl_nc) and not gfs and eff_due
     pbl = getattr(getattr(state, "physics", None), "fields", {})
     # Sedimentation over a long step (gpuwm.core.tempo_substep, experimental, opt-in): with
     # tempo_sedi_semi = 1 the semi-Lagrangian scheme for rain, graupel, hail, snow and ice, sub-stepped by
@@ -392,6 +398,7 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False) -> Microphysics
     from gpuwm.core.tempo_substep import decfl as _decfl, sedi_semi_flag
     semi = sedi_semi_flag(float(dt), cfg)
     tcfg = TempoConfig(refl10cm=bool(refl_10cm_due), ml_for_bl_nc=ml,
+                       re_cloud=eff_due, re_ice=eff_due, re_snow=eff_due,
                       surface_emission_before=bool(cfg.tempo_surface_emission_before),
                       hailhyperaware=bool(getattr(cfg, "tempo_hailhyperaware", True)),
                       rain_snow_limiter=getattr(cfg, "tempo_rain_snow_limiter", None),
@@ -439,11 +446,14 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False) -> Microphysics
             direct_eff = False
     step_kwargs = {}
     if direct_eff:
-        step_kwargs["eff_out"] = (state.effc, state.effi, state.effs)
+        # Not due, not handed over: the ordinary column's unpack writes its work block into whatever it is given.
+        step_kwargs["eff_out"] = (state.effc, state.effi, state.effs) if eff_due else (None, None, None)
         step_kwargs["refl_out"] = direct_refl
         step_kwargs["skip_coldiag"] = True
     if fused is not None:
-        step_kwargs["transient_block"] = state.transient_block()
+        step_kwargs["transient_block"] = state.transient_block() if hasattr(state, "transient_block") else None
+        if getattr(rt, "quick", False) and getattr(state, "_scratch_arena", None) is not None:
+            step_kwargs["transient_block"] = None       # the domains of a nest share one arena (transient_block.lent)
     if gfs:
         land = sea_droplets_mask(state, pbl)
         if land is not None:
@@ -477,6 +487,26 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False) -> Microphysics
         state.tempo_first_call = False
 
     sfc = out["surface"]
+    _wh_active = bool(getattr(cfg, "wet_hail", False))
+    _wh_refl = None
+    if _wh_active:
+        if gfs:
+            raise RuntimeError(
+                "wet hail: requires 3M hail tracers (ng, volg); incompatible with tempo_profile='gfs_v17'"
+            )
+        if not direct_eff:
+            col = out["column"]
+            if refl_10cm_due:
+                _wh_refl = state.scratch((nz, ny, nx), "refl_10cm")
+                _wh_refl[...] = col["refl10cm"]
+        elif refl_10cm_due:
+            _wh_refl = direct_refl
+        from gpuwm.core import wet_hail as _tempo_ng
+        _tempo_ng.apply_to_arwen_state(
+            state, cfg, float(dt),
+            th=th, pii=pii, dz=dz, w_mass=w_mass, sfc=sfc,
+            refl_out=_wh_refl, refl_10cm_due=bool(refl_10cm_due),
+        )
     surface_shape = (ny, nx)
     rainnc = state.scratch(surface_shape, "mp_rainnc")
     rainncv = state.scratch(surface_shape, "mp_rainncv")
@@ -510,15 +540,19 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False) -> Microphysics
         col = out["column"]
         if refl_10cm_due:
             from gpuwm.core.refl import stash_refl_10cm
-            refl = state.scratch((nz, ny, nx), "refl_10cm")
-            refl[...] = col["refl10cm"]
-            stash_refl_10cm(state, refl)
+            if _wh_active and _wh_refl is not None:
+                stash_refl_10cm(state, _wh_refl)
+            else:
+                refl = state.scratch((nz, ny, nx), "refl_10cm")
+                refl[...] = col["refl10cm"]
+                stash_refl_10cm(state, refl)
         # TEMPO effective_radius already bounds present species (2.51-50,
         # 2.51-125, 5.01-999 microns) and returns zero for absent species.
         # Convert its float64 result once to the radiation's float32 microns.
-        state.effc[...] = col["re_cloud"] * 1.0e6
-        state.effi[...] = col["re_ice"] * 1.0e6
-        state.effs[...] = col["re_snow"] * 1.0e6
+        if eff_due:
+            state.effc[...] = col["re_cloud"] * 1.0e6
+            state.effi[...] = col["re_ice"] * 1.0e6
+            state.effs[...] = col["re_snow"] * 1.0e6
     hail = getattr(state, "tempo_max_hail_diameter", None)
     if hail is not None:
         hail[...] = sfc["max_hail_diameter_column"]

@@ -6290,7 +6290,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
-[ZARR-081] sha256 2b5d6e0de7384a0053b124c87acd3aedc51201150f596f9b71754ba3d11a6935
+[ZARR-081] sha256 d276bf1195e946760ee258e91621dcb182714e94b63898e51259f037f76f35c5
 As carried by:
   licenses/THIRD-PARTY-LICENSES-bridge-binaries.txt
 ------------------------------------------------------------------------------
@@ -23836,8 +23836,8 @@ All LICENSE, LICENCE, COPYING, COPYRIGHT and NOTICE files at each
 resolved vendored package root are reproduced, deduplicated by raw SHA-256.
 The TUI itself uses the repository Apache-2.0 licence.
 
-tools/arwen-tui/Cargo.toml sha256 8e3cf7cff13c95db70236dfe6720ca2c6ec241711d719100a0edfd5255888541
-tools/arwen-tui/Cargo.lock sha256 020a8b8994d6f2fd8e48f8b0c1ea16b77a530d7c58173dc34750f265e8103894
+tools/arwen-tui/Cargo.toml sha256 f60bf0a42ee905abce529ef757ba496fcd7696ea01417121ab5361c19b4248b2
+tools/arwen-tui/Cargo.lock sha256 67999a557a4f4a8a381639530c15f1179f24ab64c1db97a7e96eaf7f5187e788
 x86_64-unknown-linux-gnu: 70 external packages
 x86_64-pc-windows-msvc: 67 external packages
 
@@ -28307,6 +28307,8 @@ rw-scoreboard 0.1.0 | MIT | SOUNDING-046
 rw-soundings 0.1.0 | Apache-2.0 | SOUNDING-004
   rw-store: package declares MIT; no separate notice file; authors: ; grant text below.
 rw-store 0.1.0 | MIT | SOUNDING-046
+  rw-storms: package declares MIT; no separate notice file; authors: ; grant text below.
+rw-storms 0.1.0 | MIT | SOUNDING-046
   rw-wrfbatch: package declares MIT; no separate notice file; authors: ; grant text below.
 rw-wrfbatch 0.1.0 | MIT | SOUNDING-046
   rw-wxtiles: package declares MIT; no separate notice file; authors: ; grant text below.
@@ -31806,6 +31808,7 @@ DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 SOUNDING-046
+tools/rustwx/LICENSE
 tools/rustwx/LICENSE
 tools/rustwx/LICENSE
 tools/rustwx/LICENSE
